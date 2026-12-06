@@ -60,6 +60,7 @@
 #include "ha/oplog/ordered_oplog_writer.h"
 #include "allocator.h"
 #include "metadata_store.h"
+#include "snapshot_table.h"
 
 namespace mooncake {
 
@@ -83,6 +84,7 @@ class PrefetchTaskMasterTest;
 /*
  * @brief MasterService is the main class for the master server.
  * Lock order: To avoid deadlocks, the following lock order should be followed:
+ * 0. snapshot_mutex_ (snapshot page table; taken before any lock below)
  * 1. client_mutex_
  * 2. the namespace policy's admission token (NamespacePolicy::AdmitWrite;
  *    the tenant quota policy's policy lock)
@@ -245,6 +247,30 @@ class MasterService {
 
     std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
         const std::vector<std::string>& keys, const TenantId& tenant_id);
+
+    // Snapshot page table (snapshot_table.h): "snapshot L -> ordered block
+    // keys" records over ordinary objects, with refcounted blocks.
+    //
+    // Commit makes `id` visible only if every distinct key in `keys` is a
+    // readable object of `tenant_id`; each then gains one reference, which
+    // keeps it from eviction and removal. Recommitting `id` with the same
+    // keys is a no-op success; with other keys, OBJECT_ALREADY_EXISTS.
+    tl::expected<void, ErrorCode> SnapshotCommit(
+        const std::string& id, const std::string& parent,
+        const std::vector<std::string>& keys, const std::string& meta,
+        const TenantId& tenant_id);
+    // The block keys and meta of `id`; marks it recently used.
+    tl::expected<SnapshotGetResponse, ErrorCode> SnapshotGet(
+        const std::string& id);
+    // Per id: 1 if committed, 0 if not. Marks hits recently used.
+    std::vector<int> SnapshotLookup(const std::vector<std::string>& ids);
+    // Per id: 0 if removed, OBJECT_NOT_FOUND if absent. A block left with no
+    // reference is deleted (once its read lease, if any, runs out).
+    std::vector<int> SnapshotRemove(const std::vector<std::string>& ids);
+    // The ids snapshot LRU eviction removed at cursors >= `cursor`, and the
+    // cursor to pass next.
+    SnapshotRemovedSinceResponse SnapshotRemovedSince(uint64_t cursor);
+    SnapshotStats GetSnapshotStats();
 
     /**
      * @brief Point-in-time existence check that grants no read lease.
@@ -1623,6 +1649,31 @@ class MasterService {
         ObjectMetadata& metadata, route::ObjectState& state,
         const std::vector<ReplicaID>& removed_replica_ids)
         NO_THREAD_SAFETY_ANALYSIS;
+
+    // Snapshot page table; see SnapshotCommit. Helpers run under
+    // snapshot_mutex_ and take master_state_mutex_ (shared) and key locks.
+    // Drops one snapshot reference from each of `id`'s blocks and frees those
+    // left unreferenced; false if `id` is absent.
+    bool RemoveSnapshotLocked(const std::string& id, uint64_t* freed_bytes);
+    // Deletes the unreferenced block `key` unless it is hard-pinned; false if
+    // it must wait (a read lease or an unfinished replica) and be retried.
+    bool TryFreeSnapshotBlock(const TenantId& tenant_id,
+                              const std::string& key);
+    // Retries the frees that had to wait. Eviction thread only.
+    void RetrySnapshotBlockFrees();
+    // Snapshot-level LRU eviction (--snapshot_lru_capacity_ratio > 0): removes
+    // whole snapshots, least recently used first, while segment usage is past
+    // the high watermark (or an allocation failed) or the referenced unique
+    // bytes exceed ratio * capacity. Eviction thread only.
+    void SnapshotLruEvict();
+    static double SnapshotLruCapacityRatioFromFlags();
+
+    std::mutex snapshot_mutex_;
+    SnapshotTable snapshot_table_;  // guarded by snapshot_mutex_
+    // guarded by snapshot_mutex_
+    std::deque<std::pair<TenantId, std::string>> snapshot_pending_frees_;
+    const double snapshot_lru_capacity_ratio_ =
+        SnapshotLruCapacityRatioFromFlags();
 
     // Lease related members
     const uint64_t default_kv_lease_ttl_;     // in milliseconds

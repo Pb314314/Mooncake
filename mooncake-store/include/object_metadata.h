@@ -158,6 +158,10 @@ struct ObjectMetadata {
     // otherwise be distinguished from the current write.
     HeapOptional<PendingSoftPinAction> pending_soft_pin_action;
     const bool hard_pinned{false};  // immutable, set at creation
+    // Committed snapshots listing this object as a block (see
+    // snapshot_table.h); protected by the key's lock. A referenced object is
+    // treated as hard-pinned: never evicted, removed or drained.
+    uint32_t snapshot_refs{0};
     bool memory_cache_total_accounted{false};
     bool disk_cache_total_accounted{false};
 
@@ -481,7 +485,8 @@ struct ObjectMetadata {
         }
     }
 
-    bool IsHardPinned() const { return hard_pinned; }
+    bool IsHardPinned() const { return hard_pinned || snapshot_refs > 0; }
+    bool IsSnapshotReferenced() const { return snapshot_refs > 0; }
 
     bool IsGrouped() const { return !group_id.empty(); }
 

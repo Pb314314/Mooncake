@@ -43,6 +43,36 @@ struct RpcNameTraits<&WrappedMasterService::BatchProbeKey> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::SnapshotCommit> {
+    static constexpr const char* value = "SnapshotCommit";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::SnapshotGet> {
+    static constexpr const char* value = "SnapshotGet";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::SnapshotLookup> {
+    static constexpr const char* value = "SnapshotLookup";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::SnapshotRemove> {
+    static constexpr const char* value = "SnapshotRemove";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::SnapshotRemovedSince> {
+    static constexpr const char* value = "SnapshotRemovedSince";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::GetSnapshotStats> {
+    static constexpr const char* value = "GetSnapshotStats";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::GetReplicaList> {
     static constexpr const char* value = "GetReplicaList";
 };
@@ -627,6 +657,41 @@ std::vector<tl::expected<bool, ErrorCode>> MasterClient::BatchExistKey(
         object_keys.size(), object_keys, tenant_id_.value());
     timer.LogResponse("result=", result.size(), " keys");
     return result;
+}
+
+tl::expected<void, ErrorCode> MasterClient::SnapshotCommit(
+    const std::string& id, const std::string& parent,
+    const std::vector<std::string>& keys, const std::string& meta) {
+    return invoke_rpc<&WrappedMasterService::SnapshotCommit, void>(
+        id, parent, keys, meta, tenant_id_.value());
+}
+
+tl::expected<SnapshotGetResponse, ErrorCode> MasterClient::SnapshotGet(
+    const std::string& id) {
+    return invoke_rpc<&WrappedMasterService::SnapshotGet, SnapshotGetResponse>(
+        id);
+}
+
+tl::expected<std::vector<int>, ErrorCode> MasterClient::SnapshotLookup(
+    const std::vector<std::string>& ids) {
+    return invoke_rpc<&WrappedMasterService::SnapshotLookup, std::vector<int>>(
+        ids);
+}
+
+tl::expected<std::vector<int>, ErrorCode> MasterClient::SnapshotRemove(
+    const std::vector<std::string>& ids) {
+    return invoke_rpc<&WrappedMasterService::SnapshotRemove, std::vector<int>>(
+        ids);
+}
+
+tl::expected<SnapshotRemovedSinceResponse, ErrorCode>
+MasterClient::SnapshotRemovedSince(uint64_t cursor) {
+    return invoke_rpc<&WrappedMasterService::SnapshotRemovedSince,
+                      SnapshotRemovedSinceResponse>(cursor);
+}
+
+tl::expected<SnapshotStats, ErrorCode> MasterClient::GetSnapshotStats() {
+    return invoke_rpc<&WrappedMasterService::GetSnapshotStats, SnapshotStats>();
 }
 
 tl::expected<bool, ErrorCode> MasterClient::ProbeKey(

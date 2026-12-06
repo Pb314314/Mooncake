@@ -207,6 +207,48 @@ std::vector<tl::expected<bool, ErrorCode>> WrappedMasterService::BatchExistKey(
     return result;
 }
 
+tl::expected<void, ErrorCode> WrappedMasterService::SnapshotCommit(
+    const std::string& id, const std::string& parent,
+    const std::vector<std::string>& keys, const std::string& meta,
+    const std::string& tenant_id) {
+    ScopedVLogTimer timer(1, "SnapshotCommit");
+    timer.LogRequest("id=", id, ", keys_count=", keys.size());
+    auto result = WithRequestTenant(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        [&](const TenantId& resolved_tenant_id) {
+            return master_service_.SnapshotCommit(id, parent, keys, meta,
+                                                  resolved_tenant_id);
+        });
+    timer.LogResponseExpected(result);
+    return result;
+}
+
+tl::expected<SnapshotGetResponse, ErrorCode> WrappedMasterService::SnapshotGet(
+    const std::string& id) {
+    return master_service_.SnapshotGet(id);
+}
+
+tl::expected<std::vector<int>, ErrorCode> WrappedMasterService::SnapshotLookup(
+    const std::vector<std::string>& ids) {
+    return master_service_.SnapshotLookup(ids);
+}
+
+tl::expected<std::vector<int>, ErrorCode> WrappedMasterService::SnapshotRemove(
+    const std::vector<std::string>& ids) {
+    return master_service_.SnapshotRemove(ids);
+}
+
+tl::expected<SnapshotRemovedSinceResponse, ErrorCode>
+WrappedMasterService::SnapshotRemovedSince(uint64_t cursor) {
+    return master_service_.SnapshotRemovedSince(cursor);
+}
+
+tl::expected<SnapshotStats, ErrorCode>
+WrappedMasterService::GetSnapshotStats() {
+    return master_service_.GetSnapshotStats();
+}
+
 tl::expected<bool, ErrorCode> WrappedMasterService::ProbeKey(
     const std::string& key, const std::string& tenant_id) {
     return execute_rpc(
@@ -2105,6 +2147,12 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::GetStorageConfig,
         &WrappedMasterService::BatchExistKey,
         &WrappedMasterService::BatchProbeKey,
+        &WrappedMasterService::SnapshotCommit,
+        &WrappedMasterService::SnapshotGet,
+        &WrappedMasterService::SnapshotLookup,
+        &WrappedMasterService::SnapshotRemove,
+        &WrappedMasterService::SnapshotRemovedSince,
+        &WrappedMasterService::GetSnapshotStats,
         &WrappedMasterService::MountLocalDiskSegment,
         &WrappedMasterService::UnmountLocalDiskSegment,
         &WrappedMasterService::OffloadObjectHeartbeat,

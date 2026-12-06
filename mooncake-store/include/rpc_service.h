@@ -68,6 +68,22 @@ class WrappedMasterService {
         const GrantLeasePolicy& policy, const std::vector<std::string>& keys,
         const std::string& tenant_id = "default");
 
+    // Snapshot page table; see MasterService::SnapshotCommit. Snapshot ids
+    // are global; the blocks a commit lists are keys of `tenant_id`.
+    tl::expected<void, ErrorCode> SnapshotCommit(
+        const std::string& id, const std::string& parent,
+        const std::vector<std::string>& keys, const std::string& meta,
+        const std::string& tenant_id = "default");
+    tl::expected<SnapshotGetResponse, ErrorCode> SnapshotGet(
+        const std::string& id);
+    tl::expected<std::vector<int>, ErrorCode> SnapshotLookup(
+        const std::vector<std::string>& ids);
+    tl::expected<std::vector<int>, ErrorCode> SnapshotRemove(
+        const std::vector<std::string>& ids);
+    tl::expected<SnapshotRemovedSinceResponse, ErrorCode> SnapshotRemovedSince(
+        uint64_t cursor);
+    tl::expected<SnapshotStats, ErrorCode> GetSnapshotStats();
+
     tl::expected<
         std::unordered_map<UUID, std::vector<std::string>, boost::hash<UUID>>,
         ErrorCode>

@@ -2686,6 +2686,104 @@ PYBIND11_MODULE(_store, m) {
             "LOCAL_DISK replicas. Returns list of results: 1 if "
             "exists, 0 if not exists, -1 if error")
         .def(
+            "snapshot_commit",
+            [](MooncakeStorePyWrapper &self, const std::string &id,
+               const std::string &parent, const std::vector<std::string> &keys,
+               const py::bytes &meta) {
+                std::string meta_str = meta;
+                py::gil_scoped_release release;
+                auto result =
+                    self.store_->snapshot_commit(id, parent, keys, meta_str);
+                return result ? 0 : toInt(result.error());
+            },
+            py::arg("L"), py::arg("parent"), py::arg("keys"),
+            py::arg("meta") = py::bytes(),
+            "Atomically commit snapshot L over existing block keys. Returns 0 "
+            "on success, a negative error code otherwise.")
+        .def(
+            "snapshot_get",
+            [](MooncakeStorePyWrapper &self,
+               const std::string &id) -> py::object {
+                tl::expected<SnapshotGetResponse, ErrorCode> result;
+                {
+                    py::gil_scoped_release release;
+                    result = self.store_->snapshot_get(id);
+                }
+                if (!result) {
+                    if (result.error() == ErrorCode::OBJECT_NOT_FOUND) {
+                        return py::none();
+                    }
+                    throw std::runtime_error("snapshot_get failed: " +
+                                             toString(result.error()));
+                }
+                return py::make_tuple(py::cast(result->keys),
+                                      py::bytes(result->meta));
+            },
+            py::arg("L"),
+            "Return (block keys, meta bytes) of snapshot L, or None.")
+        .def(
+            "snapshot_lookup",
+            [](MooncakeStorePyWrapper &self,
+               const std::vector<std::string> &ids) {
+                py::gil_scoped_release release;
+                auto result = self.store_->snapshot_lookup(ids);
+                return result ? *result
+                              : std::vector<int>(ids.size(),
+                                                 toInt(result.error()));
+            },
+            py::arg("Ls"),
+            "One RPC: per L, 1 if committed, 0 if not (negative on error).")
+        .def(
+            "snapshot_remove",
+            [](MooncakeStorePyWrapper &self,
+               const std::vector<std::string> &ids) {
+                py::gil_scoped_release release;
+                auto result = self.store_->snapshot_remove(ids);
+                return result ? *result
+                              : std::vector<int>(ids.size(),
+                                                 toInt(result.error()));
+            },
+            py::arg("Ls"),
+            "Remove snapshots; per L, 0 if removed, negative if not found.")
+        .def(
+            "snapshot_removed_since",
+            [](MooncakeStorePyWrapper &self, uint64_t cursor) {
+                tl::expected<SnapshotRemovedSinceResponse, ErrorCode> result;
+                {
+                    py::gil_scoped_release release;
+                    result = self.store_->snapshot_removed_since(cursor);
+                }
+                if (!result) {
+                    throw std::runtime_error("snapshot_removed_since failed: " +
+                                             toString(result.error()));
+                }
+                return py::make_tuple(result->cursor,
+                                      py::cast(result->removed));
+            },
+            py::arg("cursor"),
+            "Return (new cursor, L's removed by master snapshot eviction).")
+        .def(
+            "snapshot_stats",
+            [](MooncakeStorePyWrapper &self) {
+                tl::expected<SnapshotStats, ErrorCode> result;
+                {
+                    py::gil_scoped_release release;
+                    result = self.store_->snapshot_stats();
+                }
+                if (!result) {
+                    throw std::runtime_error("snapshot_stats failed: " +
+                                             toString(result.error()));
+                }
+                py::dict stats;
+                stats["snapshots"] = result->snapshots;
+                stats["referenced_blocks"] = result->referenced_blocks;
+                stats["shared_refs"] = result->shared_refs;
+                stats["bytes_referenced"] = result->bytes_referenced;
+                stats["bytes_unique"] = result->bytes_unique;
+                return stats;
+            },
+            "Snapshot page table counters.")
+        .def(
             "probe_key",
             [](MooncakeStorePyWrapper &self, const std::string &key) {
                 py::gil_scoped_release release;

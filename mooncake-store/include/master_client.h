@@ -21,6 +21,7 @@
 #include "segment.h"
 #include "types.h"
 #include "rpc_types.h"
+#include "snapshot_table.h"
 #include "master_metric_manager.h"
 #include "store_rpc_client_io_context.h"
 #include "task_manager.h"
@@ -150,6 +151,20 @@ class MasterClient {
      */
     [[nodiscard]] std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
         const std::vector<std::string>& object_keys);
+
+    // Snapshot page table; see MasterService::SnapshotCommit.
+    [[nodiscard]] tl::expected<void, ErrorCode> SnapshotCommit(
+        const std::string& id, const std::string& parent,
+        const std::vector<std::string>& keys, const std::string& meta);
+    [[nodiscard]] tl::expected<SnapshotGetResponse, ErrorCode> SnapshotGet(
+        const std::string& id);
+    [[nodiscard]] tl::expected<std::vector<int>, ErrorCode> SnapshotLookup(
+        const std::vector<std::string>& ids);
+    [[nodiscard]] tl::expected<std::vector<int>, ErrorCode> SnapshotRemove(
+        const std::vector<std::string>& ids);
+    [[nodiscard]] tl::expected<SnapshotRemovedSinceResponse, ErrorCode>
+    SnapshotRemovedSince(uint64_t cursor);
+    [[nodiscard]] tl::expected<SnapshotStats, ErrorCode> GetSnapshotStats();
 
     /**
      * @brief Probe multiple objects, optionally leasing the last complete

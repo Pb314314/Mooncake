@@ -548,6 +548,32 @@ class Client {
     std::vector<tl::expected<bool, ErrorCode>> BatchIsExist(
         const std::vector<std::string>& keys);
 
+    // Snapshot page table on the master; see MasterService::SnapshotCommit.
+    tl::expected<void, ErrorCode> SnapshotCommit(
+        const std::string& id, const std::string& parent,
+        const std::vector<std::string>& keys, const std::string& meta) {
+        return master_client_.SnapshotCommit(id, parent, keys, meta);
+    }
+    tl::expected<SnapshotGetResponse, ErrorCode> SnapshotGet(
+        const std::string& id) {
+        return master_client_.SnapshotGet(id);
+    }
+    tl::expected<std::vector<int>, ErrorCode> SnapshotLookup(
+        const std::vector<std::string>& ids) {
+        return master_client_.SnapshotLookup(ids);
+    }
+    tl::expected<std::vector<int>, ErrorCode> SnapshotRemove(
+        const std::vector<std::string>& ids) {
+        return master_client_.SnapshotRemove(ids);
+    }
+    tl::expected<SnapshotRemovedSinceResponse, ErrorCode> SnapshotRemovedSince(
+        uint64_t cursor) {
+        return master_client_.SnapshotRemovedSince(cursor);
+    }
+    tl::expected<SnapshotStats, ErrorCode> GetSnapshotStats() {
+        return master_client_.GetSnapshotStats();
+    }
+
     WeightRpcResult<WeightRevisionMetadata> BeginWeightImport(
         const BeginWeightImportRequest& request);
     WeightRpcResult<WeightRevisionMetadata> CommitWeightImport(

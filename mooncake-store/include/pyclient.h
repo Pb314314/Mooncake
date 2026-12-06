@@ -614,6 +614,32 @@ class PyClient {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
+    // Snapshot page table on the master (see snapshot_table.h).
+    virtual tl::expected<void, ErrorCode> snapshot_commit(
+        const std::string &, const std::string &,
+        const std::vector<std::string> &, const std::string &) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    virtual tl::expected<SnapshotGetResponse, ErrorCode> snapshot_get(
+        const std::string &) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    virtual tl::expected<std::vector<int>, ErrorCode> snapshot_lookup(
+        const std::vector<std::string> &) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    virtual tl::expected<std::vector<int>, ErrorCode> snapshot_remove(
+        const std::vector<std::string> &) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    virtual tl::expected<SnapshotRemovedSinceResponse, ErrorCode>
+    snapshot_removed_since(uint64_t) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    virtual tl::expected<SnapshotStats, ErrorCode> snapshot_stats() {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+
     // ExistOptions variants. The default implementation ignores the options
     // (prefetch unsupported); RealClient overrides them when
     // enable_ssd_prefetch is on. See docs/source/design/store/ssd-prefetch.md.

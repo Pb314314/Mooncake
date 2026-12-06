@@ -3159,6 +3159,42 @@ std::vector<int> RealClient::batchProbeKey(const std::vector<std::string> &keys,
     return results;
 }
 
+tl::expected<void, ErrorCode> RealClient::snapshot_commit(
+    const std::string &id, const std::string &parent,
+    const std::vector<std::string> &keys, const std::string &meta) {
+    if (!client_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    return client_->SnapshotCommit(id, parent, keys, meta);
+}
+
+tl::expected<SnapshotGetResponse, ErrorCode> RealClient::snapshot_get(
+    const std::string &id) {
+    if (!client_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    return client_->SnapshotGet(id);
+}
+
+tl::expected<std::vector<int>, ErrorCode> RealClient::snapshot_lookup(
+    const std::vector<std::string> &ids) {
+    if (!client_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    return client_->SnapshotLookup(ids);
+}
+
+tl::expected<std::vector<int>, ErrorCode> RealClient::snapshot_remove(
+    const std::vector<std::string> &ids) {
+    if (!client_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    return client_->SnapshotRemove(ids);
+}
+
+tl::expected<SnapshotRemovedSinceResponse, ErrorCode>
+RealClient::snapshot_removed_since(uint64_t cursor) {
+    if (!client_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    return client_->SnapshotRemovedSince(cursor);
+}
+
+tl::expected<SnapshotStats, ErrorCode> RealClient::snapshot_stats() {
+    if (!client_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    return client_->GetSnapshotStats();
+}
+
 #define DEFINE_REAL_WEIGHT_METHOD(method, client_method, request_type, \
                                   result_type)                         \
     WeightRpcResult<result_type> RealClient::method(                   \

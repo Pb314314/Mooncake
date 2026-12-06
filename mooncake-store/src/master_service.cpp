@@ -6031,6 +6031,11 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 auto& metadata = accessor.Get();
                 auto& state = accessor.GetState();
 
+                // A committed snapshot's block is immutable.
+                if (metadata.IsSnapshotReferenced()) {
+                    return tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
+                }
+
                 // Reject if a Copy/Move task is actively reading this key's
                 // replicas.
                 if (state.replication_task) {
@@ -6246,7 +6251,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 // §2.2.2).
                 allocation_config = config;
                 allocation_config.with_hard_pin =
-                    allocation_config.with_hard_pin || metadata.IsHardPinned();
+                    allocation_config.with_hard_pin || metadata.hard_pinned;
                 allocation_committed_soft_pin_timeout =
                     metadata.GetCommittedSoftPinTimeout();
                 if (allocation_committed_soft_pin_timeout &&
@@ -7446,6 +7451,10 @@ tl::expected<void, ErrorCode> MasterService::CheckRemovable(
     const ObjectMetadata& metadata, const route::ObjectState& state, bool force,
     std::chrono::system_clock::time_point now) {
     if (!force && !metadata.IsLeaseExpired(now)) {
+        return tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
+    }
+    // A block of a committed snapshot goes only with its last snapshot.
+    if (metadata.IsSnapshotReferenced()) {
         return tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
     }
     /**
@@ -9665,6 +9674,10 @@ void MasterService::EvictionThreadFunc() {
             continue;
         }
 
+        // Snapshots go whole, before objects are evicted one by one.
+        RetrySnapshotBlockFrees();
+        SnapshotLruEvict();
+
         const auto now = std::chrono::system_clock::now();
         double used_ratio = segment_manager_.GetMemoryUsage().used_ratio();
         if (used_ratio > eviction_high_watermark_ratio_ ||
@@ -11784,7 +11797,7 @@ std::string MasterService::SerializeMetadataForOpLogFromReplicaDescriptors(
     payload.group_id = metadata.group_id;
     payload.session_id = metadata.session_id;
     payload.data_type = metadata.data_type;
-    payload.hard_pinned = metadata.IsHardPinned();
+    payload.hard_pinned = metadata.hard_pinned;
     payload.object_checksum = metadata.GetPart(0).checksum();
     payload.residency_affinity_id = metadata.residency_affinity_id;
     auto result = struct_pack::serialize(payload);
