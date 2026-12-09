@@ -6052,6 +6052,8 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 if (metadata.IsSnapshotReferenced()) {
                     return tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
                 }
+                // Reused: a delete the snapshot table left pending is off.
+                metadata.snapshot_free_pending = false;
 
                 // Reject if a Copy/Move task is actively reading this key's
                 // replicas.
@@ -9691,9 +9693,13 @@ void MasterService::EvictionThreadFunc() {
             continue;
         }
 
-        // Snapshots go whole, before objects are evicted one by one.
         RetrySnapshotBlockFrees();
-        SnapshotLruEvict();
+        // Ordinary (unreferenced) objects go first; snapshots only once
+        // they free nothing more.
+        const bool allocation_pressure =
+            need_mem_eviction_.load(std::memory_order_relaxed) &&
+            eviction_ratio_ > 0.0;
+        bool objects_released = false;
 
         const auto now = std::chrono::system_clock::now();
         double used_ratio = segment_manager_.GetMemoryUsage().used_ratio();
@@ -9709,7 +9715,8 @@ void MasterService::EvictionThreadFunc() {
             double evict_ratio_lowerbound =
                 std::max(evict_ratio_target * 0.5,
                          used_ratio - eviction_high_watermark_ratio_);
-            BatchEvict(evict_ratio_target, evict_ratio_lowerbound);
+            objects_released =
+                BatchEvict(evict_ratio_target, evict_ratio_lowerbound);
             LOG(INFO) << "[EVICT-DONE] BatchEvict execution completed.";
             last_discard_time = now;
         } else if (now - last_discard_time > put_start_release_timeout_sec_) {
@@ -9726,6 +9733,7 @@ void MasterService::EvictionThreadFunc() {
             }
             last_discard_time = now;
         }
+        SnapshotLruEvict(allocation_pressure, objects_released);
 
         // The namespace policy's own round, such as a tenant over its OWN
         // watermark while the pool is still under the pool-wide one, so it is
@@ -10046,7 +10054,7 @@ MasterService::NamespaceEvictionResult MasterService::EvictNamespaceMemory(
             .evicted_objects = report.evicted_objects};
 }
 
-void MasterService::BatchEvict(double evict_ratio_target,
+bool MasterService::BatchEvict(double evict_ratio_target,
                                double evict_ratio_lowerbound) {
     // Consume the allocation-pressure signal before this round. A new failure
     // during the round remains visible to the next iteration.
@@ -10066,6 +10074,8 @@ void MasterService::BatchEvict(double evict_ratio_target,
         eviction::Scope::All(),
         eviction::ObjectGoal{.target_ratio = evict_ratio_target,
                              .min_ratio = evict_ratio_lowerbound});
+    object_evict_bytes_.fetch_add(report.released_bytes,
+                                  std::memory_order_relaxed);
     const bool made_progress = report.MadeProgress() || released_discarded > 0;
     if (allocation_pressure && !report.stopped && !made_progress &&
         report.filed > 0) {
@@ -10085,6 +10095,7 @@ void MasterService::BatchEvict(double evict_ratio_target,
         metrics.inc_eviction_fail();
         metrics.inc_mem_eviction_fail();
     }
+    return made_progress;
 }
 
 void MasterService::NoFBatchEvict(double evict_ratio_target,

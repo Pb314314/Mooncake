@@ -517,4 +517,158 @@ TEST_F(MasterServiceSnapshotTest, ConcurrentCommitsAndRemoves) {
     for (const auto& key : prefix) EXPECT_FALSE(Exists(*service, key));
 }
 
+TEST_F(MasterServiceSnapshotTest, UnreferencedObjectsAreEvictedBeforeStates) {
+    // Watermark 50% of 16 MiB, eviction ratio 10%.
+    auto service = MakeService(/*lease_ttl_ms=*/0, /*high_watermark=*/0.5,
+                               /*eviction_ratio=*/0.1);
+    // 6 MiB held by three nodes with state.
+    for (int i = 0; i < 3; ++i) {
+        const std::string n = std::to_string(i);
+        PutAll(*service, {"k" + n, "s" + n});
+        ASSERT_TRUE(Commit(*service, "n" + n, "", {"k" + n}, {"s" + n}));
+    }
+    // Unreferenced fillers push usage past the watermark; evicting them
+    // relieves it, so no node loses its state.
+    for (int i = 0; i < 6; ++i) {
+        ASSERT_TRUE(Put(*service, "filler_" + std::to_string(i)));
+    }
+    ASSERT_TRUE(WaitFor([&] {
+        return MasterServiceTestPeer::SegmentManager(*service)
+                   .GetMemoryUsage()
+                   .used_ratio() <= 0.5;
+    }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_EQ(service->SnapshotLookup({"n0", "n1", "n2"}),
+              std::vector<int>({2, 2, 2}));
+    auto stats = service->GetSnapshotStats();
+    EXPECT_EQ(stats.evict_leaf + stats.evict_state_only, 0u);
+    EXPECT_EQ(stats.snapshot_evict_bytes, 0u);
+    EXPECT_GT(stats.object_evict_bytes, 0u);
+
+    // Once object eviction frees nothing more, states go, oldest first.
+    for (int i = 3; i < 6; ++i) {
+        const std::string n = std::to_string(i);
+        Put(*service, "k" + n);
+        Put(*service, "s" + n);
+        Commit(*service, "n" + n, "", {"k" + n}, {"s" + n});
+    }
+    ASSERT_TRUE(WaitFor([&] {
+        return service->GetSnapshotStats().snapshot_evict_bytes > 0;
+    }));
+    stats = service->GetSnapshotStats();
+    EXPECT_GT(stats.nodes_with_state, 0u);
+    // n0 was touched by the lookup above: n1 is the oldest.
+    EXPECT_EQ(service->SnapshotRemovedSince(0).removed.front(), "n1");
+}
+
+TEST_F(MasterServiceSnapshotTest, CommitOnAnotherTenantsNodeIsRejected) {
+    MasterService service(MakeStrictTenantConfig({"tenant-a", "tenant-b"}));
+    client_id_ = PrepareSimpleSegment(service, "snap_segment",
+                                      kDefaultSegmentBase, kSegmentSize)
+                     .client_id;
+    const TenantId a("tenant-a");
+    const TenantId b("tenant-b");
+    auto put = [&](const TenantId& tenant, const std::string& key) {
+        ReplicateConfig rc;
+        rc.replica_num = 1;
+        ASSERT_TRUE(service.PutStart(client_id_, key, tenant, kSmall, rc));
+        ASSERT_TRUE(
+            service.PutEnd(client_id_, key, tenant, ReplicaType::MEMORY));
+    };
+    put(a, "k");
+    put(a, "k2");
+    put(a, "s");
+    put(b, "k");
+    put(b, "s");
+    auto refs = [&](const TenantId& tenant, const std::string& key) {
+        auto all = service.SnapshotObjectRefsForTest();
+        auto it = all.find(tenant.MakeScopedKey(key));
+        return it == all.end() ? 0u : it->second;
+    };
+    // A KV-only node of tenant a (its state removed, kept for its child):
+    // b may neither touch nor complete it.
+    ASSERT_TRUE(service.SnapshotCommit("n", "", {"k"}, {}, "", a));
+    ASSERT_TRUE(service.SnapshotCommit("child", "n", {"k2"}, {}, "", a));
+    ASSERT_EQ(service.SnapshotRemove({"n"}), std::vector<int>({0}));
+    auto attach = service.SnapshotCommit("n", "", {"k"}, {"s"}, "", b);
+    ASSERT_FALSE(attach.has_value());
+    EXPECT_EQ(attach.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
+    EXPECT_EQ(refs(b, "s"), 0u);
+    EXPECT_EQ(service.SnapshotLookup({"n"}), std::vector<int>({1}));
+    // a attaches its own state; b's touch is rejected too.
+    ASSERT_TRUE(service.SnapshotCommit("n", "", {"k"}, {"s"}, "", a));
+    EXPECT_EQ(refs(a, "s"), 1u);
+    EXPECT_FALSE(service.SnapshotCommit("n", "", {"k"}, {}, "", b));
+    EXPECT_EQ(service.GetSnapshotStats().commit_rejects_tenant, 2u);
+    EXPECT_EQ(service.SnapshotLookup({"n"}), std::vector<int>({2}));
+}
+
+TEST_F(MasterServiceSnapshotTest, PendingFreeSparesAnObjectThatReusedTheKey) {
+    auto service = MakeService(/*lease_ttl_ms=*/300);
+    ASSERT_TRUE(Put(*service, "a", kSmall));
+    ASSERT_TRUE(Commit(*service, "n", "", {"a"}));
+    // A read lease makes the free wait.
+    ASSERT_TRUE(service->ExistKey("a", TenantId::Default()).value());
+    EXPECT_EQ(service->SnapshotRemove({"n"}), std::vector<int>({0}));
+    ASSERT_TRUE(Exists(*service, "a"));
+    // Upsert writes a new value under the same key before the lease ends.
+    ReplicateConfig rc;
+    rc.replica_num = 1;
+    ASSERT_TRUE(service->UpsertStart(client_id_, "a", TenantId::Default(),
+                                     kSmall, rc));
+    ASSERT_TRUE(service->UpsertEnd(client_id_, "a", TenantId::Default(),
+                                   ReplicaType::MEMORY));
+    // The delayed free must not delete the new value.
+    std::this_thread::sleep_for(std::chrono::milliseconds(900));
+    EXPECT_TRUE(Exists(*service, "a"));
+}
+
+TEST_F(MasterServiceSnapshotTest, OversizedNodesAreRejected) {
+    auto service = MakeService();
+    PutAll(*service, {"a"}, kSmall);
+    // Ids are OpLog object keys: at most 4096 bytes.
+    auto too_long = Commit(*service, std::string(4097, 'x'), "", {"a"});
+    ASSERT_FALSE(too_long.has_value());
+    EXPECT_EQ(too_long.error(), ErrorCode::INVALID_PARAMS);
+    // A node record over the 10 MiB OpLog entry, checked before any key.
+    std::vector<std::string> keys;
+    for (int i = 0; i < 3000; ++i) {
+        keys.push_back(std::to_string(i) + std::string(4000, 'k'));
+    }
+    auto too_big = Commit(*service, "big", "", keys);
+    ASSERT_FALSE(too_big.has_value());
+    EXPECT_EQ(too_big.error(), ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(service->GetSnapshotStats().commit_rejects_size, 2u);
+    EXPECT_EQ(service->GetSnapshotStats().nodes, 0u);
+    EXPECT_EQ(Refs(*service, "a"), 0u);
+    EXPECT_TRUE(Commit(*service, std::string(4096, 'x'), "", {"a"}));
+}
+
+TEST_F(MasterServiceSnapshotTest, RemovedSinceReportsEpochAndGaps) {
+    FLAGS_snapshot_lru_capacity_ratio = 2.0 / 16.0;
+    auto service = MakeService();
+    PutAll(*service, {"k0", "s0", "k1", "s1"});
+    ASSERT_TRUE(Commit(*service, "n0", "", {"k0"}, {"s0"}));
+    ASSERT_TRUE(Commit(*service, "n1", "", {"k1"}, {"s1"}));
+    ASSERT_TRUE(WaitFor(
+        [&] { return service->GetSnapshotStats().evict_leaf == 1u; }));
+    auto all = service->SnapshotRemovedSince(0);
+    EXPECT_EQ(all.removed, std::vector<std::string>({"n0"}));
+    EXPECT_EQ(all.cursor, 1u);
+    EXPECT_FALSE(all.truncated);
+    EXPECT_NE(all.epoch, 0u);
+    EXPECT_EQ(all.epoch, service->GetSnapshotStats().removed_log_epoch);
+    // Caught up: nothing new, no gap.
+    auto next = service->SnapshotRemovedSince(all.cursor);
+    EXPECT_TRUE(next.removed.empty());
+    EXPECT_FALSE(next.truncated);
+    // A cursor from another log (e.g. before a failover) is a gap.
+    auto stale = service->SnapshotRemovedSince(1000);
+    EXPECT_TRUE(stale.truncated);
+    EXPECT_EQ(stale.cursor, 1u);
+    // Another master has another epoch.
+    auto other = MakeService();
+    EXPECT_NE(other->SnapshotRemovedSince(0).epoch, all.epoch);
+}
+
 }  // namespace mooncake::test

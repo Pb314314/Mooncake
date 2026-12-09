@@ -1184,8 +1184,8 @@ class MasterService {
     // allow_evict_soft_pinned_objects_ is set and only up to
     // `evict_ratio_lowerbound`. It consumes the allocation-pressure signal and
     // raises it again when the round could free nothing that was there to
-    // free.
-    void BatchEvict(double evict_ratio_target, double evict_ratio_lowerbound);
+    // free. Returns whether it released anything.
+    bool BatchEvict(double evict_ratio_target, double evict_ratio_lowerbound);
     void NoFBatchEvict(double evict_ratio_target,
                        double evict_ratio_lowerbound);
     using NamespaceEvictionResult = StoreControl::EvictionResult;
@@ -1688,24 +1688,41 @@ class MasterService {
     // Called by EraseMetadata for an object erased while referenced.
     void NoteSnapshotObjectLost(const TenantId& tenant_id,
                                 const std::string& key);
-    // Deletes the unreferenced block `key` unless it is hard-pinned; false if
-    // it must wait (a read lease or an unfinished replica) and be retried.
-    bool TryFreeSnapshotBlock(const TenantId& tenant_id,
-                              const std::string& key);
+    // Deletes the held unreferenced object unless it is hard-pinned; false
+    // if it must wait (a read lease or an unfinished replica).
+    bool TryFreeSnapshotBlock(MetadataAccessorRW& accessor);
+    // TryFreeSnapshotBlock, or queue a retry pinned to this publication.
+    void FreeUnreferencedSnapshotObject(MetadataAccessorRW& accessor);
+    // Whether a node fits one OpLog entry (id as key, record as payload).
+    static bool FitsOpLogRecord(const std::string& id,
+                                const std::string& parent,
+                                const std::vector<std::string>& keys,
+                                const std::vector<std::string>& state_keys,
+                                const std::string& meta,
+                                const TenantId& tenant_id);
     // Retries the frees that had to wait. Eviction thread only.
     void RetrySnapshotBlockFrees();
     // Snapshot LRU eviction over nodes with state: a leaf loses its state and
-    // is freed (cascading), an interior node loses only its state. Runs while
-    // segment usage is past the high watermark (or an allocation failed), or,
-    // with --snapshot_lru_capacity_ratio > 0, while referenced bytes exceed
-    // that share of capacity. Eviction thread only.
-    void SnapshotLruEvict();
+    // is freed (cascading), an interior node loses only its state. Memory
+    // pressure is first left to ordinary object eviction: snapshots go only
+    // in a round where that released nothing (`objects_released` false) and
+    // usage is still past the high watermark (or an allocation failed), down
+    // to the watermark less eviction_ratio, bounded by the bytes snapshots
+    // reference. With --snapshot_lru_capacity_ratio > 0 also while
+    // referenced bytes exceed that share of capacity. Eviction thread only.
+    void SnapshotLruEvict(bool allocation_pressure, bool objects_released);
     static double SnapshotLruCapacityRatioFromFlags();
 
     std::mutex snapshot_mutex_;
     SnapshotTable snapshot_table_;  // guarded by snapshot_mutex_
+    struct PendingSnapshotFree {
+        TenantId tenant_id;
+        route::ObjectRef ref;
+    };
     // guarded by snapshot_mutex_
-    std::deque<std::pair<TenantId, std::string>> snapshot_pending_frees_;
+    std::deque<PendingSnapshotFree> snapshot_pending_frees_;
+    // Bytes BatchEvict released, for snapshot stats.
+    std::atomic<uint64_t> object_evict_bytes_{0};
     const double snapshot_lru_capacity_ratio_ =
         SnapshotLruCapacityRatioFromFlags();
     // Tenant-scoped keys of referenced objects erased underneath the table;

@@ -2703,9 +2703,13 @@ PYBIND11_MODULE(_store, m) {
             "Returns 0 on success; SNAPSHOT_PARENT_NOT_FOUND (-1800) if the "
             "parent node does not exist; OBJECT_NOT_FOUND (-704) if a key or "
             "state key is not a readable object; INVALID_PARAMS (-600) for an "
-            "empty id, id == parent or meta over 1 MiB. On an existing node: "
-            "with state, touches it; without state, attaches `state_keys` as "
-            "its state. Never changes an existing node's parent or keys.")
+            "empty id, id == parent, meta over 1 MiB, id over 4096 bytes or a "
+            "node record over the 10 MiB OpLog entry limit; "
+            "SNAPSHOT_TENANT_MISMATCH (-705) if `id` exists under another "
+            "tenant. On an existing node: with state, touches it; without "
+            "state, attaches `state_keys` as its state. Never changes an "
+            "existing node's parent or keys. meta is bytes (str is accepted "
+            "and UTF-8 encoded); snapshot_get returns it as bytes.")
         .def(
             "snapshot_get",
             [](MooncakeStorePyWrapper &self,
@@ -2726,7 +2730,7 @@ PYBIND11_MODULE(_store, m) {
                 node["parent"] = result->parent;
                 node["keys"] = result->keys;
                 node["state_keys"] = result->state_keys;
-                node["meta"] = result->meta;
+                node["meta"] = py::bytes(result->meta);
                 node["has_state"] = result->has_state;
                 return node;
             },
@@ -2762,7 +2766,7 @@ PYBIND11_MODULE(_store, m) {
             "(cascading). 0 ok, OBJECT_NOT_FOUND (-704) if absent.")
         .def(
             "snapshot_removed_since",
-            [](MooncakeStorePyWrapper &self, uint64_t cursor) {
+            [](MooncakeStorePyWrapper &self, uint64_t cursor, bool detailed) {
                 tl::expected<SnapshotRemovedSinceResponse, ErrorCode> result;
                 {
                     py::gil_scoped_release release;
@@ -2772,12 +2776,24 @@ PYBIND11_MODULE(_store, m) {
                     throw std::runtime_error("snapshot_removed_since failed: " +
                                              toString(result.error()));
                 }
-                return py::make_tuple(result->cursor,
-                                      py::cast(result->removed));
+                if (!detailed) {
+                    return py::object(py::make_tuple(
+                        result->cursor, py::cast(result->removed)));
+                }
+                py::dict out;
+                out["cursor"] = result->cursor;
+                out["removed"] = py::cast(result->removed);
+                out["epoch"] = result->epoch;
+                out["truncated"] = result->truncated;
+                return py::object(out);
             },
-            py::arg("cursor"),
+            py::arg("cursor"), py::arg("detailed") = false,
             "Return (new cursor, ids whose state the master dropped on its "
-            "own: eviction or lost objects).")
+            "own: eviction, lost objects, failover validation). With "
+            "detailed=True return a dict {cursor, removed, epoch, truncated}: "
+            "a changed epoch (master restart/promotion; the log is not "
+            "persisted) or truncated=True means drops may have been missed "
+            "and the caller should re-check its nodes with snapshot_lookup.")
         .def(
             "snapshot_stats",
             [](MooncakeStorePyWrapper &self) {
@@ -2811,6 +2827,14 @@ PYBIND11_MODULE(_store, m) {
                 stats["nodes_freed"] = s.nodes_freed;
                 stats["objects_freed"] = s.objects_freed;
                 stats["lost_object_drops"] = s.lost_object_drops;
+                stats["commit_rejects_tenant"] = s.commit_rejects_tenant;
+                stats["commit_rejects_size"] = s.commit_rejects_size;
+                stats["object_evict_bytes"] = s.object_evict_bytes;
+                stats["snapshot_evict_bytes"] = s.snapshot_evict_bytes;
+                stats["oplog_append_failures"] = s.oplog_append_failures;
+                stats["restore_invalidated"] = s.restore_invalidated;
+                stats["removed_log_epoch"] = s.removed_log_epoch;
+                stats["removed_log_truncated"] = s.removed_log_truncated;
                 return stats;
             },
             "Snapshot tree counters.")
@@ -2827,6 +2851,9 @@ PYBIND11_MODULE(_store, m) {
         .def_property_readonly_static(
             "SNAPSHOT_INVALID_PARAMS",
             [](py::object) { return toInt(ErrorCode::INVALID_PARAMS); })
+        .def_property_readonly_static(
+            "SNAPSHOT_TENANT_MISMATCH",
+            [](py::object) { return toInt(ErrorCode::OBJECT_ALREADY_EXISTS); })
         .def(
             "probe_key",
             [](MooncakeStorePyWrapper &self, const std::string &key) {

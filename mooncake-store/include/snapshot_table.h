@@ -48,8 +48,16 @@ YLT_REFL(SnapshotGetResponse, parent, keys, state_keys, meta, has_state);
 struct SnapshotRemovedSinceResponse {
     uint64_t cursor{0};
     std::vector<std::string> removed;
+    // Identifies this master's log; it changes when a master starts or is
+    // promoted (the log is not persisted). A caller holding a cursor from
+    // another epoch has missed drops.
+    uint64_t epoch{0};
+    // The log no longer holds every entry since `cursor` (truncated by its
+    // size bounds), or `cursor` lies past its end (a reset): drops may have
+    // been missed.
+    bool truncated{false};
 };
-YLT_REFL(SnapshotRemovedSinceResponse, cursor, removed);
+YLT_REFL(SnapshotRemovedSinceResponse, cursor, removed, epoch, truncated);
 
 struct SnapshotStats {
     uint64_t nodes{0};
@@ -75,12 +83,30 @@ struct SnapshotStats {
     // Nodes that lost state or were freed because a referenced object
     // disappeared underneath (segment unmount, client loss, failover).
     uint64_t lost_object_drops{0};
+    // Commits rejected because the tenant differs from the existing node's.
+    uint64_t commit_rejects_tenant{0};
+    // Commits rejected because the node would not fit an OpLog entry.
+    uint64_t commit_rejects_size{0};
+    // Memory-pressure eviction: bytes released by ordinary object eviction
+    // (BatchEvict) and by snapshot LRU eviction (objects left unreferenced).
+    uint64_t object_evict_bytes{0};
+    uint64_t snapshot_evict_bytes{0};
+    // Node changes the OpLog did not take (HA only).
+    uint64_t oplog_append_failures{0};
+    // Nodes dropped or demoted by the last restore's validation.
+    uint64_t restore_invalidated{0};
+    // removed_since log: current epoch and entries lost to its bounds.
+    uint64_t removed_log_epoch{0};
+    uint64_t removed_log_truncated{0};
 };
 YLT_REFL(SnapshotStats, nodes, nodes_with_state, state_objects, state_bytes,
          kv_objects, kv_bytes, referenced_objects, referenced_bytes,
          commits_ok, commit_rejects_parent, commit_rejects_key,
          state_attaches, lookups, lookup_ids, evict_state_only, evict_leaf,
-         nodes_freed, objects_freed, lost_object_drops);
+         nodes_freed, objects_freed, lost_object_drops, commit_rejects_tenant,
+         commit_rejects_size, object_evict_bytes, snapshot_evict_bytes,
+         oplog_append_failures, restore_invalidated, removed_log_epoch,
+         removed_log_truncated);
 
 // A node as persisted (oplog, standby checkpoint): enough to rebuild the
 // table, refcounts and children counts. Nodes are exported parents first.
@@ -114,8 +140,11 @@ class SnapshotTable {
    public:
     // Max opaque meta bytes per node.
     static constexpr size_t kMaxMetaBytes = 1 << 20;
-    // How many state-dropped ids the eviction log keeps for removed_since.
+    // Bounds of the removed_since log: entries and id bytes.
     static constexpr size_t kRemovedLogCapacity = 1 << 20;
+    static constexpr size_t kRemovedLogMaxBytes = 64 << 20;
+
+    SnapshotTable();
 
     struct Node {
         TenantId tenant_id;
@@ -225,6 +254,9 @@ class SnapshotTable {
         uint64_t size{0};
         uint32_t kv_refs{0};
         uint32_t state_refs{0};
+        // The nodes listing the object (one entry per listing), and whether
+        // as state; for ObjectsLost.
+        std::vector<std::pair<std::string, bool>> users;
     };
 
     static std::string ObjectId(const TenantId& tenant_id,
@@ -232,10 +264,10 @@ class SnapshotTable {
         return tenant_id.MakeScopedKey(key);
     }
 
-    void AddRef(const TenantId& tenant_id, const std::string& key,
-                uint64_t size, bool state);
-    void DropRef(const TenantId& tenant_id, const std::string& key, bool state,
-                 Effects* effects);
+    void AddRef(const std::string& id, const TenantId& tenant_id,
+                const std::string& key, uint64_t size, bool state);
+    void DropRef(const std::string& id, const TenantId& tenant_id,
+                 const std::string& key, bool state, Effects* effects);
     void DropStateOnly(const std::string& id, Node& node, Effects* effects);
     // Frees the state-less, childless `id`, then its ancestors that end up
     // state-less and childless.
@@ -252,6 +284,7 @@ class SnapshotTable {
     // removed_log_[i] has cursor removed_base_ + i.
     std::deque<std::string> removed_log_;
     uint64_t removed_base_{0};
+    size_t removed_log_bytes_{0};
 
     uint64_t state_objects_{0};
     uint64_t state_bytes_{0};

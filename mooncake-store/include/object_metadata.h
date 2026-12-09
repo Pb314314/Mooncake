@@ -162,6 +162,10 @@ struct ObjectMetadata {
     // snapshot_table.h); protected by the key's lock. A referenced object is
     // treated as hard-pinned: never evicted, removed or drained.
     uint32_t snapshot_refs{0};
+    // Set when the snapshot table let go of the object but its delete had to
+    // wait; an in-place Upsert or a new reference clears it, cancelling the
+    // pending delete.
+    bool snapshot_free_pending{false};
     bool memory_cache_total_accounted{false};
     bool disk_cache_total_accounted{false};
 

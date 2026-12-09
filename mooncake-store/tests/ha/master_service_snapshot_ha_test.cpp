@@ -274,10 +274,20 @@ TEST_F(MasterServiceSnapshotHATest, FailoverWithMissingObjectsKeepsInvariant) {
     EXPECT_EQ(sorted, (std::map<std::string, uint32_t>{
                           {TenantId::Default().MakeScopedKey("a"), 1},
                           {TenantId::Default().MakeScopedKey("s_root"), 1}}));
-    // Objects of dropped nodes are ordinary objects again.
-    EXPECT_TRUE(promoted->Remove("d", TenantId::Default()).has_value());
-    EXPECT_TRUE(promoted->Remove("e", TenantId::Default()).has_value());
-    EXPECT_EQ(promoted->GetSnapshotStats().nodes, 1u);
+    // Objects the dropped nodes referenced are deleted, as any object a
+    // node stops referencing.
+    for (const char* key : {"d", "e", "s_mid", "s_leaf"}) {
+        EXPECT_EQ(promoted->Remove(key, TenantId::Default()).error(),
+                  ErrorCode::OBJECT_NOT_FOUND)
+            << key;
+    }
+    auto stats = promoted->GetSnapshotStats();
+    EXPECT_EQ(stats.nodes, 1u);
+    EXPECT_EQ(stats.restore_invalidated, 3u);
+    // The states validation dropped are reported through removed_since.
+    auto removed = promoted->SnapshotRemovedSince(0).removed;
+    std::sort(removed.begin(), removed.end());
+    EXPECT_EQ(removed, std::vector<std::string>({"leaf", "mid", "sib"}));
 }
 
 TEST_F(MasterServiceSnapshotHATest, EvictionIsReplayed) {

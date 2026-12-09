@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <ylt/struct_pack.hpp>
 
 #include "master_service.h"
 
@@ -34,6 +35,7 @@ bool MasterService::AcquireSnapshotRefsLocked(
             break;
         }
         ++accessor.Get().snapshot_refs;
+        accessor.Get().snapshot_free_pending = false;
         sizes->push_back(accessor.Get().TotalLength());
     }
     if (sizes->size() == keys.size()) {
@@ -61,13 +63,12 @@ void MasterService::ApplySnapshotEffectsLocked(
         const bool was_lost =
             lost != nullptr &&
             lost->count(released.tenant_id.MakeScopedKey(released.key)) > 0;
-        {
-            MetadataAccessorRW accessor(
-                this, ObjectIdentity{released.tenant_id, released.key});
-            if (accessor.IsPublished() && accessor.Get().snapshot_refs > 0) {
-                --accessor.Get().snapshot_refs;
-            }
+        MetadataAccessorRW accessor(
+            this, ObjectIdentity{released.tenant_id, released.key});
+        if (accessor.IsPublished() && accessor.Get().snapshot_refs > 0) {
+            --accessor.Get().snapshot_refs;
         }
+        // A lost key may hold an unrelated new object by now: not ours.
         if (!released.unreferenced || was_lost) {
             continue;
         }
@@ -75,11 +76,24 @@ void MasterService::ApplySnapshotEffectsLocked(
             *freed_bytes += released.size;
         }
         ++snapshot_table_.Counters().objects_freed;
-        if (!TryFreeSnapshotBlock(released.tenant_id, released.key)) {
-            snapshot_pending_frees_.emplace_back(released.tenant_id,
-                                                 released.key);
-        }
+        FreeUnreferencedSnapshotObject(accessor);
     }
+}
+
+void MasterService::FreeUnreferencedSnapshotObject(
+    MetadataAccessorRW& accessor) {
+    if (!accessor.IsPublished()) {
+        return;
+    }
+    if (TryFreeSnapshotBlock(accessor)) {
+        return;
+    }
+    // It must wait (a read lease, an unfinished replica). Remember this very
+    // publication, and mark it: an Upsert that reuses the object in place
+    // (same publication) clears the mark, a republish changes the ref.
+    accessor.Get().snapshot_free_pending = true;
+    snapshot_pending_frees_.push_back(
+        PendingSnapshotFree{accessor.GetTenantId(), accessor.GetRef()});
 }
 
 void MasterService::NoteSnapshotObjectLost(const TenantId& tenant_id,
@@ -137,6 +151,7 @@ void MasterService::PersistSnapshotNodesLocked(
                 std::string(TenantId::kDefaultValue), id, std::string());
         }
         if (!appended) {
+            ++snapshot_table_.Counters().oplog_append_failures;
             LOG(WARNING) << "[SNAPSHOT] oplog append failed, id=" << id
                          << " error=" << toString(appended.error());
         }
@@ -161,6 +176,9 @@ void MasterService::RestoreSnapshotTable(const SnapshotTableImage& image) {
     size_t invalidated = 0;
     {
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+        // Validate and pin each object under its key lock in one step, so an
+        // eviction pass still running cannot take a validated object before
+        // it is pinned. Pins of nodes validation drops are settled below.
         invalidated = snapshot_table_.Import(
             image,
             [&](const TenantId& tenant_id,
@@ -173,32 +191,72 @@ void MasterService::RestoreSnapshotTable(const SnapshotTableImage& image) {
                 if (!accessor.Exists()) {
                     return std::nullopt;
                 }
+                ++accessor.Get().snapshot_refs;
                 return accessor.Get().TotalLength();
             });
-        // Refcounts are not persisted: rebuild them from the table.
-        snapshot_table_.ForEachObject([&](const TenantId& tenant_id,
-                                          const std::string& key,
-                                          uint32_t refs) {
-            MetadataAccessorRW accessor(this, ObjectIdentity{tenant_id, key});
-            if (accessor.IsPublished()) {
-                accessor.Get().snapshot_refs = refs;
+        // Refcounts are not persisted: set each to what the table holds.
+        // Objects listed in the image but referenced by no surviving node
+        // (dropped or demoted by validation) are deleted, as any object a
+        // node stops referencing.
+        for (const auto& record : image.nodes) {
+            const TenantId tenant(record.tenant_id);
+            for (const auto* keys : {&record.keys, &record.state_keys}) {
+                for (const auto& key : *keys) {
+                    MetadataAccessorRW accessor(this,
+                                                ObjectIdentity{tenant, key});
+                    if (!accessor.IsPublished()) {
+                        continue;
+                    }
+                    const uint32_t refs = snapshot_table_.ObjectRefs(tenant, key);
+                    accessor.Get().snapshot_refs = refs;
+                    // Listed in the image, so pinned on the old primary: the
+                    // same object, now unreferenced.
+                    if (refs == 0) {
+                        ++snapshot_table_.Counters().objects_freed;
+                        FreeUnreferencedSnapshotObject(accessor);
+                    }
+                }
             }
-        });
+        }
     }
-    // Log what validation changed, so standbys of this master converge.
+    // Log what validation changed, so standbys of this master converge, and
+    // report lost states through removed_since.
     std::vector<std::string> changed;
     for (const auto& record : image.nodes) {
         const auto* node = snapshot_table_.Find(record.id);
         if (node == nullptr || node->has_state != record.has_state) {
             changed.push_back(record.id);
+            if (record.has_state) {
+                snapshot_table_.LogRemoved(record.id);
+            }
         }
     }
+    snapshot_table_.Counters().restore_invalidated = changed.size();
     PersistSnapshotNodesLocked(changed);
     LOG(INFO) << "[SNAPSHOT] restored nodes=" << snapshot_table_.Size()
               << " nodes_with_state=" << snapshot_table_.NodesWithState()
               << " from_image=" << image.nodes.size()
               << " invalidated=" << invalidated
               << " changed=" << changed.size();
+}
+
+bool MasterService::FitsOpLogRecord(const std::string& id,
+                                    const std::string& parent,
+                                    const std::vector<std::string>& keys,
+                                    const std::vector<std::string>& state_keys,
+                                    const std::string& meta,
+                                    const TenantId& tenant_id) {
+    if (id.size() > kMaxOpLogObjectKeySize) {
+        return false;
+    }
+    const SnapshotNodeRecord record{.id = id,
+                                    .tenant_id = std::string(tenant_id.value()),
+                                    .parent = parent,
+                                    .keys = keys,
+                                    .state_keys = state_keys,
+                                    .meta = meta,
+                                    .has_state = true};
+    return struct_pack::serialize(record).size() <= kMaxOpLogPayloadSize;
 }
 
 tl::expected<void, ErrorCode> MasterService::SnapshotCommit(
@@ -218,13 +276,23 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommit(
     const auto unique_state = SnapshotTable::UniqueKeys(state_keys);
 
     if (const auto* node = snapshot_table_.Find(id)) {
+        // Ids are global; another tenant's node is not the caller's to
+        // touch or complete.
+        if (node->tenant_id != tenant) {
+            ++counters.commit_rejects_tenant;
+            return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+        }
         if (node->has_state) {
             snapshot_table_.Touch(id);
             return {};
         }
+        if (!FitsOpLogRecord(id, parent, node->keys, unique_state,
+                             node->meta, tenant)) {
+            ++counters.commit_rejects_size;
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
         std::vector<uint64_t> state_sizes;
-        if (!AcquireSnapshotRefsLocked(node->tenant_id, unique_state,
-                                       &state_sizes)) {
+        if (!AcquireSnapshotRefsLocked(tenant, unique_state, &state_sizes)) {
             ++counters.commit_rejects_key;
             return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
         }
@@ -239,6 +307,11 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommit(
         return tl::make_unexpected(ErrorCode::SNAPSHOT_PARENT_NOT_FOUND);
     }
     auto unique_keys = SnapshotTable::UniqueKeys(keys);
+    if (!FitsOpLogRecord(id, parent, unique_keys, unique_state, meta,
+                         tenant)) {
+        ++counters.commit_rejects_size;
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     std::vector<uint64_t> key_sizes;
     std::vector<uint64_t> state_sizes;
     if (!AcquireSnapshotRefsLocked(tenant, unique_keys, &key_sizes)) {
@@ -328,7 +401,10 @@ SnapshotRemovedSinceResponse MasterService::SnapshotRemovedSince(
 SnapshotStats MasterService::GetSnapshotStats() {
     std::lock_guard<std::mutex> lock(snapshot_mutex_);
     DrainLostSnapshotObjectsLocked();
-    return snapshot_table_.Stats();
+    SnapshotStats stats = snapshot_table_.Stats();
+    stats.object_evict_bytes =
+        object_evict_bytes_.load(std::memory_order_relaxed);
+    return stats;
 }
 
 SnapshotTableImage MasterService::ExportSnapshotTable() {
@@ -352,12 +428,7 @@ MasterService::SnapshotObjectRefsForTest() {
     return refs;
 }
 
-bool MasterService::TryFreeSnapshotBlock(const TenantId& tenant_id,
-                                         const std::string& key) {
-    MetadataAccessorRW accessor(this, ObjectIdentity{tenant_id, key});
-    if (!accessor.IsPublished()) {
-        return true;
-    }
+bool MasterService::TryFreeSnapshotBlock(MetadataAccessorRW& accessor) {
     auto& metadata = accessor.Get();
     // Referenced again, or pinned by its writer: not ours to delete.
     if (metadata.IsHardPinned()) {
@@ -370,7 +441,9 @@ bool MasterService::TryFreeSnapshotBlock(const TenantId& tenant_id,
         return false;
     }
     if (enable_ha_ && enable_oplog_) {
-        return MarkRemovedAndPersist(tenant_id, key, metadata).has_value();
+        return MarkRemovedAndPersist(accessor.GetTenantId(), accessor.GetKey(),
+                                     metadata)
+            .has_value();
     }
     accessor.Erase();
     return true;
@@ -386,29 +459,40 @@ void MasterService::RetrySnapshotBlockFrees() {
     for (size_t n = snapshot_pending_frees_.size(); n > 0; --n) {
         auto pending = std::move(snapshot_pending_frees_.front());
         snapshot_pending_frees_.pop_front();
-        if (!TryFreeSnapshotBlock(pending.first, pending.second)) {
-            snapshot_pending_frees_.push_back(std::move(pending));
+        // Holds the key only while it still holds the same publication.
+        MetadataAccessorRW accessor(this, pending.tenant_id, pending.ref);
+        if (!accessor.IsPublished() ||
+            !accessor.Get().snapshot_free_pending) {
+            continue;  // gone, republished, or reused in place
         }
+        if (TryFreeSnapshotBlock(accessor)) {
+            continue;
+        }
+        snapshot_pending_frees_.push_back(std::move(pending));
     }
 }
 
-void MasterService::SnapshotLruEvict() {
+void MasterService::SnapshotLruEvict(bool allocation_pressure,
+                                     bool objects_released) {
     const StorageUsage usage = segment_manager_.GetMemoryUsage();
     if (usage.capacity_bytes == 0) {
         return;
     }
     const double capacity = static_cast<double>(usage.capacity_bytes);
-    const double used = static_cast<double>(usage.used_bytes);
-    // Free down to the high watermark less eviction_ratio, as BatchEvict
-    // aims; an allocation failure asks for eviction_ratio of the capacity.
-    double to_free =
-        used - std::max(0.0, eviction_high_watermark_ratio_ - eviction_ratio_) *
-                   capacity;
-    if (usage.used_ratio() <= eviction_high_watermark_ratio_) {
-        to_free = 0.0;
-    }
-    if (need_mem_eviction_.load(std::memory_order_relaxed)) {
-        to_free = std::max(to_free, std::max(eviction_ratio_ * capacity, 1.0));
+    // Pressure ordinary object eviction could not relieve: it released
+    // nothing this round (no unreferenced object left, or all leased).
+    double wanted = 0.0;
+    if (!objects_released) {
+        if (usage.used_ratio() > eviction_high_watermark_ratio_) {
+            wanted = static_cast<double>(usage.used_bytes) -
+                     std::max(0.0, eviction_high_watermark_ratio_ -
+                                       eviction_ratio_) *
+                         capacity;
+        }
+        if (allocation_pressure) {
+            wanted =
+                std::max(wanted, std::max(eviction_ratio_ * capacity, 1.0));
+        }
     }
     const double referenced_limit =
         snapshot_lru_capacity_ratio_ > 0.0
@@ -417,6 +501,9 @@ void MasterService::SnapshotLruEvict() {
 
     std::lock_guard<std::mutex> lock(snapshot_mutex_);
     DrainLostSnapshotObjectsLocked();
+    // Bounded by what snapshots hold: the rest is not theirs to free.
+    const double to_free = std::min(
+        wanted, static_cast<double>(snapshot_table_.ReferencedBytes()));
     uint64_t freed = 0;
     size_t state_only = 0;
     size_t leaves = 0;
@@ -440,9 +527,11 @@ void MasterService::SnapshotLruEvict() {
             ++counters.evict_state_only;
         }
     }
+    counters.snapshot_evict_bytes += freed;
     if (state_only + leaves > 0) {
         LOG(INFO) << "[SNAPSHOT-EVICT] leaves=" << leaves
                   << " state_only=" << state_only << " freed_bytes=" << freed
+                  << " to_free=" << to_free
                   << " nodes=" << snapshot_table_.Size()
                   << " nodes_with_state=" << snapshot_table_.NodesWithState();
     }

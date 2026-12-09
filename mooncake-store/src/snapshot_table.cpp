@@ -1,6 +1,7 @@
 #include "snapshot_table.h"
 
 #include <algorithm>
+#include <chrono>
 #include <string_view>
 
 namespace mooncake {
@@ -51,8 +52,14 @@ bool SnapshotTable::Touch(const std::string& id) {
     return true;
 }
 
-void SnapshotTable::AddRef(const TenantId& tenant_id, const std::string& key,
-                           uint64_t size, bool state) {
+SnapshotTable::SnapshotTable() {
+    // Distinct per master instance: nanoseconds since the epoch.
+    counters_.removed_log_epoch = static_cast<uint64_t>(
+        std::chrono::system_clock::now().time_since_epoch().count());
+}
+
+void SnapshotTable::AddRef(const std::string& id, const TenantId& tenant_id,
+                           const std::string& key, uint64_t size, bool state) {
     auto [it, inserted] = objects_.try_emplace(ObjectId(tenant_id, key));
     Object& object = it->second;
     if (inserted) {
@@ -61,6 +68,7 @@ void SnapshotTable::AddRef(const TenantId& tenant_id, const std::string& key,
         object.size = size;
         referenced_bytes_ += size;
     }
+    object.users.emplace_back(id, state);
     if (state) {
         if (object.state_refs++ == 0) {
             ++state_objects_;
@@ -74,8 +82,9 @@ void SnapshotTable::AddRef(const TenantId& tenant_id, const std::string& key,
     }
 }
 
-void SnapshotTable::DropRef(const TenantId& tenant_id, const std::string& key,
-                            bool state, Effects* effects) {
+void SnapshotTable::DropRef(const std::string& id, const TenantId& tenant_id,
+                            const std::string& key, bool state,
+                            Effects* effects) {
     auto it = objects_.find(ObjectId(tenant_id, key));
     if (it == objects_.end()) {
         return;
@@ -84,6 +93,12 @@ void SnapshotTable::DropRef(const TenantId& tenant_id, const std::string& key,
     uint32_t& refs = state ? object.state_refs : object.kv_refs;
     if (refs == 0) {
         return;
+    }
+    auto user = std::find(object.users.begin(), object.users.end(),
+                          std::pair<std::string, bool>(id, state));
+    if (user != object.users.end()) {
+        *user = std::move(object.users.back());
+        object.users.pop_back();
     }
     if (--refs == 0) {
         if (state) {
@@ -113,10 +128,10 @@ void SnapshotTable::Insert(const std::string& id, const TenantId& tenant_id,
                            const std::vector<uint64_t>& state_sizes,
                            const std::string& meta) {
     for (size_t i = 0; i < keys.size(); ++i) {
-        AddRef(tenant_id, keys[i], key_sizes[i], /*state=*/false);
+        AddRef(id, tenant_id, keys[i], key_sizes[i], /*state=*/false);
     }
     for (size_t i = 0; i < state_keys.size(); ++i) {
-        AddRef(tenant_id, state_keys[i], state_sizes[i], /*state=*/true);
+        AddRef(id, tenant_id, state_keys[i], state_sizes[i], /*state=*/true);
     }
     if (!parent.empty()) {
         nodes_.at(parent).children.insert(id);
@@ -137,7 +152,8 @@ void SnapshotTable::AttachState(const std::string& id,
                                 const std::vector<uint64_t>& state_sizes) {
     Node& node = nodes_.at(id);
     for (size_t i = 0; i < state_keys.size(); ++i) {
-        AddRef(node.tenant_id, state_keys[i], state_sizes[i], /*state=*/true);
+        AddRef(id, node.tenant_id, state_keys[i], state_sizes[i],
+               /*state=*/true);
     }
     node.state_keys = std::move(state_keys);
     node.has_state = true;
@@ -152,7 +168,7 @@ void SnapshotTable::DropStateOnly(const std::string& id, Node& node,
     }
     effects->state_dropped.push_back(id);
     for (const auto& key : node.state_keys) {
-        DropRef(node.tenant_id, key, /*state=*/true, effects);
+        DropRef(id, node.tenant_id, key, /*state=*/true, effects);
     }
     node.state_keys.clear();
     node.has_state = false;
@@ -163,7 +179,7 @@ void SnapshotTable::EraseNode(const std::string& id, Effects* effects) {
     auto it = nodes_.find(id);
     Node& node = it->second;
     for (const auto& key : node.keys) {
-        DropRef(node.tenant_id, key, /*state=*/false, effects);
+        DropRef(id, node.tenant_id, key, /*state=*/false, effects);
     }
     if (!node.parent.empty()) {
         auto parent = nodes_.find(node.parent);
@@ -228,16 +244,11 @@ void SnapshotTable::ObjectsLost(
     }
     std::vector<std::string> lost_state;
     std::vector<std::string> lost_kv;
-    for (const auto& [id, node] : nodes_) {
-        auto lists = [&](const std::vector<std::string>& keys) {
-            return std::any_of(keys.begin(), keys.end(), [&](const auto& key) {
-                return scoped_keys.count(ObjectId(node.tenant_id, key)) > 0;
-            });
-        };
-        if (lists(node.keys)) {
-            lost_kv.push_back(id);
-        } else if (node.has_state && lists(node.state_keys)) {
-            lost_state.push_back(id);
+    for (const auto& scoped : scoped_keys) {
+        auto it = objects_.find(scoped);
+        if (it == objects_.end()) continue;
+        for (const auto& [id, state] : it->second.users) {
+            (state ? lost_state : lost_kv).push_back(id);
         }
     }
     for (const auto& id : lost_kv) {
@@ -266,9 +277,13 @@ const std::string* SnapshotTable::LruVictim() const {
 
 void SnapshotTable::LogRemoved(const std::string& id) {
     removed_log_.push_back(id);
-    if (removed_log_.size() > kRemovedLogCapacity) {
+    removed_log_bytes_ += id.size();
+    while (removed_log_.size() > kRemovedLogCapacity ||
+           removed_log_bytes_ > kRemovedLogMaxBytes) {
+        removed_log_bytes_ -= removed_log_.front().size();
         removed_log_.pop_front();
         ++removed_base_;
+        ++counters_.removed_log_truncated;
     }
 }
 
@@ -276,6 +291,8 @@ SnapshotRemovedSinceResponse SnapshotTable::RemovedSince(
     uint64_t cursor) const {
     SnapshotRemovedSinceResponse response;
     response.cursor = removed_base_ + removed_log_.size();
+    response.epoch = counters_.removed_log_epoch;
+    response.truncated = cursor < removed_base_ || cursor > response.cursor;
     const uint64_t begin = std::max(cursor, removed_base_);
     for (uint64_t c = begin; c < response.cursor; ++c) {
         response.removed.push_back(removed_log_[c - removed_base_]);
