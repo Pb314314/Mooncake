@@ -487,7 +487,7 @@ void MasterService::SnapshotLruEvict(bool allocation_pressure,
             ? snapshot_lru_capacity_ratio_ * capacity
             : std::numeric_limits<double>::infinity();
 
-    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    std::unique_lock<std::mutex> lock(snapshot_mutex_);
     DrainLostSnapshotObjectsLocked();
     const double referenced =
         static_cast<double>(snapshot_table_.ReferencedBytes());
@@ -510,30 +510,44 @@ void MasterService::SnapshotLruEvict(bool allocation_pressure,
     }
     // Bounded by what snapshots hold: the rest is not theirs to free.
     const double to_free = std::min(wanted, referenced);
+    // Victims are taken in chunks, releasing snapshot_mutex_ in between, so
+    // lookups and commits are not held up for a whole round (a round can
+    // drop thousands of nodes).
+    constexpr size_t kVictimsPerLock = 32;
     uint64_t freed = 0;
     size_t state_only = 0;
     size_t leaves = 0;
-    auto& counters = snapshot_table_.Counters();
-    while (snapshot_table_.NodesWithState() > 0 &&
-           (static_cast<double>(freed) < to_free ||
-            static_cast<double>(snapshot_table_.ReferencedBytes()) >
-                referenced_limit)) {
-        const std::string id = *snapshot_table_.LruVictim();
-        const bool leaf = snapshot_table_.Find(id)->children.empty();
-        SnapshotTable::Effects effects;
-        snapshot_table_.DropState(id, &effects);
-        snapshot_table_.LogRemoved(id);
-        PersistSnapshotEffectsLocked(effects);
-        ApplySnapshotEffectsLocked(effects, &freed);
-        if (leaf) {
-            ++leaves;
-            ++counters.evict_leaf;
-        } else {
-            ++state_only;
-            ++counters.evict_state_only;
+    for (;;) {
+        auto& counters = snapshot_table_.Counters();
+        size_t taken = 0;
+        while (taken < kVictimsPerLock &&
+               snapshot_table_.NodesWithState() > 0 &&
+               (static_cast<double>(freed) < to_free ||
+                static_cast<double>(snapshot_table_.ReferencedBytes()) >
+                    referenced_limit)) {
+            const std::string id = *snapshot_table_.LruVictim();
+            const bool leaf = snapshot_table_.Find(id)->children.empty();
+            SnapshotTable::Effects effects;
+            snapshot_table_.DropState(id, &effects);
+            snapshot_table_.LogRemoved(id);
+            PersistSnapshotEffectsLocked(effects);
+            uint64_t victim_freed = 0;
+            ApplySnapshotEffectsLocked(effects, &victim_freed);
+            freed += victim_freed;
+            counters.snapshot_evict_bytes += victim_freed;
+            ++taken;
+            if (leaf) {
+                ++leaves;
+                ++counters.evict_leaf;
+            } else {
+                ++state_only;
+                ++counters.evict_state_only;
+            }
         }
+        if (taken < kVictimsPerLock) break;
+        lock.unlock();
+        lock.lock();
     }
-    counters.snapshot_evict_bytes += freed;
     if (state_only + leaves > 0) {
         LOG(INFO) << "[SNAPSHOT-EVICT] leaves=" << leaves
                   << " state_only=" << state_only << " freed_bytes=" << freed
