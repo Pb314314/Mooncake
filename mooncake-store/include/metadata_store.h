@@ -231,6 +231,17 @@ class MetadataStore {
         const WeightResidencyOperation& operation) = 0;
     virtual std::optional<WeightResidencyOperation> GetWeightOperation(
         uint64_t operation_id) const = 0;
+
+    // Snapshot tree page table records (SNAPSHOT_NODE_* OpLog entries). A
+    // store that does not keep them accepts and drops them.
+    virtual bool PutSnapshotNode(const SnapshotNodeRecord& record) {
+        (void)record;
+        return true;
+    }
+    virtual bool EraseSnapshotNode(const std::string& id) {
+        (void)id;
+        return true;
+    }
 };
 
 }  // namespace mooncake

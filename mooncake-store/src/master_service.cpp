@@ -3763,6 +3763,18 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyState(
     auto result = RestoreFromStandbyStateCore(
         legacy_objects, metadata_store, initial_oplog_sequence_id, segments,
         chunk_object_count, expected_max_replica_id, legacy_weight_metadata);
+    if (result.has_value()) {
+        const SnapshotTableImage* image = nullptr;
+        SnapshotTableImage from_store;
+        if (metadata_store != nullptr) {
+            from_store = metadata_store->SnapshotNodes();
+            image = &from_store;
+        } else if (legacy_weight_metadata != nullptr &&
+                   legacy_weight_metadata->snapshot_table.has_value()) {
+            image = &legacy_weight_metadata->snapshot_table.value();
+        }
+        RestoreSnapshotTable(image != nullptr ? *image : SnapshotTableImage{});
+    }
 
     lifecycle_state_.store(result.has_value() ? RestoreLifecycleState::kReady
                                               : RestoreLifecycleState::kFailed,

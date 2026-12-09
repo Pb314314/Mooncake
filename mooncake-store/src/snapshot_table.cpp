@@ -24,6 +24,24 @@ const SnapshotTable::Node* SnapshotTable::Find(const std::string& id) const {
     return it == nodes_.end() ? nullptr : &it->second;
 }
 
+std::optional<SnapshotNodeRecord> SnapshotTable::RecordOf(
+    const std::string& id) const {
+    auto it = nodes_.find(id);
+    if (it == nodes_.end()) {
+        return std::nullopt;
+    }
+    const Node& node = it->second;
+    return SnapshotNodeRecord{
+        .id = id,
+        .tenant_id = std::string(node.tenant_id.value()),
+        .parent = node.parent,
+        .keys = node.keys,
+        .state_keys = node.state_keys,
+        .meta = node.meta,
+        .has_state = node.has_state,
+    };
+}
+
 bool SnapshotTable::Touch(const std::string& id) {
     auto it = nodes_.find(id);
     if (it == nodes_.end() || !it->second.has_state) {
@@ -297,18 +315,37 @@ SnapshotTableImage SnapshotTable::Export() const {
         }
     }
     for (const std::string* id : order) {
-        const Node& node = nodes_.at(*id);
-        image.nodes.push_back(SnapshotNodeRecord{
-            .id = *id,
-            .tenant_id = std::string(node.tenant_id.value()),
-            .parent = node.parent,
-            .keys = node.keys,
-            .state_keys = node.state_keys,
-            .meta = node.meta,
-            .has_state = node.has_state,
-        });
+        image.nodes.push_back(*RecordOf(*id));
     }
     image.lru.assign(lru_.rbegin(), lru_.rend());
+    return image;
+}
+
+SnapshotTableImage SnapshotTable::ImageFromRecords(
+    std::vector<SnapshotNodeRecord> records) {
+    SnapshotTableImage image;
+    std::unordered_map<std::string_view, std::vector<size_t>> children;
+    std::unordered_set<std::string_view> ids;
+    for (const auto& record : records) ids.insert(record.id);
+    std::vector<size_t> order;
+    order.reserve(records.size());
+    for (size_t i = 0; i < records.size(); ++i) {
+        const auto& record = records[i];
+        if (record.has_state) image.lru.push_back(record.id);
+        if (record.parent.empty() || ids.count(record.parent) == 0) {
+            order.push_back(i);
+        } else {
+            children[record.parent].push_back(i);
+        }
+    }
+    for (size_t i = 0; i < order.size(); ++i) {
+        auto it = children.find(records[order[i]].id);
+        if (it == children.end()) continue;
+        order.insert(order.end(), it->second.begin(), it->second.end());
+    }
+    // A parent cycle never reaches a root: such records are left out.
+    image.nodes.reserve(order.size());
+    for (size_t i : order) image.nodes.push_back(std::move(records[i]));
     return image;
 }
 

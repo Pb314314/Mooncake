@@ -104,12 +104,101 @@ void MasterService::DrainLostSnapshotObjectsLocked() {
     for (const auto& id : effects.state_dropped) {
         snapshot_table_.LogRemoved(id);
     }
+    PersistSnapshotEffectsLocked(effects);
     ApplySnapshotEffectsLocked(effects, nullptr, &lost);
     if (!effects.state_dropped.empty() || !effects.freed.empty()) {
         LOG(WARNING) << "[SNAPSHOT] referenced objects lost=" << lost.size()
                      << " nodes_lost_state=" << effects.state_dropped.size()
                      << " nodes_freed=" << effects.freed.size();
     }
+}
+
+void MasterService::PersistSnapshotNodesLocked(
+    const std::vector<std::string>& ids) {
+    if (!enable_oplog_ || !ordered_oplog_writer_ || ids.empty()) {
+        return;
+    }
+    std::unordered_set<std::string> seen;
+    for (const auto& id : ids) {
+        if (!seen.insert(id).second) {
+            continue;
+        }
+        auto record = snapshot_table_.RecordOf(id);
+        tl::expected<uint64_t, ErrorCode> appended;
+        if (record) {
+            auto bytes = struct_pack::serialize(*record);
+            appended = AppendOpLogVisibleBeforeDurable(
+                OpType::SNAPSHOT_NODE_UPSERT,
+                std::string(TenantId::kDefaultValue), id,
+                std::string(bytes.begin(), bytes.end()));
+        } else {
+            appended = AppendOpLogVisibleBeforeDurable(
+                OpType::SNAPSHOT_NODE_ERASE,
+                std::string(TenantId::kDefaultValue), id, std::string());
+        }
+        if (!appended) {
+            LOG(WARNING) << "[SNAPSHOT] oplog append failed, id=" << id
+                         << " error=" << toString(appended.error());
+        }
+    }
+}
+
+void MasterService::PersistSnapshotEffectsLocked(
+    const SnapshotTable::Effects& effects) {
+    std::vector<std::string> ids = effects.state_dropped;
+    ids.insert(ids.end(), effects.freed.begin(), effects.freed.end());
+    PersistSnapshotNodesLocked(ids);
+}
+
+void MasterService::RestoreSnapshotTable(const SnapshotTableImage& image) {
+    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    {
+        std::lock_guard<std::mutex> lost_lock(snapshot_lost_mutex_);
+        snapshot_lost_.clear();
+        snapshot_has_lost_.store(false, std::memory_order_release);
+    }
+    snapshot_pending_frees_.clear();
+    size_t invalidated = 0;
+    {
+        std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+        invalidated = snapshot_table_.Import(
+            image,
+            [&](const TenantId& tenant_id,
+                const std::string& key) -> std::optional<uint64_t> {
+                // Present, not necessarily readable yet: restored replicas
+                // await their segment's remount. One that never comes back
+                // is erased later, which drops what depends on it.
+                MetadataAccessorRW accessor(this,
+                                            ObjectIdentity{tenant_id, key});
+                if (!accessor.Exists()) {
+                    return std::nullopt;
+                }
+                return accessor.Get().TotalLength();
+            });
+        // Refcounts are not persisted: rebuild them from the table.
+        snapshot_table_.ForEachObject([&](const TenantId& tenant_id,
+                                          const std::string& key,
+                                          uint32_t refs) {
+            MetadataAccessorRW accessor(this, ObjectIdentity{tenant_id, key});
+            if (accessor.IsPublished()) {
+                accessor.Get().snapshot_refs = refs;
+            }
+        });
+    }
+    // Log what validation changed, so standbys of this master converge.
+    std::vector<std::string> changed;
+    for (const auto& record : image.nodes) {
+        const auto* node = snapshot_table_.Find(record.id);
+        if (node == nullptr || node->has_state != record.has_state) {
+            changed.push_back(record.id);
+        }
+    }
+    PersistSnapshotNodesLocked(changed);
+    LOG(INFO) << "[SNAPSHOT] restored nodes=" << snapshot_table_.Size()
+              << " nodes_with_state=" << snapshot_table_.NodesWithState()
+              << " from_image=" << image.nodes.size()
+              << " invalidated=" << invalidated
+              << " changed=" << changed.size();
 }
 
 tl::expected<void, ErrorCode> MasterService::SnapshotCommit(
@@ -141,6 +230,7 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommit(
         }
         snapshot_table_.AttachState(id, unique_state, state_sizes);
         ++counters.state_attaches;
+        PersistSnapshotNodesLocked({id});
         return {};
     }
 
@@ -169,6 +259,7 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommit(
     snapshot_table_.Insert(id, tenant, parent, std::move(unique_keys),
                            key_sizes, unique_state, state_sizes, meta);
     ++counters.commits_ok;
+    PersistSnapshotNodesLocked({id});
     return {};
 }
 
@@ -222,6 +313,7 @@ std::vector<int> MasterService::SnapshotRemove(
             results[i] = toInt(ErrorCode::OBJECT_NOT_FOUND);
         }
     }
+    PersistSnapshotEffectsLocked(effects);
     ApplySnapshotEffectsLocked(effects, nullptr);
     return results;
 }
@@ -338,6 +430,7 @@ void MasterService::SnapshotLruEvict() {
         SnapshotTable::Effects effects;
         snapshot_table_.DropState(id, &effects);
         snapshot_table_.LogRemoved(id);
+        PersistSnapshotEffectsLocked(effects);
         ApplySnapshotEffectsLocked(effects, &freed);
         if (leaf) {
             ++leaves;

@@ -92,6 +92,9 @@ struct SnapshotNodeRecord {
     std::vector<std::string> state_keys;
     std::string meta;
     bool has_state{false};
+
+    friend bool operator==(const SnapshotNodeRecord&,
+                           const SnapshotNodeRecord&) = default;
 };
 YLT_REFL(SnapshotNodeRecord, id, tenant_id, parent, keys, state_keys, meta,
          has_state);
@@ -101,6 +104,9 @@ YLT_REFL(SnapshotNodeRecord, id, tenant_id, parent, keys, state_keys, meta,
 struct SnapshotTableImage {
     std::vector<SnapshotNodeRecord> nodes;
     std::vector<std::string> lru;
+
+    friend bool operator==(const SnapshotTableImage&,
+                           const SnapshotTableImage&) = default;
 };
 YLT_REFL(SnapshotTableImage, nodes, lru);
 
@@ -146,6 +152,8 @@ class SnapshotTable {
         const std::vector<std::string>& keys);
 
     const Node* Find(const std::string& id) const;
+    // `id` as persisted, or nullopt if absent.
+    std::optional<SnapshotNodeRecord> RecordOf(const std::string& id) const;
     // Marks `id` most recently used if it has state; false otherwise.
     bool Touch(const std::string& id);
 
@@ -188,6 +196,11 @@ class SnapshotTable {
                                  uint32_t refs)>& fn) const;
 
     SnapshotTableImage Export() const;
+    // An image from `records` in recency order (least recent first): parents
+    // before children, ids with state in that order. Records whose parent is
+    // missing are kept; Import drops them.
+    static SnapshotTableImage ImageFromRecords(
+        std::vector<SnapshotNodeRecord> records);
     // Replaces the table with `image` (from Export).
     // `object_size` answers whether an object is present and readable, and
     // its size. A node whose parent is absent or whose delta KV is missing

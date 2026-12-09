@@ -114,6 +114,24 @@ bool OpLogApplier::ApplyOpLogEntry(const OpLogEntry& entry) {
         case OpType::WEIGHT_LEASE_DELETE:
             applied = ApplyWeightLeaseDelete(entry);
             break;
+        case OpType::SNAPSHOT_NODE_UPSERT: {
+            SnapshotNodeRecord record;
+            if (struct_pack::deserialize_to(record, entry.payload) !=
+                    struct_pack::errc::ok ||
+                record.id != entry.object_key) {
+                // Skipped rather than stalling replay: a promotion validates
+                // the table anyway, so a lost node is only a cache miss.
+                LOG(ERROR) << "OpLogApplier: skipping bad SNAPSHOT_NODE_UPSERT,"
+                              " sequence_id="
+                           << entry.sequence_id << ", id=" << entry.object_key;
+                break;
+            }
+            applied = metadata_store_->PutSnapshotNode(record);
+            break;
+        }
+        case OpType::SNAPSHOT_NODE_ERASE:
+            applied = metadata_store_->EraseSnapshotNode(entry.object_key);
+            break;
         default:
             LOG(ERROR) << "OpLogApplier: unsupported op_type="
                        << static_cast<int>(entry.op_type)

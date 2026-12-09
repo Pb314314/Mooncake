@@ -87,8 +87,14 @@ class StandbyMetadataStore final : public MetadataStore {
     bool PutWeightOperation(const WeightResidencyOperation& operation) override;
     std::optional<WeightResidencyOperation> GetWeightOperation(
         uint64_t operation_id) const override;
+    // Also restores / exports the snapshot tree page table (carried in
+    // WeightMetadataSnapshot::snapshot_table).
     bool RestoreWeightMetadata(const WeightMetadataSnapshot& snapshot);
     WeightMetadataSnapshot SnapshotWeightMetadata() const;
+
+    bool PutSnapshotNode(const SnapshotNodeRecord& record) override;
+    bool EraseSnapshotNode(const std::string& id) override;
+    SnapshotTableImage SnapshotNodes() const;
 
     void Snapshot(std::vector<StandbyObjectEntry>& out) const;
     bool ValidateReplicaIds(ReplicaID& max_replica_id) const;
@@ -108,6 +114,14 @@ class StandbyMetadataStore final : public MetadataStore {
     std::unordered_map<uint64_t, WeightResidencyOperation> weight_operations_;
     uint64_t next_weight_lease_id_{1};
     uint64_t next_weight_operation_id_{1};
+    // Snapshot tree nodes by id, with the sequence of their last upsert (an
+    // approximation of recency: lookups are not logged).
+    std::unordered_map<std::string, std::pair<uint64_t, SnapshotNodeRecord>>
+        snapshot_nodes_;
+    uint64_t snapshot_node_seq_{0};
+
+    SnapshotTableImage SnapshotNodesLocked() const;
+    void RestoreSnapshotNodesLocked(const SnapshotTableImage& image);
 };
 
 }  // namespace mooncake

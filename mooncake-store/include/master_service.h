@@ -1676,6 +1676,15 @@ class MasterService {
         const std::unordered_set<std::string>* lost = nullptr);
     // Applies the referenced objects that disappeared since the last call.
     void DrainLostSnapshotObjectsLocked();
+    // Logs the current record of each of `ids` (or its removal) to the
+    // OpLog, when there is one. Best effort: a restore validates the table
+    // against the objects it has, so a lost entry costs at most a node.
+    void PersistSnapshotNodesLocked(const std::vector<std::string>& ids);
+    void PersistSnapshotEffectsLocked(const SnapshotTable::Effects& effects);
+    // Replaces the table with `image` after a restore: rebuilds refcounts
+    // (ObjectMetadata::snapshot_refs) and drops what the restored objects no
+    // longer back, logging the differences.
+    void RestoreSnapshotTable(const SnapshotTableImage& image);
     // Called by EraseMetadata for an object erased while referenced.
     void NoteSnapshotObjectLost(const TenantId& tenant_id,
                                 const std::string& key);

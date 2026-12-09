@@ -87,6 +87,60 @@ void StandbyMetadataStore::Clear() {
     weight_operations_.clear();
     next_weight_lease_id_ = 1;
     next_weight_operation_id_ = 1;
+    snapshot_nodes_.clear();
+}
+
+bool StandbyMetadataStore::PutSnapshotNode(const SnapshotNodeRecord& record) {
+    if (record.id.empty()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    snapshot_nodes_[record.id] = {++snapshot_node_seq_, record};
+    return true;
+}
+
+bool StandbyMetadataStore::EraseSnapshotNode(const std::string& id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    snapshot_nodes_.erase(id);
+    return true;
+}
+
+SnapshotTableImage StandbyMetadataStore::SnapshotNodesLocked() const {
+    std::vector<std::pair<uint64_t, const SnapshotNodeRecord*>> ordered;
+    ordered.reserve(snapshot_nodes_.size());
+    for (const auto& [id, entry] : snapshot_nodes_) {
+        ordered.emplace_back(entry.first, &entry.second);
+    }
+    std::sort(ordered.begin(), ordered.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<SnapshotNodeRecord> records;
+    records.reserve(ordered.size());
+    for (const auto& [seq, record] : ordered) {
+        records.push_back(*record);
+    }
+    return SnapshotTable::ImageFromRecords(std::move(records));
+}
+
+void StandbyMetadataStore::RestoreSnapshotNodesLocked(
+    const SnapshotTableImage& image) {
+    snapshot_nodes_.clear();
+    snapshot_node_seq_ = 0;
+    // Structure first, then recency: ids in image.lru get the latest
+    // sequence numbers, least recent first.
+    for (const auto& record : image.nodes) {
+        snapshot_nodes_[record.id] = {++snapshot_node_seq_, record};
+    }
+    for (const auto& id : image.lru) {
+        auto it = snapshot_nodes_.find(id);
+        if (it != snapshot_nodes_.end()) {
+            it->second.first = ++snapshot_node_seq_;
+        }
+    }
+}
+
+SnapshotTableImage StandbyMetadataStore::SnapshotNodes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return SnapshotNodesLocked();
 }
 
 bool StandbyMetadataStore::PutWeightMetadata(
@@ -233,6 +287,8 @@ bool StandbyMetadataStore::RestoreWeightMetadata(
     weight_operations_ = std::move(operations);
     next_weight_lease_id_ = snapshot.next_lease_id;
     next_weight_operation_id_ = snapshot.next_operation_id;
+    RestoreSnapshotNodesLocked(
+        snapshot.snapshot_table.value_or(SnapshotTableImage{}));
     return true;
 }
 
@@ -269,6 +325,9 @@ WeightMetadataSnapshot StandbyMetadataStore::SnapshotWeightMetadata() const {
               [](const auto& lhs, const auto& rhs) {
                   return lhs.operation_id < rhs.operation_id;
               });
+    if (!snapshot_nodes_.empty()) {
+        snapshot.snapshot_table = SnapshotNodesLocked();
+    }
     return snapshot;
 }
 
