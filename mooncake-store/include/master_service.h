@@ -1705,11 +1705,12 @@ class MasterService {
     void RetrySnapshotBlockFrees();
     // Snapshot LRU eviction over nodes with state: a leaf loses its state and
     // is freed (cascading), an interior node loses only its state. Memory
-    // pressure is first left to ordinary object eviction; snapshots cover
-    // what that left of the round's target: usage still past the high
-    // watermark (down to the watermark less eviction_ratio), or, after an
-    // allocation failure, eviction_ratio of capacity less the bytes
-    // `object_released_bytes` it released. Bounded by the bytes snapshots
+    // pressure (usage past the high watermark; target: the watermark less
+    // eviction_ratio) is first left to ordinary object eviction. In a round
+    // where that released nothing (`object_released_bytes` 0), snapshots
+    // cover the whole excess; otherwise only their own bytes above the
+    // target. After an allocation failure, also eviction_ratio of capacity
+    // less what object eviction released. Bounded by the bytes snapshots
     // reference. With --snapshot_lru_capacity_ratio > 0 also while
     // referenced bytes exceed that share of capacity. Eviction thread only.
     void SnapshotLruEvict(bool allocation_pressure,

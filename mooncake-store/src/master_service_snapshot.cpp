@@ -479,21 +479,9 @@ void MasterService::SnapshotLruEvict(bool allocation_pressure,
         return;
     }
     const double capacity = static_cast<double>(usage.capacity_bytes);
-    // Pressure ordinary object eviction (which ran first this round) left:
-    // `usage` is read after it. Gating on "it released nothing" starves
-    // snapshots whenever writers keep leaving small orphans behind.
-    double wanted = 0.0;
-    if (usage.used_ratio() > eviction_high_watermark_ratio_) {
-        wanted = static_cast<double>(usage.used_bytes) -
-                 std::max(0.0, eviction_high_watermark_ratio_ -
-                                   eviction_ratio_) *
-                     capacity;
-    }
-    if (allocation_pressure) {
-        const double target = std::max(eviction_ratio_ * capacity, 1.0);
-        wanted = std::max(
-            wanted, target - static_cast<double>(object_released_bytes));
-    }
+    const double target =
+        std::max(0.0, eviction_high_watermark_ratio_ - eviction_ratio_) *
+        capacity;
     const double referenced_limit =
         snapshot_lru_capacity_ratio_ > 0.0
             ? snapshot_lru_capacity_ratio_ * capacity
@@ -501,9 +489,27 @@ void MasterService::SnapshotLruEvict(bool allocation_pressure,
 
     std::lock_guard<std::mutex> lock(snapshot_mutex_);
     DrainLostSnapshotObjectsLocked();
+    const double referenced =
+        static_cast<double>(snapshot_table_.ReferencedBytes());
+    // `usage` is read after this round's ordinary object eviction, which
+    // goes first. While that still releases something, snapshots only come
+    // down to the post-eviction target by themselves (waiting for it to
+    // finish would starve them when writers keep leaving small orphans
+    // behind); once it releases nothing, they cover the whole excess.
+    double wanted = 0.0;
+    if (usage.used_ratio() > eviction_high_watermark_ratio_) {
+        const double excess = static_cast<double>(usage.used_bytes) - target;
+        wanted = object_released_bytes == 0
+                     ? excess
+                     : std::min(excess, referenced - target);
+    }
+    if (allocation_pressure) {
+        const double round = std::max(eviction_ratio_ * capacity, 1.0);
+        wanted = std::max(
+            wanted, round - static_cast<double>(object_released_bytes));
+    }
     // Bounded by what snapshots hold: the rest is not theirs to free.
-    const double to_free = std::min(
-        wanted, static_cast<double>(snapshot_table_.ReferencedBytes()));
+    const double to_free = std::min(wanted, referenced);
     uint64_t freed = 0;
     size_t state_only = 0;
     size_t leaves = 0;
