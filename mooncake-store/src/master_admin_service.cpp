@@ -1429,8 +1429,167 @@ void MasterAdminServer::HandleRemoveAll(coro_http::coro_http_request& req,
     });
 }
 
+struct HttpSnapshotMatchRequest {
+    std::string model_key;
+    uint64_t num_tokens{0};
+    std::vector<std::string> block_hashes;  // hex
+};
+YLT_REFL(HttpSnapshotMatchRequest, model_key, num_tokens, block_hashes);
+
+namespace {
+
+void AppendJsonString(std::string& out, std::string_view s) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    out.push_back('"');
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':
+                out += "\\\"";
+                break;
+            case '\\':
+                out += "\\\\";
+                break;
+            default:
+                if (c < 0x20) {
+                    out += "\\u00";
+                    out.push_back(kHex[c >> 4]);
+                    out.push_back(kHex[c & 0xf]);
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+        }
+    }
+    out.push_back('"');
+}
+
+// Lowercases `s` in place; false if it is empty or not hex.
+bool NormalizeHex(std::string& s) {
+    if (s.empty() || s.size() % 2 != 0) return false;
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'F') {
+            c = static_cast<char>(c - 'A' + 'a');
+        } else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+// POST /snapshot/match {"model_key", "num_tokens", "block_hashes": [hex]}
+// -> {"m_tokens", "snapshot_id", "namespace", "epoch", "checked", "status"}
+// (status 2 on a hit, 0 on a miss). Unknown model key: 404 with
+// error_code SNAPSHOT_MODEL_NOT_REGISTERED (-1801). Read-only.
+void MasterAdminServer::HandleSnapshotMatch(
+    coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
+    HttpSnapshotMatchRequest request;
+    try {
+        const auto body = req.get_body();
+        auto cursor = body.begin();
+        auto end = body.end();
+        struct_json::from_json(request, cursor, end);
+    } catch (const std::exception& e) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS,
+                           std::string("Invalid JSON body: ") + e.what());
+        return;
+    }
+    if (request.model_key.empty()) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS, "model_key is required");
+        return;
+    }
+    for (auto& hash : request.block_hashes) {
+        if (!NormalizeHex(hash)) {
+            WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                               ErrorCode::INVALID_PARAMS,
+                               "block_hashes must be hex strings");
+            return;
+        }
+    }
+    WithActiveService(resp, [&](auto service) {
+        auto result = service->SnapshotMatchHex(
+            request.model_key, request.block_hashes, request.num_tokens);
+        if (!result) {
+            WriteErrorResponse(
+                resp,
+                result.error() == ErrorCode::SNAPSHOT_MODEL_NOT_REGISTERED
+                    ? coro_http::status_type::not_found
+                    : ErrorCodeToHttpStatus(result.error()),
+                result.error());
+            return;
+        }
+        std::string json;
+        json.reserve(128 + result->snapshot_id.size() + result->ns.size());
+        json += "{\"m_tokens\":";
+        json += std::to_string(result->m_tokens);
+        json += ",\"snapshot_id\":";
+        AppendJsonString(json, result->snapshot_id);
+        json += ",\"namespace\":";
+        AppendJsonString(json, result->ns);
+        json += ",\"epoch\":";
+        json += std::to_string(result->epoch);
+        json += ",\"checked\":";
+        json += std::to_string(result->checked);
+        json += ",\"status\":";
+        json += result->m_tokens > 0 ? "2" : "0";
+        json += "}";
+        resp.add_header("Content-Type", "application/json; charset=utf-8");
+        resp.set_status_and_content(coro_http::status_type::ok,
+                                    std::move(json));
+    });
+}
+
+// GET /snapshot/registry[?model_key=...] -> {"namespaces": [{"model_key",
+// "namespace", "granularity", "hash_block_size", "lookahead", "resume"}]}
+void MasterAdminServer::HandleSnapshotRegistry(
+    coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
+    std::string model_key(req.get_query_value("model_key"));
+    WithActiveService(resp, [&](auto service) {
+        auto result = service->SnapshotRegistry(model_key);
+        if (!result) {
+            WriteErrorResponse(resp, ErrorCodeToHttpStatus(result.error()),
+                               result.error());
+            return;
+        }
+        std::string json = "{\"namespaces\":[";
+        bool first = true;
+        for (const auto& spec : *result) {
+            if (!first) json.push_back(',');
+            first = false;
+            json += "{\"model_key\":";
+            AppendJsonString(json, spec.model_key);
+            json += ",\"namespace\":";
+            AppendJsonString(json, spec.ns);
+            json += ",\"granularity\":" + std::to_string(spec.granularity);
+            json += ",\"hash_block_size\":" +
+                    std::to_string(spec.hash_block_size);
+            json += ",\"lookahead\":" + std::to_string(spec.lookahead);
+            json += ",\"resume\":";
+            AppendJsonString(json, spec.resume);
+            json.push_back('}');
+        }
+        json += "]}";
+        resp.add_header("Content-Type", "application/json; charset=utf-8");
+        resp.set_status_and_content(coro_http::status_type::ok,
+                                    std::move(json));
+    });
+}
+
 void MasterAdminServer::RegisterHandler() {
     using namespace coro_http;
+
+    http_server_.set_http_handler<POST>(
+        "/snapshot/match",
+        [this](coro_http_request& req, coro_http_response& resp) {
+            HandleSnapshotMatch(req, resp);
+        });
+    http_server_.set_http_handler<GET>(
+        "/snapshot/registry",
+        [this](coro_http_request& req, coro_http_response& resp) {
+            HandleSnapshotRegistry(req, resp);
+        });
 
     http_server_.set_http_handler<POST>(
         "/api/v1/soft_pin",
