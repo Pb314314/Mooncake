@@ -2690,14 +2690,22 @@ PYBIND11_MODULE(_store, m) {
             [](MooncakeStorePyWrapper &self, const std::string &id,
                const std::string &parent, const std::vector<std::string> &keys,
                const std::vector<std::string> &state_keys,
-               const std::string &meta) {
+               const std::string &meta,
+               const std::vector<std::string> &aliases) {
                 py::gil_scoped_release release;
-                auto result = self.store_->snapshot_commit(id, parent, keys,
-                                                           state_keys, meta);
+                // Without aliases, the original RPC (older masters lack the
+                // aliases one).
+                auto result =
+                    aliases.empty()
+                        ? self.store_->snapshot_commit(id, parent, keys,
+                                                       state_keys, meta)
+                        : self.store_->snapshot_commit_aliases(
+                              id, parent, keys, state_keys, meta, aliases);
                 return result ? 0 : toInt(result.error());
             },
             py::arg("id"), py::arg("parent"), py::arg("keys"),
             py::arg("state_keys"), py::arg("meta") = std::string(),
+            py::arg("aliases") = std::vector<std::string>(),
             "Commit snapshot tree node `id` under `parent` (\"\" for a root) "
             "with its delta KV object `keys` and its `state_keys`. Atomic. "
             "Returns 0 on success; SNAPSHOT_PARENT_NOT_FOUND (-1800) if the "
@@ -2709,7 +2717,103 @@ PYBIND11_MODULE(_store, m) {
             "tenant. On an existing node: with state, touches it; without "
             "state, attaches `state_keys` as its state. Never changes an "
             "existing node's parent or keys. meta is bytes (str is accepted "
-            "and UTF-8 encoded); snapshot_get returns it as bytes.")
+            "and UTF-8 encoded); snapshot_get returns it as bytes. "
+            "`aliases` (kv_prefix namespaces): ids of the earlier resume "
+            "positions the node's delta KV covers; each resolves to the node "
+            "in snapshot_lookup / snapshot_match while it lives, and may be "
+            "named as a later commit's parent.")
+        .def(
+            "snapshot_register",
+            [](MooncakeStorePyWrapper &self, const std::string &model_key,
+               const std::string &ns, uint32_t granularity,
+               uint32_t hash_block_size, uint32_t lookahead,
+               const std::string &resume) {
+                py::gil_scoped_release release;
+                SnapshotNamespaceSpec spec{.model_key = model_key,
+                                           .ns = ns,
+                                           .granularity = granularity,
+                                           .hash_block_size = hash_block_size,
+                                           .lookahead = lookahead,
+                                           .resume = resume};
+                auto result = self.store_->snapshot_register(spec);
+                return result ? 0 : toInt(result.error());
+            },
+            py::arg("model_key"), py::arg("namespace"),
+            py::arg("granularity"), py::arg("hash_block_size"),
+            py::arg("lookahead") = 0, py::arg("resume") = "state",
+            "Register snapshot namespace `namespace` under `model_key` for "
+            "snapshot_match: resume positions are positive multiples of "
+            "`granularity` tokens, block hashes cover `hash_block_size` "
+            "tokens each, `lookahead` is the engine's hash lookahead, and "
+            "`resume` is \"state\" (only nodes with state are resume points) "
+            "or \"kv_prefix\" (any position a live node's KV chain covers, "
+            "through commit aliases). Idempotent. Returns 0; "
+            "SNAPSHOT_REGISTRY_CONFLICT (-1802) if the namespace is "
+            "registered with other parameters or the model key's other "
+            "namespaces use another hash_block_size; INVALID_PARAMS (-600) "
+            "for a bad spec or a full registry.")
+        .def(
+            "snapshot_registry",
+            [](MooncakeStorePyWrapper &self, const std::string &model_key) {
+                tl::expected<std::vector<SnapshotNamespaceSpec>, ErrorCode>
+                    result;
+                {
+                    py::gil_scoped_release release;
+                    result = self.store_->snapshot_registry(model_key);
+                }
+                if (!result) {
+                    throw std::runtime_error("snapshot_registry failed: " +
+                                             toString(result.error()));
+                }
+                py::list out;
+                for (const auto &spec : *result) {
+                    py::dict d;
+                    d["model_key"] = spec.model_key;
+                    d["namespace"] = spec.ns;
+                    d["granularity"] = spec.granularity;
+                    d["hash_block_size"] = spec.hash_block_size;
+                    d["lookahead"] = spec.lookahead;
+                    d["resume"] = spec.resume;
+                    out.append(d);
+                }
+                return out;
+            },
+            py::arg("model_key") = std::string(),
+            "Registered namespaces of `model_key` (all if empty), in "
+            "registration order, as dicts.")
+        .def(
+            "snapshot_match",
+            [](MooncakeStorePyWrapper &self, const std::string &model_key,
+               const std::vector<std::string> &block_hashes,
+               uint64_t num_tokens) {
+                tl::expected<SnapshotMatchResponse, ErrorCode> result;
+                {
+                    py::gil_scoped_release release;
+                    result = self.store_->snapshot_match(model_key,
+                                                         block_hashes,
+                                                         num_tokens);
+                }
+                py::dict out;
+                out["error"] = result ? 0 : toInt(result.error());
+                const SnapshotMatchResponse empty;
+                const SnapshotMatchResponse &r = result ? *result : empty;
+                out["m_tokens"] = r.m_tokens;
+                out["snapshot_id"] = r.snapshot_id;
+                out["namespace"] = r.ns;
+                out["epoch"] = r.epoch;
+                out["checked"] = r.checked;
+                return out;
+            },
+            py::arg("model_key"), py::arg("block_hashes"),
+            py::arg("num_tokens"),
+            "Deepest reusable snapshot position for a request: one read-only "
+            "RPC (no LRU touch). `block_hashes` are the raw prompt block "
+            "hashes (bytes) in prefix order, `num_tokens` the prompt length. "
+            "Returns {error, m_tokens, snapshot_id, namespace, epoch, "
+            "checked}: m_tokens 0 = no resume point; error "
+            "SNAPSHOT_MODEL_NOT_REGISTERED (-1801) for an unknown model key, "
+            "other negative values for RPC errors; epoch changes when a "
+            "master starts or is promoted.")
         .def(
             "snapshot_get",
             [](MooncakeStorePyWrapper &self,
@@ -2835,6 +2939,11 @@ PYBIND11_MODULE(_store, m) {
                 stats["restore_invalidated"] = s.restore_invalidated;
                 stats["removed_log_epoch"] = s.removed_log_epoch;
                 stats["removed_log_truncated"] = s.removed_log_truncated;
+                stats["matches"] = s.matches;
+                stats["match_ids"] = s.match_ids;
+                stats["match_hits"] = s.match_hits;
+                stats["registered_namespaces"] = s.registered_namespaces;
+                stats["aliases"] = s.aliases;
                 return stats;
             },
             "Snapshot tree counters.")
@@ -2851,6 +2960,16 @@ PYBIND11_MODULE(_store, m) {
         .def_property_readonly_static(
             "SNAPSHOT_INVALID_PARAMS",
             [](py::object) { return toInt(ErrorCode::INVALID_PARAMS); })
+        .def_property_readonly_static(
+            "SNAPSHOT_MODEL_NOT_REGISTERED",
+            [](py::object) {
+                return toInt(ErrorCode::SNAPSHOT_MODEL_NOT_REGISTERED);
+            })
+        .def_property_readonly_static(
+            "SNAPSHOT_REGISTRY_CONFLICT",
+            [](py::object) {
+                return toInt(ErrorCode::SNAPSHOT_REGISTRY_CONFLICT);
+            })
         .def_property_readonly_static(
             "SNAPSHOT_TENANT_MISMATCH",
             [](py::object) { return toInt(ErrorCode::OBJECT_ALREADY_EXISTS); })

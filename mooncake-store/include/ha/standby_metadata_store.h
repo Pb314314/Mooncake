@@ -94,6 +94,7 @@ class StandbyMetadataStore final : public MetadataStore {
 
     bool PutSnapshotNode(const SnapshotNodeRecord& record) override;
     bool EraseSnapshotNode(const std::string& id) override;
+    bool PutSnapshotNamespace(const SnapshotNamespaceSpec& spec) override;
     SnapshotTableImage SnapshotNodes() const;
 
     void Snapshot(std::vector<StandbyObjectEntry>& out) const;
@@ -119,6 +120,8 @@ class StandbyMetadataStore final : public MetadataStore {
     std::unordered_map<std::string, std::pair<uint64_t, SnapshotNodeRecord>>
         snapshot_nodes_;
     uint64_t snapshot_node_seq_{0};
+    // Snapshot namespace registrations, in registration order.
+    std::vector<SnapshotNamespaceSpec> snapshot_registry_;
 
     SnapshotTableImage SnapshotNodesLocked() const;
     void RestoreSnapshotNodesLocked(const SnapshotTableImage& image);

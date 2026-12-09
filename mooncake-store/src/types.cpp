@@ -83,7 +83,10 @@ const std::string& toString(ErrorCode errorCode) noexcept {
         {ErrorCode::TENANT_QUOTA_EXCEEDED, "TENANT_QUOTA_EXCEEDED"},
         {ErrorCode::TENANT_NOT_REGISTERED, "TENANT_NOT_REGISTERED"},
         {ErrorCode::TENANT_NOT_EMPTY, "TENANT_NOT_EMPTY"},
-        {ErrorCode::SNAPSHOT_PARENT_NOT_FOUND, "SNAPSHOT_PARENT_NOT_FOUND"}};
+        {ErrorCode::SNAPSHOT_PARENT_NOT_FOUND, "SNAPSHOT_PARENT_NOT_FOUND"},
+        {ErrorCode::SNAPSHOT_MODEL_NOT_REGISTERED,
+         "SNAPSHOT_MODEL_NOT_REGISTERED"},
+        {ErrorCode::SNAPSHOT_REGISTRY_CONFLICT, "SNAPSHOT_REGISTRY_CONFLICT"}};
 
     auto it = errorCodeMap.find(errorCode);
     static const std::string unknownError = "UNKNOWN_ERROR";

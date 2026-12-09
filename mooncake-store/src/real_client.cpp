@@ -3179,6 +3179,35 @@ tl::expected<std::vector<int>, ErrorCode> RealClient::snapshot_lookup(
     return client_->SnapshotLookup(ids);
 }
 
+tl::expected<void, ErrorCode> RealClient::snapshot_commit_aliases(
+    const std::string &id, const std::string &parent,
+    const std::vector<std::string> &keys,
+    const std::vector<std::string> &state_keys, const std::string &meta,
+    const std::vector<std::string> &aliases) {
+    if (!client_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    return client_->SnapshotCommitAliases(id, parent, keys, state_keys, meta,
+                                          aliases);
+}
+
+tl::expected<bool, ErrorCode> RealClient::snapshot_register(
+    const SnapshotNamespaceSpec &spec) {
+    if (!client_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    return client_->SnapshotRegister(spec);
+}
+
+tl::expected<std::vector<SnapshotNamespaceSpec>, ErrorCode>
+RealClient::snapshot_registry(const std::string &model_key) {
+    if (!client_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    return client_->SnapshotRegistry(model_key);
+}
+
+tl::expected<SnapshotMatchResponse, ErrorCode> RealClient::snapshot_match(
+    const std::string &model_key, const std::vector<std::string> &block_hashes,
+    uint64_t num_tokens) {
+    if (!client_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    return client_->SnapshotMatch(model_key, block_hashes, num_tokens);
+}
+
 tl::expected<std::vector<int>, ErrorCode> RealClient::snapshot_remove(
     const std::vector<std::string> &ids) {
     if (!client_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);

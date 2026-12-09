@@ -17,6 +17,11 @@ DEFINE_double(snapshot_lru_capacity_ratio, 0.0,
               "(default) leaves only the memory-pressure trigger (usage past "
               "eviction_high_watermark_ratio, or a failed allocation).");
 
+DEFINE_uint64(snapshot_evict_chunk, 32,
+              "Snapshot LRU eviction drops at most this many nodes per hold "
+              "of the snapshot lock, then lets waiting RPCs (matches, "
+              "lookups, commits) in; 0 holds it for the whole round.");
+
 namespace mooncake {
 
 double MasterService::SnapshotLruCapacityRatioFromFlags() {
@@ -167,7 +172,7 @@ void MasterService::PersistSnapshotEffectsLocked(
 }
 
 void MasterService::RestoreSnapshotTable(const SnapshotTableImage& image) {
-    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
     {
         std::lock_guard<std::mutex> lost_lock(snapshot_lost_mutex_);
         snapshot_lost_.clear();
@@ -246,7 +251,8 @@ bool MasterService::FitsOpLogRecord(const std::string& id,
                                     const std::vector<std::string>& keys,
                                     const std::vector<std::string>& state_keys,
                                     const std::string& meta,
-                                    const TenantId& tenant_id) {
+                                    const TenantId& tenant_id,
+                                    const std::vector<std::string>& aliases) {
     if (id.size() > kMaxOpLogObjectKeySize) {
         return false;
     }
@@ -256,7 +262,8 @@ bool MasterService::FitsOpLogRecord(const std::string& id,
                                     .keys = keys,
                                     .state_keys = state_keys,
                                     .meta = meta,
-                                    .has_state = true};
+                                    .has_state = true,
+                                    .aliases = aliases};
     return struct_pack::serialize(record).size() <= kMaxOpLogPayloadSize;
 }
 
@@ -264,14 +271,14 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommit(
     const std::string& id, const std::string& parent,
     const std::vector<std::string>& keys,
     const std::vector<std::string>& state_keys, const std::string& meta,
-    const TenantId& tenant_id) {
+    const TenantId& tenant_id, const std::vector<std::string>& aliases) {
     if (id.empty() || id == parent ||
         meta.size() > SnapshotTable::kMaxMetaBytes) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     const TenantId& tenant = ResolveRequestTenantId(tenant_id);
 
-    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
     DrainLostSnapshotObjectsLocked();
     auto& counters = snapshot_table_.Counters();
     const auto unique_state = SnapshotTable::UniqueKeys(state_keys);
@@ -287,8 +294,8 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommit(
             snapshot_table_.Touch(id);
             return {};
         }
-        if (!FitsOpLogRecord(id, parent, node->keys, unique_state,
-                             node->meta, tenant)) {
+        if (!FitsOpLogRecord(id, node->parent, node->keys, unique_state,
+                             node->meta, tenant, node->aliases)) {
             ++counters.commit_rejects_size;
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
@@ -303,13 +310,25 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommit(
         return {};
     }
 
-    if (!parent.empty() && snapshot_table_.Find(parent) == nullptr) {
-        ++counters.commit_rejects_parent;
-        return tl::make_unexpected(ErrorCode::SNAPSHOT_PARENT_NOT_FOUND);
+    // A kv_prefix parent may be named by an alias: its node's chain holds
+    // the KV below the alias' position.
+    std::string parent_id;
+    if (!parent.empty()) {
+        const std::string* resolved = nullptr;
+        if (snapshot_table_.Resolve(parent, &resolved) == nullptr) {
+            ++counters.commit_rejects_parent;
+            return tl::make_unexpected(ErrorCode::SNAPSHOT_PARENT_NOT_FOUND);
+        }
+        parent_id = *resolved;
+        if (parent_id == id) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
     }
     auto unique_keys = SnapshotTable::UniqueKeys(keys);
-    if (!FitsOpLogRecord(id, parent, unique_keys, unique_state, meta,
-                         tenant)) {
+    auto unique_aliases = SnapshotTable::UniqueKeys(aliases);
+    std::erase(unique_aliases, id);
+    if (!FitsOpLogRecord(id, parent_id, unique_keys, unique_state, meta,
+                         tenant, unique_aliases)) {
         ++counters.commit_rejects_size;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -330,8 +349,9 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommit(
         ++counters.commit_rejects_key;
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
-    snapshot_table_.Insert(id, tenant, parent, std::move(unique_keys),
-                           key_sizes, unique_state, state_sizes, meta);
+    snapshot_table_.Insert(id, tenant, parent_id, std::move(unique_keys),
+                           key_sizes, unique_state, state_sizes, meta,
+                           std::move(unique_aliases));
     ++counters.commits_ok;
     PersistSnapshotNodesLocked({id});
     return {};
@@ -339,7 +359,7 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommit(
 
 tl::expected<SnapshotGetResponse, ErrorCode> MasterService::SnapshotGet(
     const std::string& id) {
-    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
     DrainLostSnapshotObjectsLocked();
     const auto* node = snapshot_table_.Find(id);
     if (node == nullptr) {
@@ -356,17 +376,18 @@ tl::expected<SnapshotGetResponse, ErrorCode> MasterService::SnapshotGet(
 std::vector<int> MasterService::SnapshotLookup(
     const std::vector<std::string>& ids) {
     std::vector<int> results(ids.size(), 0);
-    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
     DrainLostSnapshotObjectsLocked();
     bool touched = false;
     for (size_t i = 0; i < ids.size(); ++i) {
-        const auto* node = snapshot_table_.Find(ids[i]);
+        const std::string* node_id = nullptr;
+        const auto* node = snapshot_table_.Resolve(ids[i], &node_id);
         if (node == nullptr) {
             continue;
         }
         results[i] = node->has_state ? 2 : 1;
         if (node->has_state && !touched) {
-            snapshot_table_.Touch(ids[i]);
+            snapshot_table_.Touch(*node_id);
             touched = true;
         }
     }
@@ -376,10 +397,69 @@ std::vector<int> MasterService::SnapshotLookup(
     return results;
 }
 
+tl::expected<bool, ErrorCode> MasterService::SnapshotRegister(
+    const SnapshotNamespaceSpec& spec) {
+    std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
+    auto changed = snapshot_table_.Register(spec);
+    if (!changed) {
+        LOG(WARNING) << "[SNAPSHOT] register rejected model_key="
+                     << spec.model_key << " ns=" << spec.ns
+                     << " error=" << toString(changed.error());
+        return changed;
+    }
+    if (*changed) {
+        LOG(INFO) << "[SNAPSHOT] registered model_key=" << spec.model_key
+                  << " ns=" << spec.ns << " granularity=" << spec.granularity
+                  << " hash_block_size=" << spec.hash_block_size
+                  << " lookahead=" << spec.lookahead
+                  << " resume=" << spec.resume;
+        if (enable_oplog_ && ordered_oplog_writer_) {
+            auto bytes = struct_pack::serialize(spec);
+            auto appended = AppendOpLogVisibleBeforeDurable(
+                OpType::SNAPSHOT_NAMESPACE_REGISTER,
+                std::string(TenantId::kDefaultValue), spec.ns,
+                std::string(bytes.begin(), bytes.end()));
+            if (!appended) {
+                ++snapshot_table_.Counters().oplog_append_failures;
+                LOG(WARNING) << "[SNAPSHOT] oplog append failed, ns="
+                             << spec.ns
+                             << " error=" << toString(appended.error());
+            }
+        }
+    }
+    return changed;
+}
+
+std::vector<SnapshotNamespaceSpec> MasterService::SnapshotRegistry(
+    const std::string& model_key) {
+    std::shared_lock<std::shared_mutex> lock(snapshot_mutex_);
+    return snapshot_table_.Registry(model_key);
+}
+
+tl::expected<SnapshotMatchResponse, ErrorCode> MasterService::SnapshotMatch(
+    const std::string& model_key, const std::vector<std::string>& hashes,
+    bool hashes_are_hex, uint64_t num_tokens) {
+    tl::expected<SnapshotMatchResponse, ErrorCode> result;
+    {
+        std::shared_lock<std::shared_mutex> lock(snapshot_mutex_);
+        result = snapshot_table_.Match(model_key, hashes, hashes_are_hex,
+                                       num_tokens);
+    }
+    if (result) {
+        snapshot_matches_.fetch_add(1, std::memory_order_relaxed);
+        snapshot_match_ids_.fetch_add(result->checked,
+                                      std::memory_order_relaxed);
+        if (result->m_tokens > 0) {
+            snapshot_match_hits_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    return result;
+}
+
 std::vector<int> MasterService::SnapshotRemove(
     const std::vector<std::string>& ids) {
     std::vector<int> results(ids.size(), 0);
-    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
     DrainLostSnapshotObjectsLocked();
     SnapshotTable::Effects effects;
     for (size_t i = 0; i < ids.size(); ++i) {
@@ -394,29 +474,32 @@ std::vector<int> MasterService::SnapshotRemove(
 
 SnapshotRemovedSinceResponse MasterService::SnapshotRemovedSince(
     uint64_t cursor) {
-    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
     DrainLostSnapshotObjectsLocked();
     return snapshot_table_.RemovedSince(cursor);
 }
 
 SnapshotStats MasterService::GetSnapshotStats() {
-    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
     DrainLostSnapshotObjectsLocked();
     SnapshotStats stats = snapshot_table_.Stats();
     stats.object_evict_bytes =
         object_evict_bytes_.load(std::memory_order_relaxed);
+    stats.matches = snapshot_matches_.load(std::memory_order_relaxed);
+    stats.match_ids = snapshot_match_ids_.load(std::memory_order_relaxed);
+    stats.match_hits = snapshot_match_hits_.load(std::memory_order_relaxed);
     return stats;
 }
 
 SnapshotTableImage MasterService::ExportSnapshotTable() {
-    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
     DrainLostSnapshotObjectsLocked();
     return snapshot_table_.Export();
 }
 
 std::unordered_map<std::string, uint32_t>
 MasterService::SnapshotObjectRefsForTest() {
-    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
     DrainLostSnapshotObjectsLocked();
     std::unordered_map<std::string, uint32_t> refs;
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
@@ -451,7 +534,7 @@ bool MasterService::TryFreeSnapshotBlock(MetadataAccessorRW& accessor) {
 }
 
 void MasterService::RetrySnapshotBlockFrees() {
-    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
     DrainLostSnapshotObjectsLocked();
     if (snapshot_pending_frees_.empty()) {
         return;
@@ -488,7 +571,7 @@ void MasterService::SnapshotLruEvict(bool allocation_pressure,
             ? snapshot_lru_capacity_ratio_ * capacity
             : std::numeric_limits<double>::infinity();
 
-    std::unique_lock<std::mutex> lock(snapshot_mutex_);
+    std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
     DrainLostSnapshotObjectsLocked();
     const double referenced =
         static_cast<double>(snapshot_table_.ReferencedBytes());
@@ -512,16 +595,18 @@ void MasterService::SnapshotLruEvict(bool allocation_pressure,
     // Bounded by what snapshots hold: the rest is not theirs to free.
     const double to_free = std::min(wanted, referenced);
     // Victims are taken in chunks, releasing snapshot_mutex_ in between, so
-    // lookups and commits are not held up for a whole round (a round can
-    // drop thousands of nodes).
-    constexpr size_t kVictimsPerLock = 32;
+    // matches, lookups and commits are not held up for a whole round (a
+    // round can drop thousands of nodes).
+    const uint64_t chunk_flag = FLAGS_snapshot_evict_chunk;
+    const size_t chunk = chunk_flag == 0 ? std::numeric_limits<size_t>::max()
+                                         : static_cast<size_t>(chunk_flag);
     uint64_t freed = 0;
     size_t state_only = 0;
     size_t leaves = 0;
     for (;;) {
         auto& counters = snapshot_table_.Counters();
         size_t taken = 0;
-        while (taken < kVictimsPerLock &&
+        while (taken < chunk &&
                snapshot_table_.NodesWithState() > 0 &&
                (static_cast<double>(freed) < to_free ||
                 static_cast<double>(snapshot_table_.ReferencedBytes()) >
@@ -545,11 +630,14 @@ void MasterService::SnapshotLruEvict(bool allocation_pressure,
                 ++counters.evict_state_only;
             }
         }
-        if (taken < kVictimsPerLock) break;
-        // std::mutex is not fair: give waiting RPC threads a real chance.
+        if (taken < chunk) break;
+        // The lock is not fair: sleep (not just yield) so that waiting RPC
+        // threads get it before the next chunk.
         lock.unlock();
-        std::this_thread::sleep_for(std::chrono::microseconds(50));
+        std::this_thread::sleep_for(
+            std::chrono::microseconds(kSnapshotEvictYieldUs));
         lock.lock();
+        DrainLostSnapshotObjectsLocked();
     }
     if (state_only + leaves > 0) {
         LOG(INFO) << "[SNAPSHOT-EVICT] leaves=" << leaves

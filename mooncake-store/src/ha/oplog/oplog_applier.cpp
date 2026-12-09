@@ -132,6 +132,19 @@ bool OpLogApplier::ApplyOpLogEntry(const OpLogEntry& entry) {
         case OpType::SNAPSHOT_NODE_ERASE:
             applied = metadata_store_->EraseSnapshotNode(entry.object_key);
             break;
+        case OpType::SNAPSHOT_NAMESPACE_REGISTER: {
+            SnapshotNamespaceSpec spec;
+            if (struct_pack::deserialize_to(spec, entry.payload) !=
+                    struct_pack::errc::ok ||
+                spec.ns != entry.object_key) {
+                LOG(ERROR) << "OpLogApplier: skipping bad "
+                              "SNAPSHOT_NAMESPACE_REGISTER, sequence_id="
+                           << entry.sequence_id << ", ns=" << entry.object_key;
+                break;
+            }
+            applied = metadata_store_->PutSnapshotNamespace(spec);
+            break;
+        }
         default:
             LOG(ERROR) << "OpLogApplier: unsupported op_type="
                        << static_cast<int>(entry.op_type)

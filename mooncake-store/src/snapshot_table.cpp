@@ -25,6 +25,197 @@ const SnapshotTable::Node* SnapshotTable::Find(const std::string& id) const {
     return it == nodes_.end() ? nullptr : &it->second;
 }
 
+const SnapshotTable::Node* SnapshotTable::Resolve(
+    const std::string& id, const std::string** node_id) const {
+    auto it = nodes_.find(id);
+    if (it == nodes_.end()) {
+        auto alias = aliases_.find(id);
+        if (alias == aliases_.end()) {
+            return nullptr;
+        }
+        // Owners are erased from the list when freed: the first one lives.
+        it = nodes_.find(alias->second.front());
+    }
+    if (node_id != nullptr) {
+        *node_id = &it->first;
+    }
+    return &it->second;
+}
+
+void SnapshotTable::DropAliases(const std::string& id, const Node& node) {
+    for (const auto& alias : node.aliases) {
+        auto it = aliases_.find(alias);
+        if (it == aliases_.end()) {
+            continue;
+        }
+        auto& owners = it->second;
+        owners.erase(std::find(owners.begin(), owners.end(), id));
+        if (owners.empty()) {
+            aliases_.erase(it);
+        }
+        --alias_entries_;
+    }
+}
+
+uint64_t SnapshotTable::MaxResumePosition(uint64_t num_tokens,
+                                          uint64_t num_hashed_tokens,
+                                          uint64_t granularity,
+                                          uint64_t lookahead) {
+    const uint64_t tail = std::max<uint64_t>(1, lookahead);
+    uint64_t limit = num_tokens > tail ? num_tokens - tail : 0;
+    limit = std::min(limit, num_hashed_tokens);
+    return limit / granularity * granularity;
+}
+
+namespace {
+
+constexpr char kHexDigits[] = "0123456789abcdef";
+
+bool ValidSpecString(const std::string& s) {
+    return !s.empty() && s.size() <= SnapshotTable::kMaxRegistryStringBytes;
+}
+
+bool SameParams(const SnapshotNamespaceSpec& a,
+                const SnapshotNamespaceSpec& b) {
+    return a.granularity == b.granularity &&
+           a.hash_block_size == b.hash_block_size &&
+           a.lookahead == b.lookahead && a.resume == b.resume;
+}
+
+}  // namespace
+
+tl::expected<bool, ErrorCode> SnapshotTable::Register(
+    const SnapshotNamespaceSpec& spec) {
+    if (!ValidSpecString(spec.model_key) || !ValidSpecString(spec.ns) ||
+        spec.granularity == 0 || spec.hash_block_size == 0 ||
+        spec.granularity % spec.hash_block_size != 0 ||
+        (spec.resume != kResumeState && spec.resume != kResumeKvPrefix)) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    for (const auto& existing : registry_) {
+        if (existing.ns == spec.ns) {
+            if (!SameParams(existing, spec)) {
+                return tl::make_unexpected(
+                    ErrorCode::SNAPSHOT_REGISTRY_CONFLICT);
+            }
+            if (existing.model_key == spec.model_key) {
+                return false;
+            }
+        }
+    }
+    auto& indices = registry_by_model_[spec.model_key];
+    for (size_t i : indices) {
+        if (registry_[i].hash_block_size != spec.hash_block_size) {
+            return tl::make_unexpected(ErrorCode::SNAPSHOT_REGISTRY_CONFLICT);
+        }
+    }
+    if (indices.size() >= kMaxNamespacesPerModel ||
+        registry_.size() >= kMaxNamespaces) {
+        if (indices.empty()) registry_by_model_.erase(spec.model_key);
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    indices.push_back(registry_.size());
+    registry_.push_back(spec);
+    return true;
+}
+
+std::vector<SnapshotNamespaceSpec> SnapshotTable::Registry(
+    const std::string& model_key) const {
+    if (model_key.empty()) {
+        return registry_;
+    }
+    std::vector<SnapshotNamespaceSpec> out;
+    auto it = registry_by_model_.find(model_key);
+    if (it != registry_by_model_.end()) {
+        for (size_t i : it->second) out.push_back(registry_[i]);
+    }
+    return out;
+}
+
+tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotTable::Match(
+    const std::string& model_key, const std::vector<std::string>& hashes,
+    bool hashes_are_hex, uint64_t num_tokens) const {
+    auto it = registry_by_model_.find(model_key);
+    if (it == registry_by_model_.end()) {
+        return tl::make_unexpected(ErrorCode::SNAPSHOT_MODEL_NOT_REGISTERED);
+    }
+    SnapshotMatchResponse response;
+    response.epoch = counters_.removed_log_epoch;
+    std::string id;
+    uint64_t best = 0;
+    const SnapshotNamespaceSpec* best_spec = nullptr;
+    for (size_t index : it->second) {
+        const SnapshotNamespaceSpec& spec = registry_[index];
+        const uint64_t g = spec.granularity;
+        const uint64_t top = MaxResumePosition(
+            num_tokens, hashes.size() * spec.hash_block_size, g,
+            spec.lookahead);
+        if (top <= best) {
+            continue;
+        }
+        // id(k * g); positions are multiples of g, so of hash_block_size.
+        auto probe = [&](uint64_t k) {
+            const std::string& hash = hashes[k * g / spec.hash_block_size - 1];
+            id.assign(spec.ns);
+            id.push_back('/');
+            if (hashes_are_hex) {
+                id.append(hash);
+            } else {
+                for (unsigned char c : hash) {
+                    id.push_back(kHexDigits[c >> 4]);
+                    id.push_back(kHexDigits[c & 0xf]);
+                }
+            }
+            ++response.checked;
+            // kv_prefix: any live node's chain holds the KV; state: only a
+            // node itself (not an alias) with state.
+            if (spec.resume == kResumeKvPrefix) {
+                return Resolve(id) != nullptr;
+            }
+            const Node* node = Find(id);
+            return node != nullptr && node->has_state;
+        };
+        const uint64_t lo_k = best / g;
+        uint64_t hit_k = 0;
+        if (spec.resume == kResumeKvPrefix) {
+            // Resume positions along one prefix are downward closed (a
+            // node's chain covers every position below it), so binary
+            // search; every answer is still a probed, live position.
+            uint64_t lo = lo_k;
+            uint64_t hi = top / g;
+            while (lo < hi) {
+                const uint64_t mid = lo + (hi - lo + 1) / 2;
+                if (probe(mid)) {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            if (lo > lo_k) hit_k = lo;
+        } else {
+            for (uint64_t k = top / g; k > lo_k; --k) {
+                if (probe(k)) {
+                    hit_k = k;
+                    break;
+                }
+            }
+        }
+        if (hit_k > 0) {
+            best = hit_k * g;
+            best_spec = &spec;
+            // Rebuild the hit's id (the last probe may have been another).
+            probe(hit_k);
+            --response.checked;
+            response.snapshot_id = id;
+        }
+    }
+    response.m_tokens = best;
+    if (best_spec != nullptr) {
+        response.ns = best_spec->ns;
+    }
+    return response;
+}
+
 std::optional<SnapshotNodeRecord> SnapshotTable::RecordOf(
     const std::string& id) const {
     auto it = nodes_.find(id);
@@ -40,6 +231,10 @@ std::optional<SnapshotNodeRecord> SnapshotTable::RecordOf(
         .state_keys = node.state_keys,
         .meta = node.meta,
         .has_state = node.has_state,
+        .aliases = node.aliases.empty()
+                       ? std::nullopt
+                       : std::optional<std::vector<std::string>>(
+                             node.aliases),
     };
 }
 
@@ -126,7 +321,8 @@ void SnapshotTable::Insert(const std::string& id, const TenantId& tenant_id,
                            const std::vector<uint64_t>& key_sizes,
                            std::vector<std::string> state_keys,
                            const std::vector<uint64_t>& state_sizes,
-                           const std::string& meta) {
+                           const std::string& meta,
+                           std::vector<std::string> aliases) {
     for (size_t i = 0; i < keys.size(); ++i) {
         AddRef(id, tenant_id, keys[i], key_sizes[i], /*state=*/false);
     }
@@ -145,6 +341,12 @@ void SnapshotTable::Insert(const std::string& id, const TenantId& tenant_id,
     node.has_state = true;
     lru_.push_front(id);
     node.lru_it = lru_.begin();
+    std::erase(aliases, id);
+    node.aliases = UniqueKeys(aliases);
+    for (const auto& alias : node.aliases) {
+        aliases_[alias].push_back(id);
+    }
+    alias_entries_ += node.aliases.size();
 }
 
 void SnapshotTable::AttachState(const std::string& id,
@@ -187,6 +389,7 @@ void SnapshotTable::EraseNode(const std::string& id, Effects* effects) {
             parent->second.children.erase(id);
         }
     }
+    DropAliases(id, node);
     effects->freed.push_back(id);
     ++counters_.nodes_freed;
     nodes_.erase(it);
@@ -335,6 +538,9 @@ SnapshotTableImage SnapshotTable::Export() const {
         image.nodes.push_back(*RecordOf(*id));
     }
     image.lru.assign(lru_.rbegin(), lru_.rend());
+    if (!registry_.empty()) {
+        image.registry = registry_;
+    }
     return image;
 }
 
@@ -373,6 +579,14 @@ size_t SnapshotTable::Import(
     nodes_.clear();
     objects_.clear();
     lru_.clear();
+    aliases_.clear();
+    alias_entries_ = 0;
+    registry_.clear();
+    registry_by_model_.clear();
+    for (const auto& spec : image.registry.value_or(
+             std::vector<SnapshotNamespaceSpec>{})) {
+        (void)Register(spec);
+    }
     state_objects_ = state_bytes_ = kv_objects_ = kv_bytes_ = 0;
     referenced_bytes_ = 0;
 
@@ -415,7 +629,8 @@ size_t SnapshotTable::Import(
             state_sizes.clear();
         }
         Insert(record.id, tenant, record.parent, keys, key_sizes,
-               std::move(state_keys), state_sizes, record.meta);
+               std::move(state_keys), state_sizes, record.meta,
+               record.aliases.value_or(std::vector<std::string>{}));
         if (!has_state) {
             Node& node = nodes_.at(record.id);
             node.has_state = false;
@@ -448,6 +663,8 @@ SnapshotStats SnapshotTable::Stats() const {
     stats.kv_bytes = kv_bytes_;
     stats.referenced_objects = objects_.size();
     stats.referenced_bytes = referenced_bytes_;
+    stats.registered_namespaces = registry_.size();
+    stats.aliases = alias_entries_;
     return stats;
 }
 

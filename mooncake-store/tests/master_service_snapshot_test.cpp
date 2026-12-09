@@ -4,6 +4,7 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -16,6 +17,7 @@
 #include "types.h"
 
 DECLARE_double(snapshot_lru_capacity_ratio);
+DECLARE_uint64(snapshot_evict_chunk);
 
 namespace mooncake::test {
 
@@ -27,6 +29,7 @@ class MasterServiceSnapshotTest : public MasterServiceTest {
 
     void TearDown() override {
         FLAGS_snapshot_lru_capacity_ratio = 0.0;
+        FLAGS_snapshot_evict_chunk = 32;
         MasterServiceTest::TearDown();
     }
 
@@ -108,6 +111,8 @@ class MasterServiceSnapshotTest : public MasterServiceTest {
         }
         return pred();
     }
+
+    std::pair<double, double> EvictionRoundWaits(uint64_t chunk);
 
     UUID client_id_;
 };
@@ -700,6 +705,380 @@ TEST_F(MasterServiceSnapshotTest, RemovedSinceReportsEpochAndGaps) {
     // Another master has another epoch.
     auto other = MakeService();
     EXPECT_NE(other->SnapshotRemovedSince(0).epoch, all.epoch);
+}
+
+
+// ---------------------------------------------------------------------------
+// Router queries: namespace registry and snapshot_match.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::string Hex(const std::string& raw) {
+    static constexpr char kDigits[] = "0123456789abcdef";
+    std::string out;
+    for (unsigned char c : raw) {
+        out.push_back(kDigits[c >> 4]);
+        out.push_back(kDigits[c & 0xf]);
+    }
+    return out;
+}
+
+// `n` raw block hashes; prefixes with the same `tag` up to `diverge_at`
+// share them (hash i of tag t: bytes {t, i}).
+std::vector<std::string> Hashes(int n, char tag = 'a', int diverge_at = -1,
+                                char other = 'z') {
+    std::vector<std::string> out;
+    for (int i = 0; i < n; ++i) {
+        const char t = diverge_at >= 0 && i >= diverge_at ? other : tag;
+        out.push_back(std::string{t, static_cast<char>(i), '\x00', '\xff'});
+    }
+    return out;
+}
+
+// The connector's id: ns + "/" + hex(block_hashes[pos / hbs - 1]).
+std::string SnapId(const std::string& ns, const std::vector<std::string>& h,
+                   uint64_t pos, uint64_t hbs) {
+    return ns + "/" + Hex(h[pos / hbs - 1]);
+}
+
+SnapshotNamespaceSpec Spec(const std::string& model, const std::string& ns,
+                           uint32_t granularity, uint32_t hbs,
+                           uint32_t lookahead = 0,
+                           const std::string& resume = "state") {
+    return SnapshotNamespaceSpec{.model_key = model,
+                                 .ns = ns,
+                                 .granularity = granularity,
+                                 .hash_block_size = hbs,
+                                 .lookahead = lookahead,
+                                 .resume = resume};
+}
+
+}  // namespace
+
+TEST_F(MasterServiceSnapshotTest, RegisterIsIdempotentAndRejectsConflicts) {
+    auto service = MakeService();
+    EXPECT_EQ(service->SnapshotRegister(Spec("m", "nsA", 32, 16)), true);
+    EXPECT_EQ(service->SnapshotRegister(Spec("m", "nsA", 32, 16)), false);
+    // Same namespace, other parameters (under any model key).
+    EXPECT_EQ(service->SnapshotRegister(Spec("m", "nsA", 16, 16)).error(),
+              ErrorCode::SNAPSHOT_REGISTRY_CONFLICT);
+    EXPECT_EQ(
+        service->SnapshotRegister(Spec("m2", "nsA", 32, 16, 1)).error(),
+        ErrorCode::SNAPSHOT_REGISTRY_CONFLICT);
+    // A model key hashes prompts once: one hash block size.
+    EXPECT_EQ(service->SnapshotRegister(Spec("m", "nsB", 32, 32)).error(),
+              ErrorCode::SNAPSHOT_REGISTRY_CONFLICT);
+    // Another pool of the same model (e.g. another TP) and an alias key.
+    EXPECT_EQ(service->SnapshotRegister(Spec("m", "nsC", 16, 16)), true);
+    EXPECT_EQ(service->SnapshotRegister(Spec("m2", "nsA", 32, 16)), true);
+    for (const auto& bad :
+         {Spec("m", "nsD", 24, 16), Spec("m", "nsD", 0, 16),
+          Spec("m", "nsD", 16, 0), Spec("", "nsD", 16, 16),
+          Spec("m", "", 16, 16), Spec("m", "nsD", 16, 16, 0, "foo")}) {
+        EXPECT_EQ(service->SnapshotRegister(bad).error(),
+                  ErrorCode::INVALID_PARAMS);
+    }
+    const auto registry = service->SnapshotRegistry("m");
+    ASSERT_EQ(registry.size(), 2u);
+    EXPECT_EQ(registry[0], Spec("m", "nsA", 32, 16));
+    EXPECT_EQ(registry[1], Spec("m", "nsC", 16, 16));
+    EXPECT_EQ(service->SnapshotRegistry("").size(), 3u);
+    EXPECT_TRUE(service->SnapshotRegistry("nope").empty());
+    EXPECT_EQ(service->GetSnapshotStats().registered_namespaces, 3u);
+}
+
+TEST_F(MasterServiceSnapshotTest, MatchBlockAlignedFindsDeepestWithState) {
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "ns", 16, 16)));
+    const auto h = Hashes(8);  // 128 tokens
+    PutAll(*service, {"k16", "k32", "k48", "s16", "s48"}, kSmall);
+    ASSERT_TRUE(Commit(*service, SnapId("ns", h, 16, 16), "", {"k16"},
+                       {"s16"}));
+    ASSERT_TRUE(Commit(*service, SnapId("ns", h, 48, 16),
+                       SnapId("ns", h, 16, 16), {"k32", "k48"}, {"s48"}));
+
+    auto r = service->SnapshotMatch("m", h, false, 129);
+    ASSERT_TRUE(r);
+    EXPECT_EQ(r->m_tokens, 48u);
+    EXPECT_EQ(r->snapshot_id, SnapId("ns", h, 48, 16));
+    EXPECT_EQ(r->ns, "ns");
+    EXPECT_EQ(r->checked, 6u);  // 128, 112, 96, 80, 64, 48
+    EXPECT_EQ(r->epoch, service->SnapshotRemovedSince(0).epoch);
+    // The last token is always recomputed: 48 tokens resume at most at 32.
+    r = service->SnapshotMatch("m", h, false, 48);
+    EXPECT_EQ(r->m_tokens, 16u);
+    EXPECT_EQ(r->checked, 2u);
+    // Hex hashes (HTTP) give the same answer.
+    std::vector<std::string> hex;
+    for (const auto& x : h) hex.push_back(Hex(x));
+    auto rh = service->SnapshotMatch("m", hex, true, 129);
+    EXPECT_EQ(rh->m_tokens, 48u);
+    EXPECT_EQ(rh->snapshot_id, SnapId("ns", h, 48, 16));
+    // Nothing hashed, nothing matched.
+    r = service->SnapshotMatch("m", {}, false, 100);
+    EXPECT_EQ(r->m_tokens, 0u);
+    EXPECT_EQ(r->checked, 0u);
+    EXPECT_TRUE(r->snapshot_id.empty());
+    // An unknown model key is an error, not a miss.
+    EXPECT_EQ(service->SnapshotMatch("other", h, false, 129).error(),
+              ErrorCode::SNAPSHOT_MODEL_NOT_REGISTERED);
+    const auto stats = service->GetSnapshotStats();
+    EXPECT_EQ(stats.matches, 4u);
+    EXPECT_EQ(stats.match_hits, 3u);
+    EXPECT_EQ(stats.match_ids, 6u + 2u + 6u);
+}
+
+TEST_F(MasterServiceSnapshotTest, MatchPmuGranularityAndLookahead) {
+    // Hash blocks of 4 tokens, checkpoints every 8, 3 lookahead tokens.
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "pmu", 8, 4, 3)));
+    const auto h = Hashes(10);  // 40 tokens
+    PutAll(*service, {"k8", "k24", "k32", "s8", "s24", "s32"}, kSmall);
+    ASSERT_TRUE(Commit(*service, SnapId("pmu", h, 8, 4), "", {"k8"}, {"s8"}));
+    ASSERT_TRUE(Commit(*service, SnapId("pmu", h, 24, 4),
+                       SnapId("pmu", h, 8, 4), {"k24"}, {"s24"}));
+    ASSERT_TRUE(Commit(*service, SnapId("pmu", h, 32, 4),
+                       SnapId("pmu", h, 24, 4), {"k32"}, {"s32"}));
+    // limit = num_tokens - max(1, lookahead), floored to 8.
+    for (auto [num_tokens, expected] :
+         std::vector<std::pair<uint64_t, uint64_t>>{
+             {36, 32}, {35, 32}, {34, 24}, {27, 24}, {26, 8}, {11, 8},
+             {10, 0}, {1000, 32}}) {
+        auto r = service->SnapshotMatch("m", h, false, num_tokens);
+        ASSERT_TRUE(r);
+        EXPECT_EQ(r->m_tokens, expected) << num_tokens;
+        if (expected > 0) {
+            EXPECT_EQ(r->snapshot_id, SnapId("pmu", h, expected, 4));
+        }
+    }
+    // 1000 tokens: hashes cover 40, so the deepest probe is 40.
+    EXPECT_EQ(service->SnapshotMatch("m", h, false, 1000)->checked, 2u);
+    EXPECT_EQ(SnapshotTable::MaxResumePosition(36, 40, 8, 3), 32u);
+    EXPECT_EQ(SnapshotTable::MaxResumePosition(36, 40, 8, 0), 32u);
+    EXPECT_EQ(SnapshotTable::MaxResumePosition(33, 40, 8, 0), 32u);
+    EXPECT_EQ(SnapshotTable::MaxResumePosition(32, 40, 8, 0), 24u);
+}
+
+TEST_F(MasterServiceSnapshotTest, MatchFallsBackPastInteriorWithoutState) {
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "ns", 16, 16)));
+    const auto h = Hashes(8);
+    // Same first 32 tokens, then another continuation.
+    const auto other = Hashes(8, 'a', /*diverge_at=*/2);
+    PutAll(*service, {"k16", "k32", "k48", "s16", "s32", "s48"}, kSmall);
+    ASSERT_TRUE(Commit(*service, SnapId("ns", h, 16, 16), "", {"k16"},
+                       {"s16"}));
+    ASSERT_TRUE(Commit(*service, SnapId("ns", h, 32, 16),
+                       SnapId("ns", h, 16, 16), {"k32"}, {"s32"}));
+    ASSERT_TRUE(Commit(*service, SnapId("ns", h, 48, 16),
+                       SnapId("ns", h, 32, 16), {"k48"}, {"s48"}));
+    // The interior node at 32 loses its state, stays as KV for 48.
+    EXPECT_EQ(service->SnapshotRemove({SnapId("ns", h, 32, 16)}),
+              std::vector<int>({0}));
+    EXPECT_EQ(service->SnapshotMatch("m", h, false, 100)->m_tokens, 48u);
+    auto r = service->SnapshotMatch("m", other, false, 100);
+    EXPECT_EQ(r->m_tokens, 16u);
+    EXPECT_EQ(r->snapshot_id, SnapId("ns", h, 16, 16));
+    EXPECT_EQ(r->checked, 6u);  // 96 .. 16
+}
+
+TEST_F(MasterServiceSnapshotTest, MatchIsReadOnly) {
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "ns", 16, 16)));
+    const auto a = Hashes(2, 'a');
+    const auto b = Hashes(2, 'b');
+    PutAll(*service, {"ka", "kb", "sa", "sb"}, kSmall);
+    const std::string id_a = SnapId("ns", a, 16, 16);
+    const std::string id_b = SnapId("ns", b, 16, 16);
+    ASSERT_TRUE(Commit(*service, id_a, "", {"ka"}, {"sa"}));
+    ASSERT_TRUE(Commit(*service, id_b, "", {"kb"}, {"sb"}));
+    const std::vector<std::string> lru_before{id_a, id_b};  // LRU first
+    ASSERT_EQ(service->ExportSnapshotTable().lru, lru_before);
+    const auto lookups = service->GetSnapshotStats().lookups;
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_EQ(service->SnapshotMatch("m", a, false, 17)->m_tokens, 16u);
+    }
+    EXPECT_EQ(service->ExportSnapshotTable().lru, lru_before);
+    EXPECT_EQ(service->GetSnapshotStats().lookups, lookups);
+    // A lookup does touch.
+    EXPECT_EQ(service->SnapshotLookup({id_a}), std::vector<int>({2}));
+    EXPECT_EQ(service->ExportSnapshotTable().lru,
+              std::vector<std::string>({id_b, id_a}));
+}
+
+TEST_F(MasterServiceSnapshotTest, MatchTakesDeepestAcrossNamespaces) {
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "tp2", 32, 16)));
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "tp4", 16, 16)));
+    const auto h = Hashes(8);
+    PutAll(*service, {"a32", "b48", "a64", "b64", "sa32", "sb48", "sa64",
+                      "sb64"},
+           kSmall);
+    ASSERT_TRUE(Commit(*service, SnapId("tp2", h, 32, 16), "", {"a32"},
+                       {"sa32"}));
+    ASSERT_TRUE(Commit(*service, SnapId("tp4", h, 48, 16), "", {"b48"},
+                       {"sb48"}));
+    auto r = service->SnapshotMatch("m", h, false, 100);
+    EXPECT_EQ(r->m_tokens, 48u);
+    EXPECT_EQ(r->ns, "tp4");
+    EXPECT_EQ(r->snapshot_id, SnapId("tp4", h, 48, 16));
+    ASSERT_TRUE(Commit(*service, SnapId("tp2", h, 64, 16),
+                       SnapId("tp2", h, 32, 16), {"a64"}, {"sa64"}));
+    ASSERT_TRUE(Commit(*service, SnapId("tp4", h, 64, 16),
+                       SnapId("tp4", h, 48, 16), {"b64"}, {"sb64"}));
+    // A tie goes to the earlier registration.
+    r = service->SnapshotMatch("m", h, false, 100);
+    EXPECT_EQ(r->m_tokens, 64u);
+    EXPECT_EQ(r->ns, "tp2");
+    // tp2 probes 96, 64; tp4 only what could beat 64: 96, 80.
+    EXPECT_EQ(r->checked, 4u);
+}
+
+TEST_F(MasterServiceSnapshotTest, KvPrefixResolvesThroughAliases) {
+    auto service = MakeService();
+    ASSERT_TRUE(
+        service->SnapshotRegister(Spec("m", "kv", 16, 16, 0, "kv_prefix")));
+    const auto h = Hashes(10);
+    const auto other = Hashes(10, 'a', /*diverge_at=*/2);  // shares 32
+    auto id = [](const std::vector<std::string>& hs, uint64_t pos) {
+        return SnapId("kv", hs, pos, 16);
+    };
+    PutAll(*service, {"k16", "k32", "k48", "k64", "o48", "o64", "o80",
+                      "k80", "k96"},
+           kSmall);
+    // A covers [0, 64): resume points 16, 32, 48 (aliases) and 64 (id).
+    const std::string a = id(h, 64);
+    ASSERT_TRUE(service->SnapshotCommit(a, "", {"k16", "k32", "k48", "k64"},
+                                        {}, "", TenantId::Default(),
+                                        {id(h, 16), id(h, 32), id(h, 48)}));
+    EXPECT_EQ(service->GetSnapshotStats().aliases, 3u);
+    auto r = service->SnapshotMatch("m", h, false, 1000);
+    EXPECT_EQ(r->m_tokens, 64u);
+    EXPECT_EQ(r->snapshot_id, a);
+    EXPECT_LE(r->checked, 4u);  // binary search over 10 positions
+    r = service->SnapshotMatch("m", other, false, 1000);
+    EXPECT_EQ(r->m_tokens, 32u);
+    EXPECT_EQ(r->snapshot_id, id(h, 32));
+    // A short request: everything below 40 - 1.
+    EXPECT_EQ(service->SnapshotMatch("m", h, false, 40)->m_tokens, 32u);
+    // The old lookup sees an alias as its node.
+    EXPECT_EQ(service->SnapshotLookup({id(other, 48), id(h, 32)}),
+              std::vector<int>({0, 2}));
+
+    // B continues the other prefix from the alias at 32: the parent is A.
+    const std::string b = id(other, 80);
+    ASSERT_TRUE(service->SnapshotCommit(b, id(h, 32), {"o48", "o64", "o80"},
+                                        {}, "", TenantId::Default(),
+                                        {id(other, 48), id(other, 64)}));
+    EXPECT_EQ(service->SnapshotGet(b)->parent, a);
+    EXPECT_EQ(service->SnapshotMatch("m", other, false, 1000)->m_tokens, 80u);
+    // C extends A; A then loses its "state" (it has none): still a resume
+    // point, its KV is held for C.
+    ASSERT_TRUE(service->SnapshotCommit(id(h, 96), a, {"k80", "k96"}, {}, "",
+                                        TenantId::Default(), {id(h, 80)}));
+    EXPECT_EQ(service->SnapshotRemove({a}), std::vector<int>({0}));
+    EXPECT_FALSE(service->SnapshotGet(a)->has_state);
+    EXPECT_EQ(service->SnapshotMatch("m", h, false, 1000)->m_tokens, 96u);
+    EXPECT_EQ(service->SnapshotMatch("m", h, false, 70)->m_tokens, 64u);
+    // Freeing B drops its aliases; the shared part still resolves to A.
+    EXPECT_EQ(service->SnapshotRemove({b}), std::vector<int>({0}));
+    r = service->SnapshotMatch("m", other, false, 1000);
+    EXPECT_EQ(r->m_tokens, 32u);
+    // Freeing C cascades to the state-less A: nothing left.
+    EXPECT_EQ(service->SnapshotRemove({id(h, 96)}), std::vector<int>({0}));
+    EXPECT_EQ(service->SnapshotMatch("m", h, false, 1000)->m_tokens, 0u);
+    EXPECT_EQ(service->GetSnapshotStats().aliases, 0u);
+    EXPECT_EQ(service->GetSnapshotStats().nodes, 0u);
+}
+
+TEST_F(MasterServiceSnapshotTest, StateNamespacesIgnoreAliases) {
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "ns", 16, 16)));
+    const auto h = Hashes(4);
+    PutAll(*service, {"k", "s"}, kSmall);
+    ASSERT_TRUE(service->SnapshotCommit(SnapId("ns", h, 48, 16), "", {"k"},
+                                        {"s"}, "", TenantId::Default(),
+                                        {SnapId("ns", h, 32, 16)}));
+    EXPECT_EQ(service->SnapshotMatch("m", h, false, 40)->m_tokens, 0u);
+    EXPECT_EQ(service->SnapshotMatch("m", h, false, 49)->m_tokens, 48u);
+}
+
+// One eviction round over 6000 nodes under `chunk`; returns the round's
+// duration and the longest match a concurrent reader saw during it.
+std::pair<double, double> MasterServiceSnapshotTest::EvictionRoundWaits(
+    uint64_t chunk) {
+    FLAGS_snapshot_evict_chunk = chunk;
+    auto service = MakeService(/*lease_ttl_ms=*/0, /*high_watermark=*/0.95,
+                               /*eviction_ratio=*/0.9);
+    EXPECT_TRUE(service->SnapshotRegister(Spec("m", "ns", 16, 16)));
+    constexpr int kNodes = 6000;
+    constexpr uint64_t kObject = 1024;
+    std::vector<std::vector<std::string>> hashes;
+    for (int i = 0; i < kNodes; ++i) {
+        hashes.push_back({std::string{'n', static_cast<char>(i & 0xff),
+                                      static_cast<char>(i >> 8)}});
+        const std::string k = "k" + std::to_string(i);
+        const std::string s = "s" + std::to_string(i);
+        if (!Put(*service, k, kObject) || !Put(*service, s, kObject) ||
+            !Commit(*service, SnapId("ns", hashes[i], 16, 16), "", {k}, {s})) {
+            ADD_FAILURE() << "setup failed at node " << i;
+            return {0.0, 0.0};
+        }
+    }
+    // A query for the most recently committed node (evicted last).
+    const auto& probe = hashes.back();
+    std::atomic<bool> evicting{false};
+    std::atomic<bool> done{false};
+    std::vector<double> waits_ms;
+    std::thread reader([&] {
+        while (!done.load()) {
+            // Counted if it started during the round (it may end after).
+            const bool during = evicting.load();
+            const auto start = std::chrono::steady_clock::now();
+            auto r = service->SnapshotMatch("m", probe, false, 17);
+            const double ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - start)
+                                  .count();
+            EXPECT_TRUE(r);
+            if (during) waits_ms.push_back(ms);
+        }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    evicting = true;
+    const auto start = std::chrono::steady_clock::now();
+    MasterServiceTestPeer::SnapshotLruEvict(*service,
+                                            /*allocation_pressure=*/true, 0);
+    const double round_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - start)
+                                .count();
+    evicting = false;
+    done = true;
+    reader.join();
+    const auto stats = service->GetSnapshotStats();
+    // 90% of the segment: almost every node.
+    EXPECT_GT(stats.evict_leaf, static_cast<uint64_t>(kNodes) / 2);
+    EXPECT_FALSE(waits_ms.empty());
+    if (waits_ms.empty()) return {round_ms, 0.0};
+    const double max_wait = *std::max_element(waits_ms.begin(), waits_ms.end());
+    LOG(INFO) << "eviction chunk=" << chunk << " round_ms=" << round_ms
+              << " evicted=" << stats.evict_leaf
+              << " matches_during_round=" << waits_ms.size()
+              << " max_match_ms=" << max_wait;
+    return {round_ms, max_wait};
+}
+
+TEST_F(MasterServiceSnapshotTest, EvictionRoundDoesNotBlockMatches) {
+    // In chunks, a match waits for at most a chunk, not the round.
+    auto [round_ms, max_wait] = EvictionRoundWaits(/*chunk=*/32);
+    EXPECT_LT(max_wait, round_ms / 4) << "round_ms=" << round_ms;
+    EXPECT_GT(round_ms, 5.0);
+}
+
+TEST_F(MasterServiceSnapshotTest, UnchunkedEvictionRoundBlocksMatches) {
+    // Control: one lock hold for the whole round makes a match wait it out.
+    auto [round_ms, max_wait] = EvictionRoundWaits(/*chunk=*/0);
+    EXPECT_GT(max_wait, round_ms / 2) << "round_ms=" << round_ms;
 }
 
 }  // namespace mooncake::test

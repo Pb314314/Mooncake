@@ -257,17 +257,36 @@ class MasterService {
     // SNAPSHOT_PARENT_NOT_FOUND or OBJECT_NOT_FOUND nothing changes. If `id`
     // exists it is never changed: with state it is touched; without state it
     // gets `state_keys` as its state.
+    //
+    // `aliases` (kv_prefix namespaces): ids of earlier resume positions the
+    // new node's delta KV covers; each resolves to the node while it lives
+    // (see snapshot_table.h). A `parent` that is no node but an alias names
+    // the alias' node. Ignored for an existing `id`.
     tl::expected<void, ErrorCode> SnapshotCommit(
         const std::string& id, const std::string& parent,
         const std::vector<std::string>& keys,
         const std::vector<std::string>& state_keys, const std::string& meta,
-        const TenantId& tenant_id);
+        const TenantId& tenant_id,
+        const std::vector<std::string>& aliases = {});
     // `id`'s record; marks it recently used if it has state.
     tl::expected<SnapshotGetResponse, ErrorCode> SnapshotGet(
         const std::string& id);
     // Per id: 0 no node, 1 node without state, 2 node with state. Marks the
     // first id with 2 recently used.
+    // An alias id reports its node's status (and touches the node).
     std::vector<int> SnapshotLookup(const std::vector<std::string>& ids);
+    // Router queries (see SnapshotTable::Register / Match). Register is
+    // logged to the OpLog and carried by the checkpoint. Match is read-only
+    // (no LRU touch, no lost-object drain: objects lost since the last
+    // eviction-thread round, at most kEvictionThreadSleepMs ago, are not yet
+    // reflected) and takes the snapshot lock shared.
+    tl::expected<bool, ErrorCode> SnapshotRegister(
+        const SnapshotNamespaceSpec& spec);
+    std::vector<SnapshotNamespaceSpec> SnapshotRegistry(
+        const std::string& model_key);
+    tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotMatch(
+        const std::string& model_key, const std::vector<std::string>& hashes,
+        bool hashes_are_hex, uint64_t num_tokens);
     // Per id: drops its state and frees it if it has no children (cascading);
     // 0, or OBJECT_NOT_FOUND if absent.
     std::vector<int> SnapshotRemove(const std::vector<std::string>& ids);
@@ -1700,7 +1719,8 @@ class MasterService {
                                 const std::vector<std::string>& keys,
                                 const std::vector<std::string>& state_keys,
                                 const std::string& meta,
-                                const TenantId& tenant_id);
+                                const TenantId& tenant_id,
+                                const std::vector<std::string>& aliases);
     // Retries the frees that had to wait. Eviction thread only.
     void RetrySnapshotBlockFrees();
     // Snapshot LRU eviction over nodes with state: a leaf loses its state and
@@ -1713,12 +1733,22 @@ class MasterService {
     // less what object eviction released. Bounded by the bytes snapshots
     // reference. With --snapshot_lru_capacity_ratio > 0 also while
     // referenced bytes exceed that share of capacity. Eviction thread only.
+    //
+    // Victims are taken --snapshot_evict_chunk (default 32) at a time; the
+    // exclusive snapshot lock is released for kSnapshotEvictYieldUs between
+    // chunks, so matches, lookups and commits wait at most one chunk.
+    static constexpr int kSnapshotEvictYieldUs = 50;
     void SnapshotLruEvict(bool allocation_pressure,
                           uint64_t object_released_bytes);
     static double SnapshotLruCapacityRatioFromFlags();
 
-    std::mutex snapshot_mutex_;
+    // Exclusive for every mutation (and the LRU touch of lookup / get),
+    // shared for SnapshotMatch / SnapshotRegistry.
+    std::shared_mutex snapshot_mutex_;
     SnapshotTable snapshot_table_;  // guarded by snapshot_mutex_
+    std::atomic<uint64_t> snapshot_matches_{0};
+    std::atomic<uint64_t> snapshot_match_ids_{0};
+    std::atomic<uint64_t> snapshot_match_hits_{0};
     struct PendingSnapshotFree {
         TenantId tenant_id;
         route::ObjectRef ref;

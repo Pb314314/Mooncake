@@ -633,6 +633,24 @@ class PyClient {
         const std::vector<std::string> &) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
+    virtual tl::expected<void, ErrorCode> snapshot_commit_aliases(
+        const std::string &, const std::string &,
+        const std::vector<std::string> &, const std::vector<std::string> &,
+        const std::string &, const std::vector<std::string> &) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    virtual tl::expected<bool, ErrorCode> snapshot_register(
+        const SnapshotNamespaceSpec &) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    virtual tl::expected<std::vector<SnapshotNamespaceSpec>, ErrorCode>
+    snapshot_registry(const std::string &) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    virtual tl::expected<SnapshotMatchResponse, ErrorCode> snapshot_match(
+        const std::string &, const std::vector<std::string> &, uint64_t) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     virtual tl::expected<SnapshotRemovedSinceResponse, ErrorCode>
     snapshot_removed_since(uint64_t) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);

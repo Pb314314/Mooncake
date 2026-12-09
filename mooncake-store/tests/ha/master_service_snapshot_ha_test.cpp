@@ -534,4 +534,79 @@ TEST_F(MasterServiceSnapshotHATest, QuiescedFailoverUnderChurnIsExact) {
     RunChurnFailover(/*cut_mid_load=*/false);
 }
 
+
+TEST_F(MasterServiceSnapshotHATest, RegistryAndAliasesSurviveFailover) {
+    const std::string cluster = "snap_ha_registry";
+    auto primary = MakePrimary(cluster);
+    const SnapshotNamespaceSpec hybrid{.model_key = "m",
+                                       .ns = "hy",
+                                       .granularity = 32,
+                                       .hash_block_size = 16,
+                                       .lookahead = 0,
+                                       .resume = "state"};
+    const SnapshotNamespaceSpec dense{.model_key = "m",
+                                      .ns = "kv",
+                                      .granularity = 16,
+                                      .hash_block_size = 16,
+                                      .lookahead = 2,
+                                      .resume = "kv_prefix"};
+    ASSERT_EQ(primary->SnapshotRegister(hybrid), true);
+    ASSERT_EQ(primary->SnapshotRegister(dense), true);
+    ASSERT_EQ(primary->SnapshotRegister(dense), false);  // not logged again
+    Put(*primary, {"a", "b", "c", "s"});
+    const std::vector<std::string> h{"h0", "h1", "h2", "h3"};
+    auto id = [&](const std::string& ns, int pos) {
+        std::string hex;
+        for (unsigned char c : h[pos / 16 - 1]) {
+            static constexpr char kDigits[] = "0123456789abcdef";
+            hex.push_back(kDigits[c >> 4]);
+            hex.push_back(kDigits[c & 0xf]);
+        }
+        return ns + "/" + hex;
+    };
+    ASSERT_TRUE(primary->SnapshotCommit(id("kv", 48), "", {"a", "b", "c"}, {},
+                                        "", TenantId::Default(),
+                                        {id("kv", 16), id("kv", 32)}));
+    ASSERT_TRUE(Commit(*primary, id("hy", 32), "", {"a", "b"}, {"s"}));
+    const auto expected_match = primary->SnapshotMatch("m", h, false, 100);
+    ASSERT_TRUE(expected_match);
+    EXPECT_EQ(expected_match->m_tokens, 48u);
+    const auto expected = primary->ExportSnapshotTable();
+
+    auto standby = Replay(cluster, *primary);
+    const auto replayed = standby->SnapshotNodes();
+    EXPECT_EQ(ById(replayed), ById(expected));
+    EXPECT_EQ(replayed.registry, expected.registry);
+
+    // The checkpoint (whole-snapshot) path carries the registry too.
+    {
+        std::vector<StandbyObjectEntry> objects;
+        standby->Snapshot(objects);
+        StandbySegmentInfo segment;
+        segment.segment_name = kSegment;
+        segment.transport_endpoint = kSegment;
+        segment.capacity = kDefaultSegmentSize;
+        segment.is_memory_segment = true;
+        MasterService legacy(
+            MasterServiceConfig::builder().set_enable_ha(false).build());
+        ASSERT_TRUE(legacy.RestoreFromStandbySnapshot(
+            objects, last_seq_, {segment}, standby->SnapshotWeightMetadata()));
+        EXPECT_EQ(legacy.SnapshotRegistry("m"),
+                  std::vector<SnapshotNamespaceSpec>({hybrid, dense}));
+    }
+
+    auto promoted = Promote(std::move(standby));
+    EXPECT_EQ(promoted->SnapshotRegistry("m"),
+              std::vector<SnapshotNamespaceSpec>({hybrid, dense}));
+    auto match = promoted->SnapshotMatch("m", h, false, 100);
+    ASSERT_TRUE(match);
+    EXPECT_EQ(match->m_tokens, 48u);
+    EXPECT_EQ(match->snapshot_id, expected_match->snapshot_id);
+    // A new master instance: another epoch.
+    EXPECT_NE(match->epoch, expected_match->epoch);
+    EXPECT_EQ(promoted->SnapshotMatch("m", h, false, 35)->snapshot_id,
+              id("hy", 32));
+    EXPECT_EQ(promoted->SnapshotLookup({id("kv", 16)}), std::vector<int>({2}));
+}
+
 }  // namespace mooncake::test

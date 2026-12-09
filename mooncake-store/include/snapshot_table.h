@@ -18,8 +18,13 @@
 //   mirrors the count onto ObjectMetadata::snapshot_refs, which keeps a
 //   referenced object out of eviction and removal.
 //
+// Aliases (kv_prefix namespaces): a node may list extra ids, one per resume
+// position its delta KV covers below its own; each resolves to the node while
+// it lives. Several nodes may list the same alias.
+//
 // SnapshotTable holds only the bookkeeping and takes no lock of its own:
-// MasterService serializes every call under its snapshot mutex.
+// MasterService serializes mutations under its snapshot mutex (exclusive);
+// the const methods are safe under the shared lock.
 
 #include <cstdint>
 #include <deque>
@@ -30,6 +35,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#include <ylt/struct_pack.hpp>
 
 #include "tenant_id.h"
 #include "types.h"
@@ -98,6 +105,12 @@ struct SnapshotStats {
     // removed_since log: current epoch and entries lost to its bounds.
     uint64_t removed_log_epoch{0};
     uint64_t removed_log_truncated{0};
+    // snapshot_match calls (read-only), ids they probed, and their hits.
+    uint64_t matches{0};
+    uint64_t match_ids{0};
+    uint64_t match_hits{0};
+    uint64_t registered_namespaces{0};
+    uint64_t aliases{0};
 };
 YLT_REFL(SnapshotStats, nodes, nodes_with_state, state_objects, state_bytes,
          kv_objects, kv_bytes, referenced_objects, referenced_bytes,
@@ -106,7 +119,49 @@ YLT_REFL(SnapshotStats, nodes, nodes_with_state, state_objects, state_bytes,
          nodes_freed, objects_freed, lost_object_drops, commit_rejects_tenant,
          commit_rejects_size, object_evict_bytes, snapshot_evict_bytes,
          oplog_append_failures, restore_invalidated, removed_log_epoch,
-         removed_log_truncated);
+         removed_log_truncated, matches, match_ids, match_hits,
+         registered_namespaces, aliases);
+
+// A snapshot namespace registered under a model key, with what the master
+// needs to turn a request's prompt block hashes into the ids the engine
+// commits: id(m) = ns + "/" + hex(block_hashes[m / hash_block_size - 1]) for
+// resume positions m (positive multiples of `granularity`).
+//
+// `resume`:
+// - "state": only nodes with state are resume points (hybrid models: the
+//   SSM/SWA state lives at the node's position);
+// - "kv_prefix": every position covered by a live node's KV chain is a
+//   resume point (full attention). The engine commits such nodes with the
+//   ids of the positions their delta KV covers as aliases.
+struct SnapshotNamespaceSpec {
+    std::string model_key;
+    std::string ns;
+    uint32_t granularity{0};
+    uint32_t hash_block_size{0};
+    // vLLM's num_hash_lookahead_tokens: the last max(1, lookahead) tokens of
+    // a request are always recomputed.
+    uint32_t lookahead{0};
+    std::string resume;
+
+    friend bool operator==(const SnapshotNamespaceSpec&,
+                           const SnapshotNamespaceSpec&) = default;
+};
+YLT_REFL(SnapshotNamespaceSpec, model_key, ns, granularity, hash_block_size,
+         lookahead, resume);
+
+// snapshot_match result. `m_tokens` 0 means no resume point.
+struct SnapshotMatchResponse {
+    uint64_t m_tokens{0};
+    // The id the hit resolved through (a node id or a kv_prefix alias) and
+    // its namespace; empty on a miss.
+    std::string snapshot_id;
+    std::string ns;
+    // Identifies the master instance (see SnapshotRemovedSinceResponse).
+    uint64_t epoch{0};
+    // Ids probed.
+    uint32_t checked{0};
+};
+YLT_REFL(SnapshotMatchResponse, m_tokens, snapshot_id, ns, epoch, checked);
 
 // A node as persisted (oplog, standby checkpoint): enough to rebuild the
 // table, refcounts and children counts. Nodes are exported parents first.
@@ -118,23 +173,29 @@ struct SnapshotNodeRecord {
     std::vector<std::string> state_keys;
     std::string meta;
     bool has_state{false};
+    // kv_prefix nodes: ids of the earlier resume positions the node's delta
+    // KV covers. A compatible field: records without it still load.
+    struct_pack::compatible<std::vector<std::string>, 20261209> aliases;
 
     friend bool operator==(const SnapshotNodeRecord&,
                            const SnapshotNodeRecord&) = default;
 };
 YLT_REFL(SnapshotNodeRecord, id, tenant_id, parent, keys, state_keys, meta,
-         has_state);
+         has_state, aliases);
 
 // The whole table: nodes parents first, plus the ids with state from least
 // to most recently used.
 struct SnapshotTableImage {
     std::vector<SnapshotNodeRecord> nodes;
     std::vector<std::string> lru;
+    // Namespace registrations, in registration order.
+    struct_pack::compatible<std::vector<SnapshotNamespaceSpec>, 20261209>
+        registry;
 
     friend bool operator==(const SnapshotTableImage&,
                            const SnapshotTableImage&) = default;
 };
-YLT_REFL(SnapshotTableImage, nodes, lru);
+YLT_REFL(SnapshotTableImage, nodes, lru, registry);
 
 class SnapshotTable {
    public:
@@ -154,6 +215,7 @@ class SnapshotTable {
         std::string meta;
         bool has_state{false};
         std::unordered_set<std::string> children;
+        std::vector<std::string> aliases;  // distinct, never the node's id
         // Position in lru_; valid only while has_state.
         std::list<std::string>::iterator lru_it;
     };
@@ -181,6 +243,11 @@ class SnapshotTable {
         const std::vector<std::string>& keys);
 
     const Node* Find(const std::string& id) const;
+    // The node `id` names: the node itself, else the first-inserted live
+    // node listing `id` as an alias; nullptr if none. `node_id` gets the
+    // node's id.
+    const Node* Resolve(const std::string& id,
+                        const std::string** node_id = nullptr) const;
     // `id` as persisted, or nullopt if absent.
     std::optional<SnapshotNodeRecord> RecordOf(const std::string& id) const;
     // Marks `id` most recently used if it has state; false otherwise.
@@ -193,7 +260,8 @@ class SnapshotTable {
                 const std::vector<uint64_t>& key_sizes,
                 std::vector<std::string> state_keys,
                 const std::vector<uint64_t>& state_sizes,
-                const std::string& meta);
+                const std::string& meta,
+                std::vector<std::string> aliases = {});
 
     // Gives the existing state-less node `id` state `state_keys` (distinct).
     void AttachState(const std::string& id, std::vector<std::string> state_keys,
@@ -241,6 +309,38 @@ class SnapshotTable {
                   const std::function<std::optional<uint64_t>(
                       const TenantId&, const std::string&)>& object_size);
 
+    // Namespace registry (see SnapshotNamespaceSpec). Idempotent for an
+    // identical spec. Errors: INVALID_PARAMS (bad spec, or past
+    // kMaxNamespacesPerModel / kMaxNamespaces), SNAPSHOT_REGISTRY_CONFLICT
+    // (`ns` registered with other parameters, under any model key, or a
+    // hash_block_size other than the model key's other namespaces': the
+    // router hashes a prompt once per model key). Returns whether the
+    // registry changed.
+    static constexpr std::string_view kResumeState = "state";
+    static constexpr std::string_view kResumeKvPrefix = "kv_prefix";
+    static constexpr size_t kMaxNamespacesPerModel = 64;
+    static constexpr size_t kMaxNamespaces = 4096;
+    static constexpr size_t kMaxRegistryStringBytes = 1024;
+    tl::expected<bool, ErrorCode> Register(const SnapshotNamespaceSpec& spec);
+    // Registrations of `model_key`, or all if empty, in registration order.
+    std::vector<SnapshotNamespaceSpec> Registry(
+        const std::string& model_key) const;
+
+    // The deepest resume position of a request of `num_tokens` tokens with
+    // prompt block hashes `hashes` (raw bytes, or lowercase hex if
+    // `hashes_are_hex`) over every namespace of `model_key`; ties go to the
+    // earliest registration. Read-only. SNAPSHOT_MODEL_NOT_REGISTERED if
+    // `model_key` has no namespace.
+    tl::expected<SnapshotMatchResponse, ErrorCode> Match(
+        const std::string& model_key, const std::vector<std::string>& hashes,
+        bool hashes_are_hex, uint64_t num_tokens) const;
+    // vLLM's snapshot_matcher.max_snapshot_position: the last
+    // max(1, lookahead) tokens are recomputed and only hashed tokens match.
+    static uint64_t MaxResumePosition(uint64_t num_tokens,
+                                      uint64_t num_hashed_tokens,
+                                      uint64_t granularity,
+                                      uint64_t lookahead);
+
     SnapshotStats Stats() const;
     SnapshotStats& Counters() { return counters_; }
     size_t Size() const { return nodes_.size(); }
@@ -277,8 +377,16 @@ class SnapshotTable {
     // Removes the state-less, childless `id` and unlinks it from its parent.
     void EraseNode(const std::string& id, Effects* effects);
 
+    void DropAliases(const std::string& id, const Node& node);
+
     std::unordered_map<std::string, Node> nodes_;
     std::unordered_map<std::string, Object> objects_;
+    // alias id -> nodes listing it, in insertion order.
+    std::unordered_map<std::string, std::vector<std::string>> aliases_;
+    uint64_t alias_entries_{0};
+    std::vector<SnapshotNamespaceSpec> registry_;
+    // model key -> indices into registry_.
+    std::unordered_map<std::string, std::vector<size_t>> registry_by_model_;
     // Nodes with state; front is most recently used.
     std::list<std::string> lru_;
     // removed_log_[i] has cursor removed_base_ + i.

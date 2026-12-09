@@ -242,6 +242,10 @@ class MetadataStore {
         (void)id;
         return true;
     }
+    virtual bool PutSnapshotNamespace(const SnapshotNamespaceSpec& spec) {
+        (void)spec;
+        return true;
+    }
 };
 
 }  // namespace mooncake

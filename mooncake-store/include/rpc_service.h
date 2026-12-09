@@ -79,6 +79,26 @@ class WrappedMasterService {
         const std::string& id);
     tl::expected<std::vector<int>, ErrorCode> SnapshotLookup(
         const std::vector<std::string>& ids);
+    // SnapshotCommit with kv_prefix aliases (a separate RPC so that the
+    // original one keeps its wire signature).
+    tl::expected<void, ErrorCode> SnapshotCommitAliases(
+        const std::string& id, const std::string& parent,
+        const std::vector<std::string>& keys,
+        const std::vector<std::string>& state_keys, const std::string& meta,
+        const std::vector<std::string>& aliases,
+        const std::string& tenant_id = "default");
+    tl::expected<bool, ErrorCode> SnapshotRegister(
+        const SnapshotNamespaceSpec& spec);
+    tl::expected<std::vector<SnapshotNamespaceSpec>, ErrorCode>
+    SnapshotRegistry(const std::string& model_key);
+    // `block_hashes`: raw prompt block hash bytes, in prefix order.
+    tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotMatch(
+        const std::string& model_key,
+        const std::vector<std::string>& block_hashes, uint64_t num_tokens);
+    // The same with lowercase hex hashes (HTTP admin server; not an RPC).
+    tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotMatchHex(
+        const std::string& model_key,
+        const std::vector<std::string>& block_hashes_hex, uint64_t num_tokens);
     tl::expected<std::vector<int>, ErrorCode> SnapshotRemove(
         const std::vector<std::string>& ids);
     tl::expected<SnapshotRemovedSinceResponse, ErrorCode> SnapshotRemovedSince(

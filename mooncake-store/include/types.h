@@ -445,6 +445,8 @@ enum class ErrorCode : int32_t {
     TENANT_NOT_REGISTERED = -1701,    ///< Tenant has no quota policy.
     TENANT_NOT_EMPTY = -1702,         ///< Tenant still owns objects or quota.
     SNAPSHOT_PARENT_NOT_FOUND = -1800,  ///< Snapshot commit names no parent.
+    SNAPSHOT_MODEL_NOT_REGISTERED = -1801,  ///< snapshot_match: unknown model.
+    SNAPSHOT_REGISTRY_CONFLICT = -1802,  ///< Namespace registered differently.
 };
 
 int32_t toInt(ErrorCode errorCode) noexcept;

@@ -88,6 +88,7 @@ void StandbyMetadataStore::Clear() {
     next_weight_lease_id_ = 1;
     next_weight_operation_id_ = 1;
     snapshot_nodes_.clear();
+    snapshot_registry_.clear();
 }
 
 bool StandbyMetadataStore::PutSnapshotNode(const SnapshotNodeRecord& record) {
@@ -96,6 +97,21 @@ bool StandbyMetadataStore::PutSnapshotNode(const SnapshotNodeRecord& record) {
     }
     std::lock_guard<std::mutex> lock(mutex_);
     snapshot_nodes_[record.id] = {++snapshot_node_seq_, record};
+    return true;
+}
+
+bool StandbyMetadataStore::PutSnapshotNamespace(
+    const SnapshotNamespaceSpec& spec) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // The primary logs only registrations it accepted: replace a same
+    // (model_key, ns) entry, else append.
+    for (auto& existing : snapshot_registry_) {
+        if (existing.model_key == spec.model_key && existing.ns == spec.ns) {
+            existing = spec;
+            return true;
+        }
+    }
+    snapshot_registry_.push_back(spec);
     return true;
 }
 
@@ -118,13 +134,19 @@ SnapshotTableImage StandbyMetadataStore::SnapshotNodesLocked() const {
     for (const auto& [seq, record] : ordered) {
         records.push_back(*record);
     }
-    return SnapshotTable::ImageFromRecords(std::move(records));
+    auto image = SnapshotTable::ImageFromRecords(std::move(records));
+    if (!snapshot_registry_.empty()) {
+        image.registry = snapshot_registry_;
+    }
+    return image;
 }
 
 void StandbyMetadataStore::RestoreSnapshotNodesLocked(
     const SnapshotTableImage& image) {
     snapshot_nodes_.clear();
     snapshot_node_seq_ = 0;
+    snapshot_registry_ =
+        image.registry.value_or(std::vector<SnapshotNamespaceSpec>{});
     // Structure first, then recency: ids in image.lru get the latest
     // sequence numbers, least recent first.
     for (const auto& record : image.nodes) {
@@ -325,7 +347,7 @@ WeightMetadataSnapshot StandbyMetadataStore::SnapshotWeightMetadata() const {
               [](const auto& lhs, const auto& rhs) {
                   return lhs.operation_id < rhs.operation_id;
               });
-    if (!snapshot_nodes_.empty()) {
+    if (!snapshot_nodes_.empty() || !snapshot_registry_.empty()) {
         snapshot.snapshot_table = SnapshotNodesLocked();
     }
     return snapshot;

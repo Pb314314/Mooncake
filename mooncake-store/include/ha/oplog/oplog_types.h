@@ -27,6 +27,9 @@ enum class OpType : uint8_t {
     // struct_pack SnapshotNodeRecord), or its removal (object_key: node id).
     SNAPSHOT_NODE_UPSERT = 12,
     SNAPSHOT_NODE_ERASE = 13,
+    // A snapshot namespace registration (payload: a struct_pack
+    // SnapshotNamespaceSpec; object_key: the namespace).
+    SNAPSHOT_NAMESPACE_REGISTER = 14,
     OP_TYPE_MAX,
 };
 

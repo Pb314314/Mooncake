@@ -58,6 +58,26 @@ struct RpcNameTraits<&WrappedMasterService::SnapshotLookup> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::SnapshotCommitAliases> {
+    static constexpr const char* value = "SnapshotCommitAliases";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::SnapshotRegister> {
+    static constexpr const char* value = "SnapshotRegister";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::SnapshotRegistry> {
+    static constexpr const char* value = "SnapshotRegistry";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::SnapshotMatch> {
+    static constexpr const char* value = "SnapshotMatch";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::SnapshotRemove> {
     static constexpr const char* value = "SnapshotRemove";
 };
@@ -677,6 +697,34 @@ tl::expected<std::vector<int>, ErrorCode> MasterClient::SnapshotLookup(
     const std::vector<std::string>& ids) {
     return invoke_rpc<&WrappedMasterService::SnapshotLookup, std::vector<int>>(
         ids);
+}
+
+tl::expected<void, ErrorCode> MasterClient::SnapshotCommitAliases(
+    const std::string& id, const std::string& parent,
+    const std::vector<std::string>& keys,
+    const std::vector<std::string>& state_keys, const std::string& meta,
+    const std::vector<std::string>& aliases) {
+    return invoke_rpc<&WrappedMasterService::SnapshotCommitAliases, void>(
+        id, parent, keys, state_keys, meta, aliases, tenant_id_.value());
+}
+
+tl::expected<bool, ErrorCode> MasterClient::SnapshotRegister(
+    const SnapshotNamespaceSpec& spec) {
+    return invoke_rpc<&WrappedMasterService::SnapshotRegister, bool>(spec);
+}
+
+tl::expected<std::vector<SnapshotNamespaceSpec>, ErrorCode>
+MasterClient::SnapshotRegistry(const std::string& model_key) {
+    return invoke_rpc<&WrappedMasterService::SnapshotRegistry,
+                      std::vector<SnapshotNamespaceSpec>>(model_key);
+}
+
+tl::expected<SnapshotMatchResponse, ErrorCode> MasterClient::SnapshotMatch(
+    const std::string& model_key, const std::vector<std::string>& block_hashes,
+    uint64_t num_tokens) {
+    return invoke_rpc<&WrappedMasterService::SnapshotMatch,
+                      SnapshotMatchResponse>(model_key, block_hashes,
+                                             num_tokens);
 }
 
 tl::expected<std::vector<int>, ErrorCode> MasterClient::SnapshotRemove(
