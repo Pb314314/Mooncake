@@ -209,16 +209,18 @@ std::vector<tl::expected<bool, ErrorCode>> WrappedMasterService::BatchExistKey(
 
 tl::expected<void, ErrorCode> WrappedMasterService::SnapshotCommit(
     const std::string& id, const std::string& parent,
-    const std::vector<std::string>& keys, const std::string& meta,
+    const std::vector<std::string>& keys,
+    const std::vector<std::string>& state_keys, const std::string& meta,
     const std::string& tenant_id) {
     ScopedVLogTimer timer(1, "SnapshotCommit");
-    timer.LogRequest("id=", id, ", keys_count=", keys.size());
+    timer.LogRequest("id=", id, ", keys_count=", keys.size(),
+                     ", state_keys_count=", state_keys.size());
     auto result = WithRequestTenant(
         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
                                                : TenantId::kDefaultValue,
         [&](const TenantId& resolved_tenant_id) {
-            return master_service_.SnapshotCommit(id, parent, keys, meta,
-                                                  resolved_tenant_id);
+            return master_service_.SnapshotCommit(
+                id, parent, keys, state_keys, meta, resolved_tenant_id);
         });
     timer.LogResponseExpected(result);
     return result;

@@ -1,7 +1,7 @@
 #include "snapshot_table.h"
 
 #include <algorithm>
-#include <unordered_set>
+#include <string_view>
 
 namespace mooncake {
 
@@ -19,71 +19,230 @@ std::vector<std::string> SnapshotTable::UniqueKeys(
     return unique;
 }
 
-const SnapshotTable::Record* SnapshotTable::Find(const std::string& id) const {
-    auto it = records_.find(id);
-    return it == records_.end() ? nullptr : &it->second;
+const SnapshotTable::Node* SnapshotTable::Find(const std::string& id) const {
+    auto it = nodes_.find(id);
+    return it == nodes_.end() ? nullptr : &it->second;
 }
 
 bool SnapshotTable::Touch(const std::string& id) {
-    auto it = records_.find(id);
-    if (it == records_.end()) {
+    auto it = nodes_.find(id);
+    if (it == nodes_.end() || !it->second.has_state) {
         return false;
     }
     lru_.splice(lru_.begin(), lru_, it->second.lru_it);
     return true;
 }
 
-void SnapshotTable::Insert(const std::string& id, Record record,
-                           const std::vector<std::string>& unique_keys,
-                           const std::vector<uint64_t>& sizes) {
-    for (size_t i = 0; i < unique_keys.size(); ++i) {
-        Block& block = blocks_[BlockId(record.tenant_id, unique_keys[i])];
-        if (block.refs == 0) {
-            block.size = sizes[i];
-            bytes_unique_ += block.size;
-        } else {
-            ++shared_refs_;
-        }
-        ++block.refs;
-        bytes_referenced_ += block.size;
+void SnapshotTable::AddRef(const TenantId& tenant_id, const std::string& key,
+                           uint64_t size, bool state) {
+    auto [it, inserted] = objects_.try_emplace(ObjectId(tenant_id, key));
+    Object& object = it->second;
+    if (inserted) {
+        object.tenant_id = tenant_id;
+        object.key = key;
+        object.size = size;
+        referenced_bytes_ += size;
     }
-    lru_.push_front(id);
-    record.lru_it = lru_.begin();
-    records_.emplace(id, std::move(record));
+    if (state) {
+        if (object.state_refs++ == 0) {
+            ++state_objects_;
+            state_bytes_ += object.size;
+        }
+    } else {
+        if (object.kv_refs++ == 0) {
+            ++kv_objects_;
+            kv_bytes_ += object.size;
+        }
+    }
 }
 
-std::vector<std::pair<std::string, uint64_t>> SnapshotTable::Erase(
-    const std::string& id, Record* erased) {
-    std::vector<std::pair<std::string, uint64_t>> freed;
-    auto it = records_.find(id);
-    if (it == records_.end()) {
-        return freed;
+void SnapshotTable::DropRef(const TenantId& tenant_id, const std::string& key,
+                            bool state, Effects* effects) {
+    auto it = objects_.find(ObjectId(tenant_id, key));
+    if (it == objects_.end()) {
+        return;
     }
-    Record& record = it->second;
-    for (const auto& key : UniqueKeys(record.keys)) {
-        auto block_it = blocks_.find(BlockId(record.tenant_id, key));
-        if (block_it == blocks_.end()) {
+    Object& object = it->second;
+    uint32_t& refs = state ? object.state_refs : object.kv_refs;
+    if (refs == 0) {
+        return;
+    }
+    if (--refs == 0) {
+        if (state) {
+            --state_objects_;
+            state_bytes_ -= object.size;
+        } else {
+            --kv_objects_;
+            kv_bytes_ -= object.size;
+        }
+    }
+    const bool unreferenced = object.state_refs == 0 && object.kv_refs == 0;
+    effects->released.push_back(Released{.tenant_id = tenant_id,
+                                         .key = key,
+                                         .size = object.size,
+                                         .unreferenced = unreferenced});
+    if (unreferenced) {
+        referenced_bytes_ -= object.size;
+        objects_.erase(it);
+    }
+}
+
+void SnapshotTable::Insert(const std::string& id, const TenantId& tenant_id,
+                           const std::string& parent,
+                           std::vector<std::string> keys,
+                           const std::vector<uint64_t>& key_sizes,
+                           std::vector<std::string> state_keys,
+                           const std::vector<uint64_t>& state_sizes,
+                           const std::string& meta) {
+    for (size_t i = 0; i < keys.size(); ++i) {
+        AddRef(tenant_id, keys[i], key_sizes[i], /*state=*/false);
+    }
+    for (size_t i = 0; i < state_keys.size(); ++i) {
+        AddRef(tenant_id, state_keys[i], state_sizes[i], /*state=*/true);
+    }
+    if (!parent.empty()) {
+        nodes_.at(parent).children.insert(id);
+    }
+    Node& node = nodes_[id];
+    node.tenant_id = tenant_id;
+    node.parent = parent;
+    node.keys = std::move(keys);
+    node.state_keys = std::move(state_keys);
+    node.meta = meta;
+    node.has_state = true;
+    lru_.push_front(id);
+    node.lru_it = lru_.begin();
+}
+
+void SnapshotTable::AttachState(const std::string& id,
+                                std::vector<std::string> state_keys,
+                                const std::vector<uint64_t>& state_sizes) {
+    Node& node = nodes_.at(id);
+    for (size_t i = 0; i < state_keys.size(); ++i) {
+        AddRef(node.tenant_id, state_keys[i], state_sizes[i], /*state=*/true);
+    }
+    node.state_keys = std::move(state_keys);
+    node.has_state = true;
+    lru_.push_front(id);
+    node.lru_it = lru_.begin();
+}
+
+void SnapshotTable::DropStateOnly(const std::string& id, Node& node,
+                                  Effects* effects) {
+    if (!node.has_state) {
+        return;
+    }
+    effects->state_dropped.push_back(id);
+    for (const auto& key : node.state_keys) {
+        DropRef(node.tenant_id, key, /*state=*/true, effects);
+    }
+    node.state_keys.clear();
+    node.has_state = false;
+    lru_.erase(node.lru_it);
+}
+
+void SnapshotTable::EraseNode(const std::string& id, Effects* effects) {
+    auto it = nodes_.find(id);
+    Node& node = it->second;
+    for (const auto& key : node.keys) {
+        DropRef(node.tenant_id, key, /*state=*/false, effects);
+    }
+    if (!node.parent.empty()) {
+        auto parent = nodes_.find(node.parent);
+        if (parent != nodes_.end()) {
+            parent->second.children.erase(id);
+        }
+    }
+    effects->freed.push_back(id);
+    ++counters_.nodes_freed;
+    nodes_.erase(it);
+}
+
+void SnapshotTable::FreeCascade(std::string id, Effects* effects) {
+    while (!id.empty()) {
+        auto it = nodes_.find(id);
+        if (it == nodes_.end() || it->second.has_state ||
+            !it->second.children.empty()) {
+            return;
+        }
+        std::string parent = it->second.parent;
+        EraseNode(id, effects);
+        id = std::move(parent);
+    }
+}
+
+bool SnapshotTable::DropState(const std::string& id, Effects* effects) {
+    auto it = nodes_.find(id);
+    if (it == nodes_.end()) {
+        return false;
+    }
+    DropStateOnly(id, it->second, effects);
+    FreeCascade(id, effects);
+    return true;
+}
+
+void SnapshotTable::FreeSubtree(const std::string& root, Effects* effects) {
+    // Post-order without recursion: a node goes after all its children.
+    std::vector<std::pair<std::string, bool>> stack{{root, false}};
+    while (!stack.empty()) {
+        auto [id, expanded] = std::move(stack.back());
+        stack.pop_back();
+        auto it = nodes_.find(id);
+        if (it == nodes_.end()) {
             continue;
         }
-        Block& block = block_it->second;
-        bytes_referenced_ -= block.size;
-        if (--block.refs == 0) {
-            bytes_unique_ -= block.size;
-            freed.emplace_back(key, block.size);
-            blocks_.erase(block_it);
-        } else {
-            --shared_refs_;
+        if (!expanded) {
+            stack.emplace_back(id, true);
+            for (const auto& child : it->second.children) {
+                stack.emplace_back(child, false);
+            }
+            continue;
         }
+        DropStateOnly(id, it->second, effects);
+        EraseNode(id, effects);
     }
-    lru_.erase(record.lru_it);
-    if (erased != nullptr) {
-        *erased = std::move(record);
-    }
-    records_.erase(it);
-    return freed;
 }
 
-const std::string* SnapshotTable::LeastRecentlyUsed() const {
+void SnapshotTable::ObjectsLost(
+    const std::unordered_set<std::string>& scoped_keys, Effects* effects) {
+    if (scoped_keys.empty()) {
+        return;
+    }
+    std::vector<std::string> lost_state;
+    std::vector<std::string> lost_kv;
+    for (const auto& [id, node] : nodes_) {
+        auto lists = [&](const std::vector<std::string>& keys) {
+            return std::any_of(keys.begin(), keys.end(), [&](const auto& key) {
+                return scoped_keys.count(ObjectId(node.tenant_id, key)) > 0;
+            });
+        };
+        if (lists(node.keys)) {
+            lost_kv.push_back(id);
+        } else if (node.has_state && lists(node.state_keys)) {
+            lost_state.push_back(id);
+        }
+    }
+    for (const auto& id : lost_kv) {
+        auto it = nodes_.find(id);
+        if (it == nodes_.end()) {
+            continue;  // inside a subtree freed already
+        }
+        ++counters_.lost_object_drops;
+        const std::string parent = it->second.parent;
+        FreeSubtree(id, effects);
+        FreeCascade(parent, effects);
+    }
+    for (const auto& id : lost_state) {
+        auto it = nodes_.find(id);
+        if (it == nodes_.end() || !it->second.has_state) {
+            continue;
+        }
+        ++counters_.lost_object_drops;
+        DropState(id, effects);
+    }
+}
+
+const std::string* SnapshotTable::LruVictim() const {
     return lru_.empty() ? nullptr : &lru_.back();
 }
 
@@ -106,12 +265,136 @@ SnapshotRemovedSinceResponse SnapshotTable::RemovedSince(
     return response;
 }
 
+uint32_t SnapshotTable::ObjectRefs(const TenantId& tenant_id,
+                                   const std::string& key) const {
+    auto it = objects_.find(ObjectId(tenant_id, key));
+    return it == objects_.end() ? 0
+                                : it->second.kv_refs + it->second.state_refs;
+}
+
+void SnapshotTable::ForEachObject(
+    const std::function<void(const TenantId&, const std::string&, uint32_t)>&
+        fn) const {
+    for (const auto& [_, object] : objects_) {
+        fn(object.tenant_id, object.key, object.kv_refs + object.state_refs);
+    }
+}
+
+SnapshotTableImage SnapshotTable::Export() const {
+    SnapshotTableImage image;
+    image.nodes.reserve(nodes_.size());
+    // Roots first, then breadth-first: parents always precede children.
+    std::vector<const std::string*> order;
+    order.reserve(nodes_.size());
+    for (const auto& [id, node] : nodes_) {
+        if (node.parent.empty()) {
+            order.push_back(&id);
+        }
+    }
+    for (size_t i = 0; i < order.size(); ++i) {
+        for (const auto& child : nodes_.at(*order[i]).children) {
+            order.push_back(&nodes_.find(child)->first);
+        }
+    }
+    for (const std::string* id : order) {
+        const Node& node = nodes_.at(*id);
+        image.nodes.push_back(SnapshotNodeRecord{
+            .id = *id,
+            .tenant_id = std::string(node.tenant_id.value()),
+            .parent = node.parent,
+            .keys = node.keys,
+            .state_keys = node.state_keys,
+            .meta = node.meta,
+            .has_state = node.has_state,
+        });
+    }
+    image.lru.assign(lru_.rbegin(), lru_.rend());
+    return image;
+}
+
+size_t SnapshotTable::Import(
+    const SnapshotTableImage& image,
+    const std::function<std::optional<uint64_t>(
+        const TenantId&, const std::string&)>& object_size) {
+    nodes_.clear();
+    objects_.clear();
+    lru_.clear();
+    state_objects_ = state_bytes_ = kv_objects_ = kv_bytes_ = 0;
+    referenced_bytes_ = 0;
+
+    size_t invalidated = 0;
+    for (const auto& record : image.nodes) {
+        if (record.id.empty() || nodes_.count(record.id) > 0) {
+            continue;
+        }
+        // A missing parent was dropped earlier (or never recorded).
+        if (!record.parent.empty() && nodes_.count(record.parent) == 0) {
+            ++invalidated;
+            continue;
+        }
+        const TenantId tenant(record.tenant_id);
+        auto sizes_of = [&](const std::vector<std::string>& keys,
+                            std::vector<uint64_t>* sizes) {
+            sizes->reserve(keys.size());
+            for (const auto& key : keys) {
+                auto size = object_size(tenant, key);
+                if (!size) return false;
+                sizes->push_back(*size);
+            }
+            return true;
+        };
+        const auto keys = UniqueKeys(record.keys);
+        std::vector<uint64_t> key_sizes;
+        if (!sizes_of(keys, &key_sizes)) {
+            ++invalidated;
+            continue;
+        }
+        auto state_keys = UniqueKeys(record.state_keys);
+        std::vector<uint64_t> state_sizes;
+        bool has_state = record.has_state;
+        if (has_state && !sizes_of(state_keys, &state_sizes)) {
+            has_state = false;
+            ++invalidated;
+        }
+        if (!has_state) {
+            state_keys.clear();
+            state_sizes.clear();
+        }
+        Insert(record.id, tenant, record.parent, keys, key_sizes,
+               std::move(state_keys), state_sizes, record.meta);
+        if (!has_state) {
+            Node& node = nodes_.at(record.id);
+            node.has_state = false;
+            lru_.erase(node.lru_it);
+        }
+    }
+    // Recency: image.lru is least recent first; each Touch moves to front.
+    for (const auto& id : image.lru) {
+        Touch(id);
+    }
+    // A node without state or children cannot exist.
+    Effects effects;
+    std::vector<std::string> leaves;
+    for (const auto& [id, node] : nodes_) {
+        if (!node.has_state && node.children.empty()) leaves.push_back(id);
+    }
+    for (const auto& id : leaves) {
+        FreeCascade(id, &effects);
+    }
+    return invalidated;
+}
+
 SnapshotStats SnapshotTable::Stats() const {
-    return SnapshotStats{.snapshots = records_.size(),
-                         .referenced_blocks = blocks_.size(),
-                         .shared_refs = shared_refs_,
-                         .bytes_referenced = bytes_referenced_,
-                         .bytes_unique = bytes_unique_};
+    SnapshotStats stats = counters_;
+    stats.nodes = nodes_.size();
+    stats.nodes_with_state = lru_.size();
+    stats.state_objects = state_objects_;
+    stats.state_bytes = state_bytes_;
+    stats.kv_objects = kv_objects_;
+    stats.kv_bytes = kv_bytes_;
+    stats.referenced_objects = objects_.size();
+    stats.referenced_bytes = referenced_bytes_;
+    return stats;
 }
 
 }  // namespace mooncake

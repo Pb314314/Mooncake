@@ -1,19 +1,34 @@
 #pragma once
 
-// Snapshot page table: master-side records "snapshot L -> ordered block keys"
-// over ordinary objects (the blocks). A snapshot shares its prefix blocks with
-// its parent, so every block key carries a refcount, the number of committed
-// snapshots listing it. MasterService mirrors that refcount onto the block's
-// ObjectMetadata, which keeps a referenced block out of eviction and removal.
+// Snapshot tree page table: master-side nodes over ordinary objects.
+//
+// A node is a resume point at some token position. It names its parent (the
+// previous resume point on the same prefix), its own delta KV objects (the
+// blocks added since the parent; siblings may share them) and the state
+// objects at its position (SSM/SWA state; possibly none). A node "has state"
+// while it is a usable resume point; it may lose its state (eviction,
+// remove) and stay as KV only, because descendants still need its delta KV.
+//
+// Invariants:
+// - A node exists only while its delta KV objects and all its ancestors'
+//   delta KV objects are held; a node is freed once it has neither state nor
+//   children, which cascades to its parent.
+// - Every object listed by a node carries one reference per listing (a node's
+//   delta keys and state keys each list an object at most once). MasterService
+//   mirrors the count onto ObjectMetadata::snapshot_refs, which keeps a
+//   referenced object out of eviction and removal.
 //
 // SnapshotTable holds only the bookkeeping and takes no lock of its own:
 // MasterService serializes every call under its snapshot mutex.
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <list>
+#include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "tenant_id.h"
@@ -22,10 +37,13 @@
 namespace mooncake {
 
 struct SnapshotGetResponse {
+    std::string parent;
     std::vector<std::string> keys;
+    std::vector<std::string> state_keys;
     std::string meta;
+    bool has_state{false};
 };
-YLT_REFL(SnapshotGetResponse, keys, meta);
+YLT_REFL(SnapshotGetResponse, parent, keys, state_keys, meta, has_state);
 
 struct SnapshotRemovedSinceResponse {
     uint64_t cursor{0};
@@ -34,88 +52,200 @@ struct SnapshotRemovedSinceResponse {
 YLT_REFL(SnapshotRemovedSinceResponse, cursor, removed);
 
 struct SnapshotStats {
-    uint64_t snapshots{0};
-    // Distinct block keys referenced by at least one snapshot.
-    uint64_t referenced_blocks{0};
-    // References saved by sharing: sum over blocks of (refcount - 1).
-    uint64_t shared_refs{0};
-    // Sum over snapshots of their blocks' sizes (shared blocks counted once
-    // per snapshot), i.e. what independent per-snapshot storage would hold.
-    uint64_t bytes_referenced{0};
-    // Sum over distinct referenced blocks of their sizes.
-    uint64_t bytes_unique{0};
+    uint64_t nodes{0};
+    uint64_t nodes_with_state{0};
+    // Distinct objects listed as state / as delta KV, and their bytes.
+    uint64_t state_objects{0};
+    uint64_t state_bytes{0};
+    uint64_t kv_objects{0};
+    uint64_t kv_bytes{0};
+    // Distinct objects referenced at all, and their bytes.
+    uint64_t referenced_objects{0};
+    uint64_t referenced_bytes{0};
+    uint64_t commits_ok{0};
+    uint64_t commit_rejects_parent{0};
+    uint64_t commit_rejects_key{0};
+    uint64_t state_attaches{0};
+    uint64_t lookups{0};
+    uint64_t lookup_ids{0};
+    uint64_t evict_state_only{0};
+    uint64_t evict_leaf{0};
+    uint64_t nodes_freed{0};
+    uint64_t objects_freed{0};
+    // Nodes that lost state or were freed because a referenced object
+    // disappeared underneath (segment unmount, client loss, failover).
+    uint64_t lost_object_drops{0};
 };
-YLT_REFL(SnapshotStats, snapshots, referenced_blocks, shared_refs,
-         bytes_referenced, bytes_unique);
+YLT_REFL(SnapshotStats, nodes, nodes_with_state, state_objects, state_bytes,
+         kv_objects, kv_bytes, referenced_objects, referenced_bytes,
+         commits_ok, commit_rejects_parent, commit_rejects_key,
+         state_attaches, lookups, lookup_ids, evict_state_only, evict_leaf,
+         nodes_freed, objects_freed, lost_object_drops);
+
+// A node as persisted (oplog, standby checkpoint): enough to rebuild the
+// table, refcounts and children counts. Nodes are exported parents first.
+struct SnapshotNodeRecord {
+    std::string id;
+    std::string tenant_id;
+    std::string parent;
+    std::vector<std::string> keys;
+    std::vector<std::string> state_keys;
+    std::string meta;
+    bool has_state{false};
+};
+YLT_REFL(SnapshotNodeRecord, id, tenant_id, parent, keys, state_keys, meta,
+         has_state);
+
+// The whole table: nodes parents first, plus the ids with state from least
+// to most recently used.
+struct SnapshotTableImage {
+    std::vector<SnapshotNodeRecord> nodes;
+    std::vector<std::string> lru;
+};
+YLT_REFL(SnapshotTableImage, nodes, lru);
 
 class SnapshotTable {
    public:
-    // Max opaque meta bytes per snapshot.
+    // Max opaque meta bytes per node.
     static constexpr size_t kMaxMetaBytes = 1 << 20;
-    // How many removed L's the eviction log keeps for removed_since.
+    // How many state-dropped ids the eviction log keeps for removed_since.
     static constexpr size_t kRemovedLogCapacity = 1 << 20;
 
-    struct Record {
+    struct Node {
         TenantId tenant_id;
         std::string parent;
-        std::vector<std::string> keys;
+        std::vector<std::string> keys;        // distinct delta KV keys
+        std::vector<std::string> state_keys;  // distinct state keys
         std::string meta;
+        bool has_state{false};
+        std::unordered_set<std::string> children;
+        // Position in lru_; valid only while has_state.
         std::list<std::string>::iterator lru_it;
     };
 
-    struct Block {
-        uint32_t refs{0};
+    // One reference dropped from an object.
+    struct Released {
+        TenantId tenant_id;
+        std::string key;
         uint64_t size{0};
+        // The object is referenced by no node any more.
+        bool unreferenced{false};
     };
 
-    // Distinct keys of `keys` in first-seen order: a snapshot listing a key
-    // twice references it once.
+    // What a mutation did, for MasterService to act on.
+    struct Effects {
+        std::vector<Released> released;
+        // Every node that lost its state, in order.
+        std::vector<std::string> state_dropped;
+        // Every node freed, in order.
+        std::vector<std::string> freed;
+    };
+
+    // Distinct keys of `keys` in first-seen order.
     static std::vector<std::string> UniqueKeys(
         const std::vector<std::string>& keys);
 
-    const Record* Find(const std::string& id) const;
-    // Marks `id` most recently used; false if absent.
+    const Node* Find(const std::string& id) const;
+    // Marks `id` most recently used if it has state; false otherwise.
     bool Touch(const std::string& id);
 
-    // Inserts a new record whose distinct block keys are `unique_keys` with
-    // sizes `sizes`, adding one reference to each.
-    void Insert(const std::string& id, Record record,
-                const std::vector<std::string>& unique_keys,
-                const std::vector<uint64_t>& sizes);
+    // Inserts a new node with state. `keys` / `state_keys` must be distinct,
+    // with sizes `key_sizes` / `state_sizes`; the parent, if any, must exist.
+    void Insert(const std::string& id, const TenantId& tenant_id,
+                const std::string& parent, std::vector<std::string> keys,
+                const std::vector<uint64_t>& key_sizes,
+                std::vector<std::string> state_keys,
+                const std::vector<uint64_t>& state_sizes,
+                const std::string& meta);
 
-    // Erases `id` and drops one reference from each of its distinct blocks.
-    // Returns the blocks whose refcount reached 0, with their sizes.
-    std::vector<std::pair<std::string, uint64_t>> Erase(const std::string& id,
-                                                        Record* erased);
+    // Gives the existing state-less node `id` state `state_keys` (distinct).
+    void AttachState(const std::string& id, std::vector<std::string> state_keys,
+                     const std::vector<uint64_t>& state_sizes);
 
-    // Least recently used snapshot, or nullptr if none.
-    const std::string* LeastRecentlyUsed() const;
+    // Drops `id`'s state, if any, then frees it if it has no children
+    // (cascading to state-less ancestors). False if `id` is absent.
+    bool DropState(const std::string& id, Effects* effects);
 
-    // Records an L removed by the master's own eviction.
+    // Objects that disappeared while referenced: a node listing one as state
+    // loses its state; a node listing one as delta KV is freed with its whole
+    // subtree. Keys are tenant-scoped (TenantId::MakeScopedKey).
+    void ObjectsLost(const std::unordered_set<std::string>& scoped_keys,
+                     Effects* effects);
+
+    // Least recently used node with state, or nullptr if none.
+    const std::string* LruVictim() const;
+
+    // Records an id whose state the master dropped on its own.
     void LogRemoved(const std::string& id);
     SnapshotRemovedSinceResponse RemovedSince(uint64_t cursor) const;
 
+    // Per-object reference count (0 if unreferenced).
+    uint32_t ObjectRefs(const TenantId& tenant_id,
+                        const std::string& key) const;
+    // Every referenced object (tenant-scoped key) with its reference count.
+    void ForEachObject(
+        const std::function<void(const TenantId&, const std::string& key,
+                                 uint32_t refs)>& fn) const;
+
+    SnapshotTableImage Export() const;
+    // Replaces the table with `image` (from Export).
+    // `object_size` answers whether an object is present and readable, and
+    // its size. A node whose parent is absent or whose delta KV is missing
+    // is dropped with its subtree; a node whose state objects are missing
+    // loses state; state-less leaves are freed. Returns how many nodes were
+    // dropped or lost state in validation. Counters and the removed log are
+    // kept.
+    size_t Import(const SnapshotTableImage& image,
+                  const std::function<std::optional<uint64_t>(
+                      const TenantId&, const std::string&)>& object_size);
+
     SnapshotStats Stats() const;
-    size_t Size() const { return records_.size(); }
+    SnapshotStats& Counters() { return counters_; }
+    size_t Size() const { return nodes_.size(); }
+    size_t NodesWithState() const { return lru_.size(); }
+    uint64_t ReferencedBytes() const { return referenced_bytes_; }
 
    private:
-    // Scoped by tenant so equal user keys of two tenants do not collide.
-    static std::string BlockId(const TenantId& tenant_id,
-                               const std::string& key) {
+    struct Object {
+        TenantId tenant_id;
+        std::string key;
+        uint64_t size{0};
+        uint32_t kv_refs{0};
+        uint32_t state_refs{0};
+    };
+
+    static std::string ObjectId(const TenantId& tenant_id,
+                                const std::string& key) {
         return tenant_id.MakeScopedKey(key);
     }
 
-    std::unordered_map<std::string, Record> records_;
-    std::unordered_map<std::string, Block> blocks_;
-    // Front is most recently used.
+    void AddRef(const TenantId& tenant_id, const std::string& key,
+                uint64_t size, bool state);
+    void DropRef(const TenantId& tenant_id, const std::string& key, bool state,
+                 Effects* effects);
+    void DropStateOnly(const std::string& id, Node& node, Effects* effects);
+    // Frees the state-less, childless `id`, then its ancestors that end up
+    // state-less and childless.
+    void FreeCascade(std::string id, Effects* effects);
+    // Frees `id` and every descendant, dropping their state.
+    void FreeSubtree(const std::string& id, Effects* effects);
+    // Removes the state-less, childless `id` and unlinks it from its parent.
+    void EraseNode(const std::string& id, Effects* effects);
+
+    std::unordered_map<std::string, Node> nodes_;
+    std::unordered_map<std::string, Object> objects_;
+    // Nodes with state; front is most recently used.
     std::list<std::string> lru_;
     // removed_log_[i] has cursor removed_base_ + i.
     std::deque<std::string> removed_log_;
     uint64_t removed_base_{0};
 
-    uint64_t shared_refs_{0};
-    uint64_t bytes_referenced_{0};
-    uint64_t bytes_unique_{0};
+    uint64_t state_objects_{0};
+    uint64_t state_bytes_{0};
+    uint64_t kv_objects_{0};
+    uint64_t kv_bytes_{0};
+    uint64_t referenced_bytes_{0};
+    SnapshotStats counters_;
 };
 
 }  // namespace mooncake

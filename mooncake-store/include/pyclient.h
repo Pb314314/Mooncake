@@ -617,7 +617,8 @@ class PyClient {
     // Snapshot page table on the master (see snapshot_table.h).
     virtual tl::expected<void, ErrorCode> snapshot_commit(
         const std::string &, const std::string &,
-        const std::vector<std::string> &, const std::string &) {
+        const std::vector<std::string> &, const std::vector<std::string> &,
+        const std::string &) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     virtual tl::expected<SnapshotGetResponse, ErrorCode> snapshot_get(

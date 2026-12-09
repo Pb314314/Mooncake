@@ -2204,6 +2204,11 @@ void MasterService::EraseMetadata(
     if (erase_mode == EraseMode::kFull) {
         ns.BeforeTearDown(hold);
     }
+    // Erased while snapshot nodes reference it (segment or client loss): the
+    // table drops what depended on it at its next operation.
+    if (metadata.snapshot_refs > 0) {
+        NoteSnapshotObjectLost(tenant_id, key);
+    }
 
     // Preserve the publisher's state while a size-changing upsert temporarily
     // removes the old metadata. A complete erase emits one remove event per

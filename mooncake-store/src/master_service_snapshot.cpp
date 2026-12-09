@@ -1,4 +1,4 @@
-// MasterService's snapshot page table: see snapshot_table.h and the
+// MasterService's snapshot tree page table: see snapshot_table.h and the
 // Snapshot* declarations in master_service.h.
 
 #include <gflags/gflags.h>
@@ -10,11 +10,10 @@
 #include "master_service.h"
 
 DEFINE_double(snapshot_lru_capacity_ratio, 0.0,
-              "Snapshot-level LRU eviction; 0 (default) disables it. When > 0, "
-              "the master removes whole snapshots, least recently used first, "
-              "while memory usage is past eviction_high_watermark_ratio (or an "
-              "allocation failed) or the bytes snapshots reference exceed this "
-              "share of the mounted capacity.");
+              "Snapshot LRU eviction also keeps the bytes referenced by "
+              "snapshot nodes under this share of the mounted capacity; 0 "
+              "(default) leaves only the memory-pressure trigger (usage past "
+              "eviction_high_watermark_ratio, or a failed allocation).");
 
 namespace mooncake {
 
@@ -22,78 +21,193 @@ double MasterService::SnapshotLruCapacityRatioFromFlags() {
     return FLAGS_snapshot_lru_capacity_ratio;
 }
 
+bool MasterService::AcquireSnapshotRefsLocked(
+    const TenantId& tenant_id, const std::vector<std::string>& keys,
+    std::vector<uint64_t>* sizes) {
+    sizes->clear();
+    sizes->reserve(keys.size());
+    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    for (const auto& key : keys) {
+        MetadataAccessorRW accessor(this, ObjectIdentity{tenant_id, key});
+        if (!accessor.Exists() || !HasReadableReplica(accessor.Get())) {
+            VLOG(1) << "snapshot key=" << key << ", error=object_not_found";
+            break;
+        }
+        ++accessor.Get().snapshot_refs;
+        sizes->push_back(accessor.Get().TotalLength());
+    }
+    if (sizes->size() == keys.size()) {
+        return true;
+    }
+    // Give back the references taken so far; the objects stay.
+    for (size_t i = 0; i < sizes->size(); ++i) {
+        MetadataAccessorRW accessor(this, ObjectIdentity{tenant_id, keys[i]});
+        if (accessor.IsPublished() && accessor.Get().snapshot_refs > 0) {
+            --accessor.Get().snapshot_refs;
+        }
+    }
+    sizes->clear();
+    return false;
+}
+
+void MasterService::ApplySnapshotEffectsLocked(
+    const SnapshotTable::Effects& effects, uint64_t* freed_bytes,
+    const std::unordered_set<std::string>* lost) {
+    if (effects.released.empty()) {
+        return;
+    }
+    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    for (const auto& released : effects.released) {
+        const bool was_lost =
+            lost != nullptr &&
+            lost->count(released.tenant_id.MakeScopedKey(released.key)) > 0;
+        {
+            MetadataAccessorRW accessor(
+                this, ObjectIdentity{released.tenant_id, released.key});
+            if (accessor.IsPublished() && accessor.Get().snapshot_refs > 0) {
+                --accessor.Get().snapshot_refs;
+            }
+        }
+        if (!released.unreferenced || was_lost) {
+            continue;
+        }
+        if (freed_bytes != nullptr) {
+            *freed_bytes += released.size;
+        }
+        ++snapshot_table_.Counters().objects_freed;
+        if (!TryFreeSnapshotBlock(released.tenant_id, released.key)) {
+            snapshot_pending_frees_.emplace_back(released.tenant_id,
+                                                 released.key);
+        }
+    }
+}
+
+void MasterService::NoteSnapshotObjectLost(const TenantId& tenant_id,
+                                           const std::string& key) {
+    std::lock_guard<std::mutex> lock(snapshot_lost_mutex_);
+    snapshot_lost_.insert(tenant_id.MakeScopedKey(key));
+    snapshot_has_lost_.store(true, std::memory_order_release);
+}
+
+void MasterService::DrainLostSnapshotObjectsLocked() {
+    if (!snapshot_has_lost_.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::unordered_set<std::string> lost;
+    {
+        std::lock_guard<std::mutex> lock(snapshot_lost_mutex_);
+        lost.swap(snapshot_lost_);
+        snapshot_has_lost_.store(false, std::memory_order_release);
+    }
+    SnapshotTable::Effects effects;
+    snapshot_table_.ObjectsLost(lost, &effects);
+    for (const auto& id : effects.state_dropped) {
+        snapshot_table_.LogRemoved(id);
+    }
+    ApplySnapshotEffectsLocked(effects, nullptr, &lost);
+    if (!effects.state_dropped.empty() || !effects.freed.empty()) {
+        LOG(WARNING) << "[SNAPSHOT] referenced objects lost=" << lost.size()
+                     << " nodes_lost_state=" << effects.state_dropped.size()
+                     << " nodes_freed=" << effects.freed.size();
+    }
+}
+
 tl::expected<void, ErrorCode> MasterService::SnapshotCommit(
     const std::string& id, const std::string& parent,
-    const std::vector<std::string>& keys, const std::string& meta,
+    const std::vector<std::string>& keys,
+    const std::vector<std::string>& state_keys, const std::string& meta,
     const TenantId& tenant_id) {
-    if (id.empty() || meta.size() > SnapshotTable::kMaxMetaBytes) {
+    if (id.empty() || id == parent ||
+        meta.size() > SnapshotTable::kMaxMetaBytes) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     const TenantId& tenant = ResolveRequestTenantId(tenant_id);
 
     std::lock_guard<std::mutex> lock(snapshot_mutex_);
-    if (const auto* record = snapshot_table_.Find(id)) {
-        if (record->keys != keys || record->tenant_id != tenant) {
-            return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+    DrainLostSnapshotObjectsLocked();
+    auto& counters = snapshot_table_.Counters();
+    const auto unique_state = SnapshotTable::UniqueKeys(state_keys);
+
+    if (const auto* node = snapshot_table_.Find(id)) {
+        if (node->has_state) {
+            snapshot_table_.Touch(id);
+            return {};
         }
-        snapshot_table_.Touch(id);
+        std::vector<uint64_t> state_sizes;
+        if (!AcquireSnapshotRefsLocked(node->tenant_id, unique_state,
+                                       &state_sizes)) {
+            ++counters.commit_rejects_key;
+            return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+        }
+        snapshot_table_.AttachState(id, unique_state, state_sizes);
+        ++counters.state_attaches;
         return {};
     }
 
-    const auto unique_keys = SnapshotTable::UniqueKeys(keys);
-    std::vector<uint64_t> sizes;
-    sizes.reserve(unique_keys.size());
-    {
-        std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-        for (const auto& key : unique_keys) {
-            MetadataAccessorRW accessor(this, ObjectIdentity{tenant, key});
-            if (!accessor.Exists() || !HasReadableReplica(accessor.Get())) {
-                VLOG(1) << "snapshot=" << id << ", key=" << key
-                        << ", error=block_not_found";
-                break;
-            }
-            ++accessor.Get().snapshot_refs;
-            sizes.push_back(accessor.Get().TotalLength());
-        }
-        if (sizes.size() != unique_keys.size()) {
-            // Give back the references taken so far; the blocks stay.
-            for (size_t i = 0; i < sizes.size(); ++i) {
-                MetadataAccessorRW accessor(
-                    this, ObjectIdentity{tenant, unique_keys[i]});
-                if (accessor.IsPublished() &&
-                    accessor.Get().snapshot_refs > 0) {
-                    --accessor.Get().snapshot_refs;
-                }
-            }
-            return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
-        }
+    if (!parent.empty() && snapshot_table_.Find(parent) == nullptr) {
+        ++counters.commit_rejects_parent;
+        return tl::make_unexpected(ErrorCode::SNAPSHOT_PARENT_NOT_FOUND);
     }
-    snapshot_table_.Insert(
-        id,
-        SnapshotTable::Record{
-            .tenant_id = tenant, .parent = parent, .keys = keys, .meta = meta},
-        unique_keys, sizes);
+    auto unique_keys = SnapshotTable::UniqueKeys(keys);
+    std::vector<uint64_t> key_sizes;
+    std::vector<uint64_t> state_sizes;
+    if (!AcquireSnapshotRefsLocked(tenant, unique_keys, &key_sizes)) {
+        ++counters.commit_rejects_key;
+        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    }
+    if (!AcquireSnapshotRefsLocked(tenant, unique_state, &state_sizes)) {
+        // Give the delta KV references back; nothing else changed.
+        SnapshotTable::Effects undo;
+        for (size_t i = 0; i < unique_keys.size(); ++i) {
+            undo.released.push_back(SnapshotTable::Released{
+                .tenant_id = tenant, .key = unique_keys[i]});
+        }
+        ApplySnapshotEffectsLocked(undo, nullptr);
+        ++counters.commit_rejects_key;
+        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    }
+    snapshot_table_.Insert(id, tenant, parent, std::move(unique_keys),
+                           key_sizes, unique_state, state_sizes, meta);
+    ++counters.commits_ok;
     return {};
 }
 
 tl::expected<SnapshotGetResponse, ErrorCode> MasterService::SnapshotGet(
     const std::string& id) {
     std::lock_guard<std::mutex> lock(snapshot_mutex_);
-    const auto* record = snapshot_table_.Find(id);
-    if (record == nullptr) {
+    DrainLostSnapshotObjectsLocked();
+    const auto* node = snapshot_table_.Find(id);
+    if (node == nullptr) {
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
     snapshot_table_.Touch(id);
-    return SnapshotGetResponse{.keys = record->keys, .meta = record->meta};
+    return SnapshotGetResponse{.parent = node->parent,
+                               .keys = node->keys,
+                               .state_keys = node->state_keys,
+                               .meta = node->meta,
+                               .has_state = node->has_state};
 }
 
 std::vector<int> MasterService::SnapshotLookup(
     const std::vector<std::string>& ids) {
     std::vector<int> results(ids.size(), 0);
     std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    DrainLostSnapshotObjectsLocked();
+    bool touched = false;
     for (size_t i = 0; i < ids.size(); ++i) {
-        results[i] = snapshot_table_.Touch(ids[i]) ? 1 : 0;
+        const auto* node = snapshot_table_.Find(ids[i]);
+        if (node == nullptr) {
+            continue;
+        }
+        results[i] = node->has_state ? 2 : 1;
+        if (node->has_state && !touched) {
+            snapshot_table_.Touch(ids[i]);
+            touched = true;
+        }
     }
+    auto& counters = snapshot_table_.Counters();
+    ++counters.lookups;
+    counters.lookup_ids += ids.size();
     return results;
 }
 
@@ -101,50 +215,49 @@ std::vector<int> MasterService::SnapshotRemove(
     const std::vector<std::string>& ids) {
     std::vector<int> results(ids.size(), 0);
     std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    DrainLostSnapshotObjectsLocked();
+    SnapshotTable::Effects effects;
     for (size_t i = 0; i < ids.size(); ++i) {
-        if (!RemoveSnapshotLocked(ids[i], nullptr)) {
+        if (!snapshot_table_.DropState(ids[i], &effects)) {
             results[i] = toInt(ErrorCode::OBJECT_NOT_FOUND);
         }
     }
+    ApplySnapshotEffectsLocked(effects, nullptr);
     return results;
 }
 
 SnapshotRemovedSinceResponse MasterService::SnapshotRemovedSince(
     uint64_t cursor) {
     std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    DrainLostSnapshotObjectsLocked();
     return snapshot_table_.RemovedSince(cursor);
 }
 
 SnapshotStats MasterService::GetSnapshotStats() {
     std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    DrainLostSnapshotObjectsLocked();
     return snapshot_table_.Stats();
 }
 
-bool MasterService::RemoveSnapshotLocked(const std::string& id,
-                                         uint64_t* freed_bytes) {
-    SnapshotTable::Record record;
-    if (snapshot_table_.Find(id) == nullptr) {
-        return false;
-    }
-    const auto freed = snapshot_table_.Erase(id, &record);
+SnapshotTableImage MasterService::ExportSnapshotTable() {
+    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    DrainLostSnapshotObjectsLocked();
+    return snapshot_table_.Export();
+}
 
+std::unordered_map<std::string, uint32_t>
+MasterService::SnapshotObjectRefsForTest() {
+    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    DrainLostSnapshotObjectsLocked();
+    std::unordered_map<std::string, uint32_t> refs;
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    for (const auto& key : SnapshotTable::UniqueKeys(record.keys)) {
-        MetadataAccessorRW accessor(this,
-                                    ObjectIdentity{record.tenant_id, key});
-        if (accessor.IsPublished() && accessor.Get().snapshot_refs > 0) {
-            --accessor.Get().snapshot_refs;
-        }
-    }
-    for (const auto& [key, size] : freed) {
-        if (freed_bytes != nullptr) {
-            *freed_bytes += size;
-        }
-        if (!TryFreeSnapshotBlock(record.tenant_id, key)) {
-            snapshot_pending_frees_.emplace_back(record.tenant_id, key);
-        }
-    }
-    return true;
+    snapshot_table_.ForEachObject(
+        [&](const TenantId& tenant_id, const std::string& key, uint32_t) {
+            MetadataAccessorRW accessor(this, ObjectIdentity{tenant_id, key});
+            refs[tenant_id.MakeScopedKey(key)] =
+                accessor.IsPublished() ? accessor.Get().snapshot_refs : 0;
+        });
+    return refs;
 }
 
 bool MasterService::TryFreeSnapshotBlock(const TenantId& tenant_id,
@@ -173,6 +286,7 @@ bool MasterService::TryFreeSnapshotBlock(const TenantId& tenant_id,
 
 void MasterService::RetrySnapshotBlockFrees() {
     std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    DrainLostSnapshotObjectsLocked();
     if (snapshot_pending_frees_.empty()) {
         return;
     }
@@ -187,9 +301,6 @@ void MasterService::RetrySnapshotBlockFrees() {
 }
 
 void MasterService::SnapshotLruEvict() {
-    if (snapshot_lru_capacity_ratio_ <= 0.0) {
-        return;
-    }
     const StorageUsage usage = segment_manager_.GetMemoryUsage();
     if (usage.capacity_bytes == 0) {
         return;
@@ -207,24 +318,40 @@ void MasterService::SnapshotLruEvict() {
     if (need_mem_eviction_.load(std::memory_order_relaxed)) {
         to_free = std::max(to_free, std::max(eviction_ratio_ * capacity, 1.0));
     }
-    const double unique_limit = snapshot_lru_capacity_ratio_ * capacity;
+    const double referenced_limit =
+        snapshot_lru_capacity_ratio_ > 0.0
+            ? snapshot_lru_capacity_ratio_ * capacity
+            : std::numeric_limits<double>::infinity();
 
     std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    DrainLostSnapshotObjectsLocked();
     uint64_t freed = 0;
-    size_t removed = 0;
-    while (snapshot_table_.Size() > 0 &&
+    size_t state_only = 0;
+    size_t leaves = 0;
+    auto& counters = snapshot_table_.Counters();
+    while (snapshot_table_.NodesWithState() > 0 &&
            (static_cast<double>(freed) < to_free ||
-            static_cast<double>(snapshot_table_.Stats().bytes_unique) >
-                unique_limit)) {
-        const std::string id = *snapshot_table_.LeastRecentlyUsed();
-        RemoveSnapshotLocked(id, &freed);
+            static_cast<double>(snapshot_table_.ReferencedBytes()) >
+                referenced_limit)) {
+        const std::string id = *snapshot_table_.LruVictim();
+        const bool leaf = snapshot_table_.Find(id)->children.empty();
+        SnapshotTable::Effects effects;
+        snapshot_table_.DropState(id, &effects);
         snapshot_table_.LogRemoved(id);
-        ++removed;
+        ApplySnapshotEffectsLocked(effects, &freed);
+        if (leaf) {
+            ++leaves;
+            ++counters.evict_leaf;
+        } else {
+            ++state_only;
+            ++counters.evict_state_only;
+        }
     }
-    if (removed > 0) {
-        LOG(INFO) << "[SNAPSHOT-EVICT] removed_snapshots=" << removed
-                  << " freed_bytes=" << freed
-                  << " remaining_snapshots=" << snapshot_table_.Size();
+    if (state_only + leaves > 0) {
+        LOG(INFO) << "[SNAPSHOT-EVICT] leaves=" << leaves
+                  << " state_only=" << state_only << " freed_bytes=" << freed
+                  << " nodes=" << snapshot_table_.Size()
+                  << " nodes_with_state=" << snapshot_table_.NodesWithState();
     }
 }
 

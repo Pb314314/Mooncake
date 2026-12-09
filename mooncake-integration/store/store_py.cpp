@@ -2689,17 +2689,23 @@ PYBIND11_MODULE(_store, m) {
             "snapshot_commit",
             [](MooncakeStorePyWrapper &self, const std::string &id,
                const std::string &parent, const std::vector<std::string> &keys,
-               const py::bytes &meta) {
-                std::string meta_str = meta;
+               const std::vector<std::string> &state_keys,
+               const std::string &meta) {
                 py::gil_scoped_release release;
-                auto result =
-                    self.store_->snapshot_commit(id, parent, keys, meta_str);
+                auto result = self.store_->snapshot_commit(id, parent, keys,
+                                                           state_keys, meta);
                 return result ? 0 : toInt(result.error());
             },
-            py::arg("L"), py::arg("parent"), py::arg("keys"),
-            py::arg("meta") = py::bytes(),
-            "Atomically commit snapshot L over existing block keys. Returns 0 "
-            "on success, a negative error code otherwise.")
+            py::arg("id"), py::arg("parent"), py::arg("keys"),
+            py::arg("state_keys"), py::arg("meta") = std::string(),
+            "Commit snapshot tree node `id` under `parent` (\"\" for a root) "
+            "with its delta KV object `keys` and its `state_keys`. Atomic. "
+            "Returns 0 on success; SNAPSHOT_PARENT_NOT_FOUND (-1800) if the "
+            "parent node does not exist; OBJECT_NOT_FOUND (-704) if a key or "
+            "state key is not a readable object; INVALID_PARAMS (-600) for an "
+            "empty id, id == parent or meta over 1 MiB. On an existing node: "
+            "with state, touches it; without state, attaches `state_keys` as "
+            "its state. Never changes an existing node's parent or keys.")
         .def(
             "snapshot_get",
             [](MooncakeStorePyWrapper &self,
@@ -2716,11 +2722,17 @@ PYBIND11_MODULE(_store, m) {
                     throw std::runtime_error("snapshot_get failed: " +
                                              toString(result.error()));
                 }
-                return py::make_tuple(py::cast(result->keys),
-                                      py::bytes(result->meta));
+                py::dict node;
+                node["parent"] = result->parent;
+                node["keys"] = result->keys;
+                node["state_keys"] = result->state_keys;
+                node["meta"] = result->meta;
+                node["has_state"] = result->has_state;
+                return node;
             },
-            py::arg("L"),
-            "Return (block keys, meta bytes) of snapshot L, or None.")
+            py::arg("id"),
+            "Return dict(parent, keys, state_keys, meta, has_state) of node "
+            "`id`, or None if it does not exist.")
         .def(
             "snapshot_lookup",
             [](MooncakeStorePyWrapper &self,
@@ -2731,8 +2743,10 @@ PYBIND11_MODULE(_store, m) {
                               : std::vector<int>(ids.size(),
                                                  toInt(result.error()));
             },
-            py::arg("Ls"),
-            "One RPC: per L, 1 if committed, 0 if not (negative on error).")
+            py::arg("ids"),
+            "One RPC: per id, 0 no node, 1 node without state (KV only), 2 "
+            "node with state (negative on RPC error). Touches only the first "
+            "id with 2; pass ids deepest first.")
         .def(
             "snapshot_remove",
             [](MooncakeStorePyWrapper &self,
@@ -2743,8 +2757,9 @@ PYBIND11_MODULE(_store, m) {
                               : std::vector<int>(ids.size(),
                                                  toInt(result.error()));
             },
-            py::arg("Ls"),
-            "Remove snapshots; per L, 0 if removed, negative if not found.")
+            py::arg("ids"),
+            "Per id: drop the node's state and free it if it has no children "
+            "(cascading). 0 ok, OBJECT_NOT_FOUND (-704) if absent.")
         .def(
             "snapshot_removed_since",
             [](MooncakeStorePyWrapper &self, uint64_t cursor) {
@@ -2761,7 +2776,8 @@ PYBIND11_MODULE(_store, m) {
                                       py::cast(result->removed));
             },
             py::arg("cursor"),
-            "Return (new cursor, L's removed by master snapshot eviction).")
+            "Return (new cursor, ids whose state the master dropped on its "
+            "own: eviction or lost objects).")
         .def(
             "snapshot_stats",
             [](MooncakeStorePyWrapper &self) {
@@ -2774,15 +2790,43 @@ PYBIND11_MODULE(_store, m) {
                     throw std::runtime_error("snapshot_stats failed: " +
                                              toString(result.error()));
                 }
+                const SnapshotStats &s = *result;
                 py::dict stats;
-                stats["snapshots"] = result->snapshots;
-                stats["referenced_blocks"] = result->referenced_blocks;
-                stats["shared_refs"] = result->shared_refs;
-                stats["bytes_referenced"] = result->bytes_referenced;
-                stats["bytes_unique"] = result->bytes_unique;
+                stats["nodes"] = s.nodes;
+                stats["nodes_with_state"] = s.nodes_with_state;
+                stats["state_objects"] = s.state_objects;
+                stats["state_bytes"] = s.state_bytes;
+                stats["kv_objects"] = s.kv_objects;
+                stats["kv_bytes"] = s.kv_bytes;
+                stats["referenced_objects"] = s.referenced_objects;
+                stats["referenced_bytes"] = s.referenced_bytes;
+                stats["commits_ok"] = s.commits_ok;
+                stats["commit_rejects_parent"] = s.commit_rejects_parent;
+                stats["commit_rejects_key"] = s.commit_rejects_key;
+                stats["state_attaches"] = s.state_attaches;
+                stats["lookups"] = s.lookups;
+                stats["lookup_ids"] = s.lookup_ids;
+                stats["evict_state_only"] = s.evict_state_only;
+                stats["evict_leaf"] = s.evict_leaf;
+                stats["nodes_freed"] = s.nodes_freed;
+                stats["objects_freed"] = s.objects_freed;
+                stats["lost_object_drops"] = s.lost_object_drops;
                 return stats;
             },
-            "Snapshot page table counters.")
+            "Snapshot tree counters.")
+        .def_property_readonly_static(
+            "SNAPSHOT_OK", [](py::object) { return 0; })
+        .def_property_readonly_static(
+            "SNAPSHOT_PARENT_NOT_FOUND",
+            [](py::object) {
+                return toInt(ErrorCode::SNAPSHOT_PARENT_NOT_FOUND);
+            })
+        .def_property_readonly_static(
+            "SNAPSHOT_KEY_NOT_FOUND",
+            [](py::object) { return toInt(ErrorCode::OBJECT_NOT_FOUND); })
+        .def_property_readonly_static(
+            "SNAPSHOT_INVALID_PARAMS",
+            [](py::object) { return toInt(ErrorCode::INVALID_PARAMS); })
         .def(
             "probe_key",
             [](MooncakeStorePyWrapper &self, const std::string &key) {

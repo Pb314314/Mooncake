@@ -551,8 +551,10 @@ class Client {
     // Snapshot page table on the master; see MasterService::SnapshotCommit.
     tl::expected<void, ErrorCode> SnapshotCommit(
         const std::string& id, const std::string& parent,
-        const std::vector<std::string>& keys, const std::string& meta) {
-        return master_client_.SnapshotCommit(id, parent, keys, meta);
+        const std::vector<std::string>& keys,
+        const std::vector<std::string>& state_keys, const std::string& meta) {
+        return master_client_.SnapshotCommit(id, parent, keys, state_keys,
+                                             meta);
     }
     tl::expected<SnapshotGetResponse, ErrorCode> SnapshotGet(
         const std::string& id) {

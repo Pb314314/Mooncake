@@ -248,29 +248,38 @@ class MasterService {
     std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
         const std::vector<std::string>& keys, const TenantId& tenant_id);
 
-    // Snapshot page table (snapshot_table.h): "snapshot L -> ordered block
-    // keys" records over ordinary objects, with refcounted blocks.
+    // Snapshot tree page table (snapshot_table.h): resume-point nodes over
+    // ordinary objects, with refcounted objects.
     //
-    // Commit makes `id` visible only if every distinct key in `keys` is a
-    // readable object of `tenant_id`; each then gains one reference, which
-    // keeps it from eviction and removal. Recommitting `id` with the same
-    // keys is a no-op success; with other keys, OBJECT_ALREADY_EXISTS.
+    // Commit adds node `id` under `parent` ("" for a root) with its delta KV
+    // `keys` and its `state_keys`, all readable objects of `tenant_id`, each
+    // then referenced (and so kept from eviction and removal). Atomic: on
+    // SNAPSHOT_PARENT_NOT_FOUND or OBJECT_NOT_FOUND nothing changes. If `id`
+    // exists it is never changed: with state it is touched; without state it
+    // gets `state_keys` as its state.
     tl::expected<void, ErrorCode> SnapshotCommit(
         const std::string& id, const std::string& parent,
-        const std::vector<std::string>& keys, const std::string& meta,
+        const std::vector<std::string>& keys,
+        const std::vector<std::string>& state_keys, const std::string& meta,
         const TenantId& tenant_id);
-    // The block keys and meta of `id`; marks it recently used.
+    // `id`'s record; marks it recently used if it has state.
     tl::expected<SnapshotGetResponse, ErrorCode> SnapshotGet(
         const std::string& id);
-    // Per id: 1 if committed, 0 if not. Marks hits recently used.
+    // Per id: 0 no node, 1 node without state, 2 node with state. Marks the
+    // first id with 2 recently used.
     std::vector<int> SnapshotLookup(const std::vector<std::string>& ids);
-    // Per id: 0 if removed, OBJECT_NOT_FOUND if absent. A block left with no
-    // reference is deleted (once its read lease, if any, runs out).
+    // Per id: drops its state and frees it if it has no children (cascading);
+    // 0, or OBJECT_NOT_FOUND if absent.
     std::vector<int> SnapshotRemove(const std::vector<std::string>& ids);
-    // The ids snapshot LRU eviction removed at cursors >= `cursor`, and the
-    // cursor to pass next.
+    // The ids whose state the master dropped on its own (eviction, lost
+    // objects) at cursors >= `cursor`, and the cursor to pass next.
     SnapshotRemovedSinceResponse SnapshotRemovedSince(uint64_t cursor);
     SnapshotStats GetSnapshotStats();
+    // The table as an image, and per-object reference counts as mirrored on
+    // ObjectMetadata (tenant-scoped key -> snapshot_refs); for tests and
+    // HA checks.
+    SnapshotTableImage ExportSnapshotTable();
+    std::unordered_map<std::string, uint32_t> SnapshotObjectRefsForTest();
 
     /**
      * @brief Point-in-time existence check that grants no read lease.
@@ -1652,19 +1661,35 @@ class MasterService {
 
     // Snapshot page table; see SnapshotCommit. Helpers run under
     // snapshot_mutex_ and take master_state_mutex_ (shared) and key locks.
-    // Drops one snapshot reference from each of `id`'s blocks and frees those
-    // left unreferenced; false if `id` is absent.
-    bool RemoveSnapshotLocked(const std::string& id, uint64_t* freed_bytes);
+    //
+    // Takes one snapshot reference on each of `keys` (distinct), which must
+    // be readable objects of `tenant_id`, and reports their sizes; takes
+    // none and returns false if any is not.
+    bool AcquireSnapshotRefsLocked(const TenantId& tenant_id,
+                                   const std::vector<std::string>& keys,
+                                   std::vector<uint64_t>* sizes);
+    // Mirrors released references onto the objects and deletes those left
+    // unreferenced (adding their bytes to `freed_bytes`), except the keys in
+    // `lost` (gone already; the key may hold an unrelated new object).
+    void ApplySnapshotEffectsLocked(
+        const SnapshotTable::Effects& effects, uint64_t* freed_bytes,
+        const std::unordered_set<std::string>* lost = nullptr);
+    // Applies the referenced objects that disappeared since the last call.
+    void DrainLostSnapshotObjectsLocked();
+    // Called by EraseMetadata for an object erased while referenced.
+    void NoteSnapshotObjectLost(const TenantId& tenant_id,
+                                const std::string& key);
     // Deletes the unreferenced block `key` unless it is hard-pinned; false if
     // it must wait (a read lease or an unfinished replica) and be retried.
     bool TryFreeSnapshotBlock(const TenantId& tenant_id,
                               const std::string& key);
     // Retries the frees that had to wait. Eviction thread only.
     void RetrySnapshotBlockFrees();
-    // Snapshot-level LRU eviction (--snapshot_lru_capacity_ratio > 0): removes
-    // whole snapshots, least recently used first, while segment usage is past
-    // the high watermark (or an allocation failed) or the referenced unique
-    // bytes exceed ratio * capacity. Eviction thread only.
+    // Snapshot LRU eviction over nodes with state: a leaf loses its state and
+    // is freed (cascading), an interior node loses only its state. Runs while
+    // segment usage is past the high watermark (or an allocation failed), or,
+    // with --snapshot_lru_capacity_ratio > 0, while referenced bytes exceed
+    // that share of capacity. Eviction thread only.
     void SnapshotLruEvict();
     static double SnapshotLruCapacityRatioFromFlags();
 
@@ -1674,6 +1699,11 @@ class MasterService {
     std::deque<std::pair<TenantId, std::string>> snapshot_pending_frees_;
     const double snapshot_lru_capacity_ratio_ =
         SnapshotLruCapacityRatioFromFlags();
+    // Tenant-scoped keys of referenced objects erased underneath the table;
+    // a leaf lock taken under key locks.
+    std::mutex snapshot_lost_mutex_;
+    std::unordered_set<std::string> snapshot_lost_;
+    std::atomic<bool> snapshot_has_lost_{false};
 
     // Lease related members
     const uint64_t default_kv_lease_ttl_;     // in milliseconds

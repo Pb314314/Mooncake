@@ -155,7 +155,8 @@ class MasterClient {
     // Snapshot page table; see MasterService::SnapshotCommit.
     [[nodiscard]] tl::expected<void, ErrorCode> SnapshotCommit(
         const std::string& id, const std::string& parent,
-        const std::vector<std::string>& keys, const std::string& meta);
+        const std::vector<std::string>& keys,
+        const std::vector<std::string>& state_keys, const std::string& meta);
     [[nodiscard]] tl::expected<SnapshotGetResponse, ErrorCode> SnapshotGet(
         const std::string& id);
     [[nodiscard]] tl::expected<std::vector<int>, ErrorCode> SnapshotLookup(

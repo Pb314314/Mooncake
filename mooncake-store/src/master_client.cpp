@@ -661,9 +661,10 @@ std::vector<tl::expected<bool, ErrorCode>> MasterClient::BatchExistKey(
 
 tl::expected<void, ErrorCode> MasterClient::SnapshotCommit(
     const std::string& id, const std::string& parent,
-    const std::vector<std::string>& keys, const std::string& meta) {
+    const std::vector<std::string>& keys,
+    const std::vector<std::string>& state_keys, const std::string& meta) {
     return invoke_rpc<&WrappedMasterService::SnapshotCommit, void>(
-        id, parent, keys, meta, tenant_id_.value());
+        id, parent, keys, state_keys, meta, tenant_id_.value());
 }
 
 tl::expected<SnapshotGetResponse, ErrorCode> MasterClient::SnapshotGet(

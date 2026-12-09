@@ -72,7 +72,8 @@ class WrappedMasterService {
     // are global; the blocks a commit lists are keys of `tenant_id`.
     tl::expected<void, ErrorCode> SnapshotCommit(
         const std::string& id, const std::string& parent,
-        const std::vector<std::string>& keys, const std::string& meta,
+        const std::vector<std::string>& keys,
+        const std::vector<std::string>& state_keys, const std::string& meta,
         const std::string& tenant_id = "default");
     tl::expected<SnapshotGetResponse, ErrorCode> SnapshotGet(
         const std::string& id);

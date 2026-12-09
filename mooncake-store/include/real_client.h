@@ -403,7 +403,9 @@ class RealClient : public PyClient {
 
     tl::expected<void, ErrorCode> snapshot_commit(
         const std::string &id, const std::string &parent,
-        const std::vector<std::string> &keys, const std::string &meta) override;
+        const std::vector<std::string> &keys,
+        const std::vector<std::string> &state_keys,
+        const std::string &meta) override;
     tl::expected<SnapshotGetResponse, ErrorCode> snapshot_get(
         const std::string &id) override;
     tl::expected<std::vector<int>, ErrorCode> snapshot_lookup(
