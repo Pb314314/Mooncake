@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <thread>
 #include <ylt/struct_pack.hpp>
 
 #include "master_service.h"
@@ -545,7 +546,9 @@ void MasterService::SnapshotLruEvict(bool allocation_pressure,
             }
         }
         if (taken < kVictimsPerLock) break;
+        // std::mutex is not fair: give waiting RPC threads a real chance.
         lock.unlock();
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
         lock.lock();
     }
     if (state_only + leaves > 0) {
