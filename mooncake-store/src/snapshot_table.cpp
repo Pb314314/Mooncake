@@ -103,19 +103,36 @@ tl::expected<bool, ErrorCode> SnapshotTable::Register(
         !ValidSpecString(spec.hash_algo) || !ValidLowerHex(spec.none_hash) ||
         spec.granularity == 0 || spec.hash_block_size == 0 ||
         spec.granularity % spec.hash_block_size != 0 ||
-        (spec.resume != kResumeState && spec.resume != kResumeKvPrefix)) {
+        (spec.resume != kResumeState && spec.resume != kResumeKvPrefix) ||
+        spec.key_prefixes.size() > kMaxKeyPrefixes ||
+        !std::all_of(spec.key_prefixes.begin(), spec.key_prefixes.end(),
+                     ValidSpecString)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     for (const auto& existing : registry_) {
-        if (existing.ns == spec.ns) {
-            if (!SameParams(existing, spec)) {
-                return tl::make_unexpected(
-                    ErrorCode::SNAPSHOT_REGISTRY_CONFLICT);
-            }
-            if (existing.model_key == spec.model_key) {
-                return false;
+        if (existing.ns == spec.ns && !SameParams(existing, spec)) {
+            return tl::make_unexpected(ErrorCode::SNAPSHOT_REGISTRY_CONFLICT);
+        }
+    }
+    for (auto& existing : registry_) {
+        if (existing.ns != spec.ns || existing.model_key != spec.model_key) {
+            continue;
+        }
+        // Key prefixes accumulate (an engine of another version or layout
+        // may write under others); the rest is identical.
+        bool added = false;
+        for (const auto& prefix : spec.key_prefixes) {
+            if (std::find(existing.key_prefixes.begin(),
+                          existing.key_prefixes.end(),
+                          prefix) == existing.key_prefixes.end()) {
+                if (existing.key_prefixes.size() >= kMaxKeyPrefixes) {
+                    return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+                }
+                existing.key_prefixes.push_back(prefix);
+                added = true;
             }
         }
+        return added;
     }
     auto& indices = registry_by_model_[spec.model_key];
     for (size_t i : indices) {
@@ -131,6 +148,20 @@ tl::expected<bool, ErrorCode> SnapshotTable::Register(
     indices.push_back(registry_.size());
     registry_.push_back(spec);
     return true;
+}
+
+const SnapshotNamespaceSpec* SnapshotTable::Registered(
+    const std::string& model_key, const std::string& ns) const {
+    auto it = registry_by_model_.find(model_key);
+    if (it == registry_by_model_.end()) {
+        return nullptr;
+    }
+    for (size_t i : it->second) {
+        if (registry_[i].ns == ns) {
+            return &registry_[i];
+        }
+    }
+    return nullptr;
 }
 
 std::vector<SnapshotNamespaceSpec> SnapshotTable::Registry(

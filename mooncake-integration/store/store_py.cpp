@@ -2740,7 +2740,8 @@ PYBIND11_MODULE(_store, m) {
                const std::string &ns, uint32_t granularity,
                uint32_t hash_block_size, uint32_t lookahead,
                const std::string &resume, const std::string &hash_algo,
-               const py::bytes &none_hash) {
+               const py::bytes &none_hash,
+               const std::vector<std::string> &key_prefixes) {
                 SnapshotNamespaceSpec spec{
                     .model_key = model_key,
                     .ns = ns,
@@ -2749,7 +2750,8 @@ PYBIND11_MODULE(_store, m) {
                     .hash_algo = hash_algo,
                     .none_hash = lower_hex(std::string(none_hash)),
                     .lookahead = lookahead,
-                    .resume = resume};
+                    .resume = resume,
+                    .key_prefixes = key_prefixes};
                 py::gil_scoped_release release;
                 auto result = self.store_->snapshot_register(spec);
                 return result ? 0 : toInt(result.error());
@@ -2758,12 +2760,17 @@ PYBIND11_MODULE(_store, m) {
             py::arg("granularity"), py::arg("hash_block_size"),
             py::arg("lookahead") = 0, py::arg("resume") = "state",
             py::kw_only(), py::arg("hash_algo"), py::arg("none_hash"),
+            py::arg("key_prefixes") = std::vector<std::string>{},
             "Register snapshot namespace `namespace` under `model_key` for "
             "snapshot_match: resume positions are positive multiples of "
             "`granularity` tokens, block hashes cover `hash_block_size` "
             "tokens each and are computed with `hash_algo` (vLLM's "
             "--prefix-caching-hash-algo) from `none_hash` (the engine's "
             "NONE_HASH bytes), `lookahead` is the engine's hash lookahead, "
+            "`key_prefixes` are the prefixes of the object keys the engine "
+            "writes for its snapshots (an object put under one is kept from "
+            "memory eviction until a commit references it, or the master's "
+            "--snapshot_pending_timeout_ms; re-registrations add prefixes), "
             "and "
             "`resume` is \"state\" (only nodes with state are resume points) "
             "or \"kv_prefix\" (any position a live node's KV chain covers, "
@@ -2795,6 +2802,7 @@ PYBIND11_MODULE(_store, m) {
                     d["hash_block_size"] = spec.hash_block_size;
                     d["hash_algo"] = spec.hash_algo;
                     d["none_hash"] = spec.none_hash;
+                    d["key_prefixes"] = spec.key_prefixes;
                     d["lookahead"] = spec.lookahead;
                     d["resume"] = spec.resume;
                     out.append(d);
@@ -2991,6 +2999,10 @@ PYBIND11_MODULE(_store, m) {
                 stats["aliases"] = ext.aliases;
                 stats["evict_chunks"] = ext.evict_chunks;
                 stats["evict_max_hold_us"] = ext.evict_max_hold_us;
+                stats["pending_objects"] = ext.pending_objects;
+                stats["pending_bytes"] = ext.pending_bytes;
+                stats["pending_skips"] = ext.pending_skips;
+                stats["orphan_expired"] = ext.orphan_expired;
                 return stats;
             },
             "Snapshot tree counters.")

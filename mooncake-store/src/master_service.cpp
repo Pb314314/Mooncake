@@ -177,6 +177,13 @@ struct MasterService::MemoryEviction {
                 return tl::make_unexpected(
                     eviction::SkipReason::kExternalEvict);
             }
+            // Written for a snapshot not committed yet: the snapshot table
+            // reclaims it once committed.
+            if (service_.SnapshotPendingProtects(candidate.metadata,
+                                                 candidate.now)) {
+                return tl::make_unexpected(
+                    eviction::SkipReason::kSnapshotPending);
+            }
             if (service_.IsSoftPinActive(candidate.metadata, candidate.now)) {
                 if (!allow_soft_pinned_) {
                     return tl::make_unexpected(
@@ -2209,6 +2216,7 @@ void MasterService::EraseMetadata(
     if (metadata.snapshot_refs > 0) {
         NoteSnapshotObjectLost(tenant_id, key);
     }
+    ClearSnapshotPending(metadata);
 
     // Preserve the publisher's state while a size-changing upsert temporarily
     // removes the old metadata. A complete erase emits one remove event per
@@ -5647,6 +5655,7 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
     SyncCacheTotalAccounting(metadata);
     // TODO: add inc_nof_cache_nums() (ranhaojia)
     metadata.GrantReadLease(std::chrono::milliseconds::zero());
+    MarkSnapshotPending(metadata, key);
     PublishKvStored(key, metadata, object_id.tenant_id);
 
     if (enable_oplog_ && ordered_oplog_writer_) {

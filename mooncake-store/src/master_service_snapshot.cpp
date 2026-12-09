@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <limits>
+#include <set>
+#include <unordered_set>
 #include <thread>
 #include <ylt/struct_pack.hpp>
 
@@ -21,6 +23,12 @@ DEFINE_uint64(snapshot_evict_chunk, 32,
               "Snapshot LRU eviction drops at most this many nodes per hold "
               "of the snapshot lock, then lets waiting RPCs (matches, "
               "lookups, commits) in; 0: no count bound.");
+DEFINE_uint64(snapshot_pending_timeout_ms, 30000,
+              "An object written under a registered snapshot key prefix is "
+              "kept from memory eviction until a snapshot commit references "
+              "it, or this long after its PutEnd (then it is an ordinary "
+              "unreferenced object). Provisional default: it must stay well "
+              "above the engine's put-to-commit time.");
 DEFINE_uint64(snapshot_evict_hold_us, 500,
               "Snapshot LRU eviction holds the snapshot lock at most about "
               "this long (plus one node) per chunk; 0: no time bound. With "
@@ -46,6 +54,7 @@ bool MasterService::AcquireSnapshotRefsLocked(
         }
         ++accessor.Get().snapshot_refs;
         accessor.Get().snapshot_free_pending = false;
+        ClearSnapshotPending(accessor.Get());
         sizes->push_back(accessor.Get().TotalLength());
     }
     if (sizes->size() == keys.size()) {
@@ -242,6 +251,10 @@ void MasterService::RestoreSnapshotTable(const SnapshotTableImage& image) {
         }
     }
     snapshot_table_.Counters().restore_invalidated = changed.size();
+    // Pending marks are soft state and not restored: an object put but not
+    // yet committed when the old primary failed can be evicted before its
+    // commit, which then fails as it did before marks existed.
+    RefreshSnapshotKeyPrefixesLocked();
     PersistSnapshotNodesLocked(changed);
     LOG(INFO) << "[SNAPSHOT] restored nodes=" << snapshot_table_.Size()
               << " nodes_with_state=" << snapshot_table_.NodesWithState()
@@ -412,13 +425,18 @@ tl::expected<bool, ErrorCode> MasterService::SnapshotRegister(
         return changed;
     }
     if (*changed) {
+        // With the key prefixes of every registration of it so far.
+        const SnapshotNamespaceSpec& stored =
+            *snapshot_table_.Registered(spec.model_key, spec.ns);
         LOG(INFO) << "[SNAPSHOT] registered model_key=" << spec.model_key
                   << " ns=" << spec.ns << " granularity=" << spec.granularity
                   << " hash_block_size=" << spec.hash_block_size
                   << " lookahead=" << spec.lookahead
-                  << " resume=" << spec.resume;
+                  << " resume=" << spec.resume
+                  << " key_prefixes=" << stored.key_prefixes.size();
+        RefreshSnapshotKeyPrefixesLocked();
         if (enable_oplog_ && ordered_oplog_writer_) {
-            auto bytes = struct_pack::serialize(spec);
+            auto bytes = struct_pack::serialize(stored);
             auto appended = AppendOpLogVisibleBeforeDurable(
                 OpType::SNAPSHOT_NAMESPACE_REGISTER,
                 std::string(TenantId::kDefaultValue), spec.ns,
@@ -500,8 +518,82 @@ SnapshotStats MasterService::GetSnapshotStats() {
         snapshot_match_hash_mismatches_.load(std::memory_order_relaxed);
     ext.evict_chunks = snapshot_evict_chunks_;
     ext.evict_max_hold_us = snapshot_evict_max_hold_us_;
+    ext.pending_objects = snapshot_pending_objects_.load();
+    ext.pending_bytes = snapshot_pending_bytes_.load();
+    ext.pending_skips = snapshot_pending_skips_.load();
+    ext.orphan_expired = snapshot_orphan_expired_.load();
     stats.ext = ext;
     return stats;
+}
+
+void MasterService::RefreshSnapshotKeyPrefixesLocked() {
+    std::unordered_set<std::string> prefixes;
+    for (const auto& spec : snapshot_table_.Registry("")) {
+        prefixes.insert(spec.key_prefixes.begin(), spec.key_prefixes.end());
+    }
+    std::set<size_t> lengths;
+    for (const auto& prefix : prefixes) lengths.insert(prefix.size());
+    std::unique_lock<std::shared_mutex> lock(snapshot_key_prefix_mutex_);
+    snapshot_key_prefixes_ = std::move(prefixes);
+    snapshot_key_prefix_lengths_.assign(lengths.begin(), lengths.end());
+}
+
+bool MasterService::IsSnapshotPendingKey(const std::string& key) const {
+    std::shared_lock<std::shared_mutex> lock(snapshot_key_prefix_mutex_);
+    for (size_t length : snapshot_key_prefix_lengths_) {
+        if (length > key.size()) break;
+        if (snapshot_key_prefixes_.count(key.substr(0, length)) > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void MasterService::MarkSnapshotPending(ObjectMetadata& metadata,
+                                        const std::string& key) {
+    if (metadata.snapshot_refs > 0 || !IsSnapshotPendingKey(key)) {
+        return;
+    }
+    if (metadata.snapshot_pending_since_ms == 0) {
+        snapshot_pending_objects_.fetch_add(1, std::memory_order_relaxed);
+        snapshot_pending_bytes_.fetch_add(metadata.TotalLength(),
+                                          std::memory_order_relaxed);
+    }
+    // A rewrite restarts the wait for its commit.
+    metadata.snapshot_pending_since_ms = std::max<int64_t>(
+        1, std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+               .count());
+}
+
+void MasterService::ClearSnapshotPending(ObjectMetadata& metadata) {
+    if (metadata.snapshot_pending_since_ms == 0) {
+        return;
+    }
+    metadata.snapshot_pending_since_ms = 0;
+    snapshot_pending_objects_.fetch_sub(1, std::memory_order_relaxed);
+    snapshot_pending_bytes_.fetch_sub(metadata.TotalLength(),
+                                      std::memory_order_relaxed);
+}
+
+bool MasterService::SnapshotPendingProtects(
+    const ObjectMetadata& metadata,
+    std::chrono::system_clock::time_point now) const {
+    if (metadata.snapshot_pending_since_ms == 0) {
+        return false;
+    }
+    const int64_t now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            now.time_since_epoch())
+            .count();
+    if (now_ms - metadata.snapshot_pending_since_ms <
+        static_cast<int64_t>(FLAGS_snapshot_pending_timeout_ms)) {
+        snapshot_pending_skips_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    // Never committed: an orphan, evicted like any unreferenced object.
+    snapshot_orphan_expired_.fetch_add(1, std::memory_order_relaxed);
+    return false;
 }
 
 SnapshotTableImage MasterService::ExportSnapshotTable() {
@@ -588,6 +680,9 @@ void MasterService::SnapshotLruEvict(bool allocation_pressure,
     DrainLostSnapshotObjectsLocked();
     const double referenced =
         static_cast<double>(snapshot_table_.ReferencedBytes());
+    // Pending objects are not ordinary eviction's to take either.
+    const double pending = static_cast<double>(
+        snapshot_pending_bytes_.load(std::memory_order_relaxed));
     // `usage` is read after this round's ordinary object eviction, which
     // goes first. While that still releases something, snapshots only come
     // down to the post-eviction target by themselves (waiting for it to
@@ -598,7 +693,7 @@ void MasterService::SnapshotLruEvict(bool allocation_pressure,
         const double excess = static_cast<double>(usage.used_bytes) - target;
         wanted = object_released_bytes == 0
                      ? excess
-                     : std::min(excess, referenced - target);
+                     : std::min(excess, referenced + pending - target);
     }
     if (allocation_pressure) {
         const double round = std::max(eviction_ratio_ * capacity, 1.0);
@@ -676,7 +771,11 @@ void MasterService::SnapshotLruEvict(bool allocation_pressure,
                   << " state_only=" << state_only << " freed_bytes=" << freed
                   << " to_free=" << to_free
                   << " nodes=" << snapshot_table_.Size()
-                  << " nodes_with_state=" << snapshot_table_.NodesWithState();
+                  << " nodes_with_state=" << snapshot_table_.NodesWithState()
+                  << " pending_objects=" << snapshot_pending_objects_.load()
+                  << " pending_bytes=" << snapshot_pending_bytes_.load()
+                  << " pending_skips=" << snapshot_pending_skips_.load()
+                  << " orphan_expired=" << snapshot_orphan_expired_.load();
     }
 }
 

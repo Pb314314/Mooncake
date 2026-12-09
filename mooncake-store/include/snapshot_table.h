@@ -81,12 +81,21 @@ struct SnapshotStatsExt {
     // Snapshot LRU eviction: exclusive lock holds (chunks) and the longest.
     uint64_t evict_chunks{0};
     uint64_t evict_max_hold_us{0};
+    // Objects written under a registered key prefix and not committed yet
+    // (see SnapshotNamespaceSpec::key_prefixes), memory eviction's skips of
+    // them, and those it took after --snapshot_pending_timeout_ms.
+    uint64_t pending_objects{0};
+    uint64_t pending_bytes{0};
+    uint64_t pending_skips{0};
+    uint64_t orphan_expired{0};
 
     friend bool operator==(const SnapshotStatsExt&,
                            const SnapshotStatsExt&) = default;
 };
 YLT_REFL(SnapshotStatsExt, matches, match_ids, match_hits,
-         match_hash_mismatches, registered_namespaces, aliases, evict_chunks, evict_max_hold_us);
+         match_hash_mismatches, registered_namespaces, aliases, evict_chunks,
+         evict_max_hold_us, pending_objects, pending_bytes, pending_skips,
+         orphan_expired);
 
 struct SnapshotStats {
     uint64_t nodes{0};
@@ -167,12 +176,17 @@ struct SnapshotNamespaceSpec {
     // a request are always recomputed.
     uint32_t lookahead{0};
     std::string resume;
+    // Prefixes of the object keys the engine writes for its snapshots. An
+    // object put under one is kept from memory eviction until a commit
+    // references it (or --snapshot_pending_timeout_ms passes): space the
+    // snapshot table manages is reclaimed only through its LRU.
+    std::vector<std::string> key_prefixes;
 
     friend bool operator==(const SnapshotNamespaceSpec&,
                            const SnapshotNamespaceSpec&) = default;
 };
 YLT_REFL(SnapshotNamespaceSpec, model_key, ns, granularity, hash_block_size,
-         hash_algo, none_hash, lookahead, resume);
+         hash_algo, none_hash, lookahead, resume, key_prefixes);
 
 // What a router states with snapshot_match: the model key and the hash
 // identity its block hashes were computed with (see SnapshotNamespaceSpec).
@@ -356,14 +370,19 @@ class SnapshotTable {
     // kMaxNamespacesPerModel / kMaxNamespaces), SNAPSHOT_REGISTRY_CONFLICT
     // (`ns` registered with other parameters, under any model key, or a
     // hash identity other than the model key's other namespaces': the
-    // router hashes a prompt once per model key). Returns whether the
+    // router hashes a prompt once per model key). Key prefixes are not
+    // parameters: a re-registration adds the new ones. Returns whether the
     // registry changed.
     static constexpr std::string_view kResumeState = "state";
     static constexpr std::string_view kResumeKvPrefix = "kv_prefix";
     static constexpr size_t kMaxNamespacesPerModel = 64;
     static constexpr size_t kMaxNamespaces = 4096;
     static constexpr size_t kMaxRegistryStringBytes = 1024;
+    static constexpr size_t kMaxKeyPrefixes = 1024;
     tl::expected<bool, ErrorCode> Register(const SnapshotNamespaceSpec& spec);
+    // The registration of `ns` under `model_key`, or null.
+    const SnapshotNamespaceSpec* Registered(const std::string& model_key,
+                                            const std::string& ns) const;
     // Registrations of `model_key`, or all if empty, in registration order.
     std::vector<SnapshotNamespaceSpec> Registry(
         const std::string& model_key) const;

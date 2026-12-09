@@ -19,6 +19,7 @@
 DECLARE_double(snapshot_lru_capacity_ratio);
 DECLARE_uint64(snapshot_evict_chunk);
 DECLARE_uint64(snapshot_evict_hold_us);
+DECLARE_uint64(snapshot_pending_timeout_ms);
 
 namespace mooncake::test {
 
@@ -32,6 +33,7 @@ class MasterServiceSnapshotTest : public MasterServiceTest {
         FLAGS_snapshot_lru_capacity_ratio = 0.0;
         FLAGS_snapshot_evict_chunk = 32;
         FLAGS_snapshot_evict_hold_us = 500;
+        FLAGS_snapshot_pending_timeout_ms = 30000;
         MasterServiceTest::TearDown();
     }
 
@@ -567,6 +569,113 @@ TEST_F(MasterServiceSnapshotTest, UnreferencedObjectsAreEvictedBeforeStates) {
     EXPECT_GT(stats.nodes_with_state, 0u);
     // n0 was touched by the lookup above: n1 is the oldest.
     EXPECT_EQ(service->SnapshotRemovedSince(0).removed.front(), "n1");
+}
+
+namespace {
+
+// A namespace whose engine writes its snapshot objects under "eng@".
+SnapshotNamespaceSpec PendingSpec() {
+    return SnapshotNamespaceSpec{.model_key = "m",
+                                 .ns = "ns",
+                                 .granularity = 16,
+                                 .hash_block_size = 16,
+                                 .hash_algo = "sha256_cbor",
+                                 .none_hash = "0a0b0c0d",
+                                 .lookahead = 0,
+                                 .resume = "state",
+                                 .key_prefixes = {"eng@"}};
+}
+
+}  // namespace
+
+TEST_F(MasterServiceSnapshotTest, PendingObjectsSurviveObjectEvictionUntilCommit) {
+    // The race: a connector put its blocks (PutEnd grants no lease) and has
+    // not committed yet when an eviction round runs under pressure.
+    auto service = MakeService(/*lease_ttl_ms=*/0, /*high_watermark=*/0.5,
+                               /*eviction_ratio=*/0.1);
+    ASSERT_TRUE(service->SnapshotRegister(PendingSpec()));
+    std::vector<std::string> keys;
+    for (int i = 0; i < 10; ++i) keys.push_back("eng@k" + std::to_string(i));
+    PutAll(*service, keys);  // 10 of 16 MiB: past the 50% watermark
+    ASSERT_TRUE(WaitFor([&] {
+        return service->GetSnapshotStats().ext->pending_skips > 0;
+    }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    auto ext = *service->GetSnapshotStats().ext;
+    EXPECT_EQ(ext.pending_objects, 10u);
+    EXPECT_EQ(ext.pending_bytes, 10 * kBlock);
+    EXPECT_EQ(service->GetSnapshotStats().object_evict_bytes, 0u);
+    // Every block is still there: the commit succeeds.
+    ASSERT_TRUE(Commit(*service, "n", "",
+                       std::vector<std::string>(keys.begin(), keys.end() - 1),
+                       {keys.back()}));
+    ext = *service->GetSnapshotStats().ext;
+    EXPECT_EQ(ext.pending_objects, 0u);
+    EXPECT_EQ(ext.pending_bytes, 0u);
+    EXPECT_EQ(ext.orphan_expired, 0u);
+    // Managed space is then reclaimed through the snapshot LRU.
+    ASSERT_TRUE(WaitFor([&] {
+        return service->GetSnapshotStats().snapshot_evict_bytes > 0;
+    }));
+    EXPECT_EQ(service->SnapshotLookup({"n"}), std::vector<int>({0}));
+}
+
+TEST_F(MasterServiceSnapshotTest, ObjectsOutsideKeyPrefixesEvictAsBefore) {
+    auto service = MakeService(/*lease_ttl_ms=*/0, /*high_watermark=*/0.5,
+                               /*eviction_ratio=*/0.1);
+    ASSERT_TRUE(service->SnapshotRegister(PendingSpec()));
+    for (int i = 0; i < 10; ++i) {
+        ASSERT_TRUE(Put(*service, "other@k" + std::to_string(i)));
+    }
+    ASSERT_TRUE(WaitFor([&] {
+        return MasterServiceTestPeer::SegmentManager(*service)
+                   .GetMemoryUsage()
+                   .used_ratio() <= 0.5;
+    }));
+    const auto stats = service->GetSnapshotStats();
+    EXPECT_GT(stats.object_evict_bytes, 0u);
+    EXPECT_EQ(stats.ext->pending_objects, 0u);
+    EXPECT_EQ(stats.ext->pending_skips, 0u);
+}
+
+TEST_F(MasterServiceSnapshotTest, UncommittedPendingObjectsExpire) {
+    FLAGS_snapshot_pending_timeout_ms = 300;
+    auto service = MakeService(/*lease_ttl_ms=*/0, /*high_watermark=*/0.5,
+                               /*eviction_ratio=*/0.1);
+    ASSERT_TRUE(service->SnapshotRegister(PendingSpec()));
+    for (int i = 0; i < 10; ++i) {
+        ASSERT_TRUE(Put(*service, "eng@orphan" + std::to_string(i)));
+    }
+    // Kept at first, then ordinary unreferenced objects.
+    ASSERT_TRUE(WaitFor([&] {
+        return service->GetSnapshotStats().ext->pending_skips > 0;
+    }));
+    ASSERT_TRUE(WaitFor([&] {
+        return MasterServiceTestPeer::SegmentManager(*service)
+                   .GetMemoryUsage()
+                   .used_ratio() <= 0.5;
+    }));
+    const auto ext = *service->GetSnapshotStats().ext;
+    EXPECT_GT(ext.orphan_expired, 0u);
+    EXPECT_LT(ext.pending_objects, 10u);
+    EXPECT_GT(service->GetSnapshotStats().object_evict_bytes, 0u);
+}
+
+TEST_F(MasterServiceSnapshotTest, KeyPrefixesAccumulateAcrossRegistrations) {
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(PendingSpec()));
+    auto more = PendingSpec();
+    more.key_prefixes = {"eng@", "eng2@"};
+    EXPECT_EQ(service->SnapshotRegister(more), true);
+    EXPECT_EQ(service->SnapshotRegister(more), false);
+    EXPECT_EQ(service->SnapshotRegistry("m")[0].key_prefixes,
+              std::vector<std::string>({"eng@", "eng2@"}));
+    ASSERT_TRUE(Put(*service, "eng2@x", kSmall));
+    ASSERT_TRUE(Put(*service, "eng3@x", kSmall));
+    EXPECT_EQ(service->GetSnapshotStats().ext->pending_objects, 1u);
+    // Erasing a pending object drops its mark.
+    ASSERT_TRUE(service->Remove("eng2@x", TenantId::Default()).has_value());
+    EXPECT_EQ(service->GetSnapshotStats().ext->pending_objects, 0u);
 }
 
 TEST_F(MasterServiceSnapshotTest, OrphanChurnDoesNotStallSnapshotEviction) {

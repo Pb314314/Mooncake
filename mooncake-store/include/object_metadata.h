@@ -166,6 +166,11 @@ struct ObjectMetadata {
     // wait; an in-place Upsert or a new reference clears it, cancelling the
     // pending delete.
     bool snapshot_free_pending{false};
+    // Written (PutEnd) under a registered snapshot key prefix and not
+    // referenced yet: memory eviction leaves it alone until a commit takes
+    // it or --snapshot_pending_timeout_ms passes. Milliseconds since the
+    // system clock's epoch; 0 = not pending. Soft state, not persisted.
+    int64_t snapshot_pending_since_ms{0};
     bool memory_cache_total_accounted{false};
     bool disk_cache_total_accounted{false};
 

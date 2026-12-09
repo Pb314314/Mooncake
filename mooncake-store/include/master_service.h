@@ -1708,6 +1708,19 @@ class MasterService {
     // Called by EraseMetadata for an object erased while referenced.
     void NoteSnapshotObjectLost(const TenantId& tenant_id,
                                 const std::string& key);
+    // Snapshot-pending objects (ObjectMetadata::snapshot_pending_since_ms):
+    // PutEnd marks an unreferenced object under a registered key prefix, a
+    // snapshot reference or the object's erase clears the mark, and memory
+    // eviction skips a marked object until --snapshot_pending_timeout_ms.
+    // All under the object's key lock.
+    void RefreshSnapshotKeyPrefixesLocked();  // after a registry change
+    bool IsSnapshotPendingKey(const std::string& key) const;
+    void MarkSnapshotPending(ObjectMetadata& metadata, const std::string& key);
+    void ClearSnapshotPending(ObjectMetadata& metadata);
+    // Whether memory eviction must skip the object now (counts the skip, or
+    // the take of an object whose mark ran out).
+    bool SnapshotPendingProtects(const ObjectMetadata& metadata,
+                                 std::chrono::system_clock::time_point now) const;
     // Deletes the held unreferenced object unless it is hard-pinned; false
     // if it must wait (a read lease or an unfinished replica).
     bool TryFreeSnapshotBlock(MetadataAccessorRW& accessor);
@@ -1751,6 +1764,15 @@ class MasterService {
     std::atomic<uint64_t> snapshot_match_ids_{0};
     std::atomic<uint64_t> snapshot_match_hits_{0};
     std::atomic<uint64_t> snapshot_match_hash_mismatches_{0};
+    // Registered snapshot key prefixes, for PutEnd. A leaf lock: nothing is
+    // taken while holding it.
+    mutable std::shared_mutex snapshot_key_prefix_mutex_;
+    std::unordered_set<std::string> snapshot_key_prefixes_;
+    std::vector<size_t> snapshot_key_prefix_lengths_;  // distinct, ascending
+    std::atomic<uint64_t> snapshot_pending_objects_{0};
+    std::atomic<uint64_t> snapshot_pending_bytes_{0};
+    mutable std::atomic<uint64_t> snapshot_pending_skips_{0};
+    mutable std::atomic<uint64_t> snapshot_orphan_expired_{0};
     // Eviction chunks and the longest exclusive hold of one; guarded by
     // snapshot_mutex_.
     uint64_t snapshot_evict_chunks_{0};

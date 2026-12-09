@@ -1618,6 +1618,12 @@ void MasterAdminServer::HandleSnapshotRegistry(
             AppendJsonString(json, spec.hash_algo);
             json += ",\"none_hash\":";
             AppendJsonString(json, spec.none_hash);
+            json += ",\"key_prefixes\":[";
+            for (size_t i = 0; i < spec.key_prefixes.size(); ++i) {
+                if (i > 0) json.push_back(',');
+                AppendJsonString(json, spec.key_prefixes[i]);
+            }
+            json += "]";
             json += ",\"lookahead\":" + std::to_string(spec.lookahead);
             json += ",\"resume\":";
             AppendJsonString(json, spec.resume);
