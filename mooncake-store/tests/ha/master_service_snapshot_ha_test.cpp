@@ -7,11 +7,15 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <random>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "ha/kv/ha_kv_backend.h"
@@ -35,17 +39,20 @@ class FakeKvBackend : public HaKvBackend {
         return ErrorCode::INVALID_PARAMS;
     }
     ErrorCode Get(std::string_view key, std::string& value) override {
+        std::lock_guard<std::mutex> lock(mu_);
         auto it = kvs_.find(std::string(key));
         if (it == kvs_.end()) return ErrorCode::ETCD_KEY_NOT_EXIST;
         value = it->second;
         return ErrorCode::OK;
     }
     ErrorCode Put(std::string_view key, std::string_view value) override {
+        std::lock_guard<std::mutex> lock(mu_);
         kvs_[std::string(key)] = std::string(value);
         return ErrorCode::OK;
     }
     ErrorCode Range(std::string_view begin_key, std::string_view end_key,
                     size_t limit, std::vector<KvPair>& kvs) override {
+        std::lock_guard<std::mutex> lock(mu_);
         kvs.clear();
         for (auto it = kvs_.lower_bound(std::string(begin_key));
              it != kvs_.end() && it->first < end_key; ++it) {
@@ -56,6 +63,7 @@ class FakeKvBackend : public HaKvBackend {
     }
     bool SupportsTxn() const override { return true; }
     ErrorCode Txn(const KvTxn& txn) override {
+        std::lock_guard<std::mutex> lock(mu_);
         for (const auto& compare : txn.compares) {
             auto it = kvs_.find(compare.key);
             if (compare.kind == KvCompareKind::kKeyNotExists) {
@@ -70,6 +78,7 @@ class FakeKvBackend : public HaKvBackend {
     }
 
    private:
+    std::mutex mu_;
     std::map<std::string, std::string> kvs_;
 };
 
@@ -106,7 +115,7 @@ class MasterServiceSnapshotHATest : public MasterServiceTest {
                       .SetBatchOpLogBackendForTesting(backend_));
         client_id_ = PrepareSimpleSegment(*service, kSegment,
                                           kDefaultSegmentBase,
-                                          kDefaultSegmentSize)
+                                          segment_size_)
                          .client_id;
         return service;
     }
@@ -168,7 +177,7 @@ class MasterServiceSnapshotHATest : public MasterServiceTest {
         StandbySegmentInfo segment;
         segment.segment_name = kSegment;
         segment.transport_endpoint = kSegment;
-        segment.capacity = kDefaultSegmentSize;
+        segment.capacity = segment_size_;
         segment.is_memory_segment = true;
         handoff.segments = {segment};
         handoff.applied_cursor = {.batch_id = last_seq_, .last_seq = last_seq_};
@@ -186,6 +195,12 @@ class MasterServiceSnapshotHATest : public MasterServiceTest {
         std::make_shared<FakeKvBackend>();
     UUID client_id_;
     uint64_t last_seq_{0};
+    size_t segment_size_{kDefaultSegmentSize};
+
+    // Churn on the primary, then fail over: `cut_mid_load` stops the OpLog
+    // while writers still run (a crash); otherwise writers stop first and
+    // the promoted table must equal the primary's.
+    void RunChurnFailover(bool cut_mid_load);
 };
 
 TEST_F(MasterServiceSnapshotHATest, ReplayAndRestoreAreEquivalent) {
@@ -323,6 +338,200 @@ TEST_F(MasterServiceSnapshotHATest, EvictionIsReplayed) {
     EXPECT_EQ(promoted->SnapshotLookup({"n2", "n1", "n0"}),
               std::vector<int>({2, 2, 1}));
     EXPECT_FALSE(Exists(*promoted, "s0"));
+}
+
+// Writers extend chains, fork, look up and remove while LRU eviction runs
+// (referenced bytes capped at a quarter of the segment). The promoted
+// standby must hold a consistent subset of what was committed.
+void MasterServiceSnapshotHATest::RunChurnFailover(bool cut_mid_load) {
+    segment_size_ = 64 * 1024 * 1024;
+    FLAGS_snapshot_lru_capacity_ratio = 0.25;
+    const std::string cluster =
+        cut_mid_load ? "snap_ha_churn_cut" : "snap_ha_churn_quiesced";
+    auto primary = MakePrimary(cluster);
+
+    struct Rec {
+        std::string parent;
+        std::vector<std::string> keys, state_keys;
+    };
+    std::mutex mu;
+    std::map<std::string, Rec> committed;
+    std::atomic<bool> stop{false};
+    auto put = [&](const std::string& key) {
+        ReplicateConfig config;
+        config.replica_num = 1;
+        return primary->PutStart(client_id_, key, TenantId::Default(), kSmall,
+                                 config) &&
+               primary->PutEnd(client_id_, key, TenantId::Default(),
+                               ReplicaType::MEMORY);
+    };
+    auto writer = [&](int tid) {
+        std::mt19937 rng(tid);
+        std::vector<std::string> chain;
+        for (int i = 0; !stop.load(); ++i) {
+            const std::string id = "t" + std::to_string(tid) + "_" +
+                                   std::to_string(i);
+            if (rng() % 20 == 0 && chain.size() > 2) {
+                chain.resize(rng() % chain.size());  // fork
+            }
+            std::vector<std::string> lookup(chain.rbegin(), chain.rend());
+            auto status = primary->SnapshotLookup(lookup);
+            std::string parent;
+            for (size_t j = 0; j < status.size(); ++j) {
+                if (status[j] >= 1) {
+                    parent = lookup[j];
+                    chain.resize(chain.size() - j);
+                    break;
+                }
+            }
+            if (parent.empty()) chain.clear();
+            Rec rec{parent, {id + "/k0", id + "/k1"}, {id + "/s0", id + "/s1"}};
+            bool ok = true;
+            for (const auto& k : rec.keys) ok = ok && put(k);
+            for (const auto& k : rec.state_keys) ok = ok && put(k);
+            if (!ok) continue;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                committed[id] = rec;
+            }
+            if (Commit(*primary, id, parent, rec.keys, rec.state_keys)) {
+                chain.push_back(id);
+            }
+            if (rng() % 50 == 0 && !chain.empty()) {
+                primary->SnapshotRemove({chain[rng() % chain.size()]});
+            }
+            if (!cut_mid_load) {
+                // Stay inside the OpLog writer's admission window, so no
+                // append is dropped and the replica must be exact.
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+    };
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) threads.emplace_back(writer, t);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    if (cut_mid_load) {
+        primary->StopBatchOpLogWriter();  // the primary dies here
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    stop = true;
+    for (auto& t : threads) t.join();
+    const auto primary_stats = primary->GetSnapshotStats();
+    ASSERT_GT(primary_stats.evict_leaf + primary_stats.evict_state_only, 0u);
+    const auto primary_image = primary->ExportSnapshotTable();
+
+    // The promoted master runs without the cap: no eviction under the checks.
+    FLAGS_snapshot_lru_capacity_ratio = 0.0;
+    auto standby = Replay(cluster, *primary);
+    const auto standby_nodes = ById(standby->SnapshotNodes());
+    const auto t0 = std::chrono::steady_clock::now();
+    auto promoted = Promote(std::move(standby));
+    const auto promote_ms = std::chrono::duration_cast<
+        std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+                                .count();
+    const auto image = promoted->ExportSnapshotTable();
+    const auto stats = promoted->GetSnapshotStats();
+    LOG(INFO) << "churn: commits=" << committed.size()
+              << " primary_nodes=" << primary_stats.nodes
+              << " promoted_nodes=" << image.nodes.size()
+              << " restore_invalidated=" << stats.restore_invalidated
+              << " oplog_append_failures="
+              << primary_stats.oplog_append_failures
+              << " promote_ms=" << promote_ms;
+    ASSERT_GT(image.nodes.size(), 0u);
+    if (!cut_mid_load) {
+        // Diff primary vs replayed standby (before validation) vs promoted.
+        const auto want = ById(primary_image);
+        auto diff = [&](const std::map<std::string, SnapshotNodeRecord>& got,
+                        const char* name) {
+            size_t extra = 0, missing = 0, state = 0, other = 0;
+            std::string example;
+            for (const auto& [id, n] : got) {
+                auto it = want.find(id);
+                if (it == want.end()) {
+                    if (example.empty()) example = "extra " + id;
+                    ++extra;
+                } else if (it->second.has_state != n.has_state) {
+                    if (example.empty()) example = "state " + id;
+                    ++state;
+                } else if (!(it->second == n)) {
+                    ++other;
+                }
+            }
+            for (const auto& [id, n] : want) missing += got.count(id) == 0;
+            LOG(INFO) << name << ": nodes=" << got.size() << " extra=" << extra
+                      << " missing=" << missing << " has_state_diff=" << state
+                      << " other_diff=" << other << " e.g. " << example;
+            return extra + missing + state + other;
+        };
+        EXPECT_EQ(diff(standby_nodes, "standby"), 0u);
+        EXPECT_EQ(diff(ById(image), "promoted"), 0u);
+        EXPECT_EQ(stats.restore_invalidated, 0u);
+        EXPECT_EQ(primary_stats.oplog_append_failures, 0u);
+    }
+    // The segment's client comes back: restored replicas become readable.
+    ASSERT_TRUE(promoted
+                    ->ReMountSegment({MakeSegment(kSegment, kDefaultSegmentBase,
+                                                  segment_size_)},
+                                     generate_uuid())
+                    .has_value());
+
+    // Every restored node is a committed record, its parent is restored,
+    // its objects exist, and the refcounts equal the listings.
+    const auto nodes = ById(image);
+    std::unordered_map<std::string, uint32_t> want_refs;
+    std::vector<std::string> ids;
+    for (const auto& [id, node] : nodes) {
+        ids.push_back(id);
+        auto it = committed.find(id);
+        ASSERT_NE(it, committed.end()) << id;
+        EXPECT_EQ(node.parent, it->second.parent) << id;
+        EXPECT_EQ(node.keys, it->second.keys) << id;
+        if (node.has_state) {
+            EXPECT_EQ(node.state_keys, it->second.state_keys) << id;
+        }
+        if (!node.parent.empty()) {
+            EXPECT_EQ(nodes.count(node.parent), 1u) << id;
+        }
+        for (const auto& k : node.keys) {
+            ++want_refs[TenantId::Default().MakeScopedKey(k)];
+            EXPECT_TRUE(Exists(*promoted, k)) << k;
+        }
+        for (const auto& k : node.state_keys) {
+            ++want_refs[TenantId::Default().MakeScopedKey(k)];
+            EXPECT_TRUE(Exists(*promoted, k)) << k;
+        }
+        EXPECT_EQ(promoted->SnapshotLookup({id}),
+                  std::vector<int>({node.has_state ? 2 : 1}))
+            << id;
+    }
+    EXPECT_EQ(promoted->SnapshotObjectRefsForTest(), want_refs);
+    // Objects the promoted master lists that the old primary no longer
+    // holds: their memory may have been reused there.
+    size_t gone_on_primary = 0;
+    for (const auto& [scoped, n] : want_refs) {
+        (void)n;
+        const auto key = TenantId::ParseScopedKey(scoped).second;
+        gone_on_primary += primary->GetReplicaList(key, TenantId::Default())
+                                   .has_value()
+                               ? 0
+                               : 1;
+    }
+    LOG(INFO) << "churn: listed_objects=" << want_refs.size()
+              << " gone_on_primary=" << gone_on_primary;
+
+    // No stuck pins: dropping every node releases every reference.
+    for (int round = 0; round < 3; ++round) promoted->SnapshotRemove(ids);
+    EXPECT_EQ(promoted->GetSnapshotStats().nodes, 0u);
+    EXPECT_TRUE(promoted->SnapshotObjectRefsForTest().empty());
+}
+
+TEST_F(MasterServiceSnapshotHATest, FailoverUnderChurnKeepsInvariants) {
+    RunChurnFailover(/*cut_mid_load=*/true);
+}
+
+TEST_F(MasterServiceSnapshotHATest, QuiescedFailoverUnderChurnIsExact) {
+    RunChurnFailover(/*cut_mid_load=*/false);
 }
 
 }  // namespace mooncake::test

@@ -1185,7 +1185,8 @@ class MasterService {
     // `evict_ratio_lowerbound`. It consumes the allocation-pressure signal and
     // raises it again when the round could free nothing that was there to
     // free. Returns whether it released anything.
-    bool BatchEvict(double evict_ratio_target, double evict_ratio_lowerbound);
+    bool BatchEvict(double evict_ratio_target, double evict_ratio_lowerbound,
+                    uint64_t* released_bytes = nullptr);
     void NoFBatchEvict(double evict_ratio_target,
                        double evict_ratio_lowerbound);
     using NamespaceEvictionResult = StoreControl::EvictionResult;
@@ -1704,13 +1705,15 @@ class MasterService {
     void RetrySnapshotBlockFrees();
     // Snapshot LRU eviction over nodes with state: a leaf loses its state and
     // is freed (cascading), an interior node loses only its state. Memory
-    // pressure is first left to ordinary object eviction: snapshots go only
-    // in a round where that released nothing (`objects_released` false) and
-    // usage is still past the high watermark (or an allocation failed), down
-    // to the watermark less eviction_ratio, bounded by the bytes snapshots
+    // pressure is first left to ordinary object eviction; snapshots cover
+    // what that left of the round's target: usage still past the high
+    // watermark (down to the watermark less eviction_ratio), or, after an
+    // allocation failure, eviction_ratio of capacity less the bytes
+    // `object_released_bytes` it released. Bounded by the bytes snapshots
     // reference. With --snapshot_lru_capacity_ratio > 0 also while
     // referenced bytes exceed that share of capacity. Eviction thread only.
-    void SnapshotLruEvict(bool allocation_pressure, bool objects_released);
+    void SnapshotLruEvict(bool allocation_pressure,
+                          uint64_t object_released_bytes);
     static double SnapshotLruCapacityRatioFromFlags();
 
     std::mutex snapshot_mutex_;

@@ -473,26 +473,26 @@ void MasterService::RetrySnapshotBlockFrees() {
 }
 
 void MasterService::SnapshotLruEvict(bool allocation_pressure,
-                                     bool objects_released) {
+                                     uint64_t object_released_bytes) {
     const StorageUsage usage = segment_manager_.GetMemoryUsage();
     if (usage.capacity_bytes == 0) {
         return;
     }
     const double capacity = static_cast<double>(usage.capacity_bytes);
-    // Pressure ordinary object eviction could not relieve: it released
-    // nothing this round (no unreferenced object left, or all leased).
+    // Pressure ordinary object eviction (which ran first this round) left:
+    // `usage` is read after it. Gating on "it released nothing" starves
+    // snapshots whenever writers keep leaving small orphans behind.
     double wanted = 0.0;
-    if (!objects_released) {
-        if (usage.used_ratio() > eviction_high_watermark_ratio_) {
-            wanted = static_cast<double>(usage.used_bytes) -
-                     std::max(0.0, eviction_high_watermark_ratio_ -
-                                       eviction_ratio_) *
-                         capacity;
-        }
-        if (allocation_pressure) {
-            wanted =
-                std::max(wanted, std::max(eviction_ratio_ * capacity, 1.0));
-        }
+    if (usage.used_ratio() > eviction_high_watermark_ratio_) {
+        wanted = static_cast<double>(usage.used_bytes) -
+                 std::max(0.0, eviction_high_watermark_ratio_ -
+                                   eviction_ratio_) *
+                     capacity;
+    }
+    if (allocation_pressure) {
+        const double target = std::max(eviction_ratio_ * capacity, 1.0);
+        wanted = std::max(
+            wanted, target - static_cast<double>(object_released_bytes));
     }
     const double referenced_limit =
         snapshot_lru_capacity_ratio_ > 0.0

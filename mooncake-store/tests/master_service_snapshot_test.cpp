@@ -561,6 +561,37 @@ TEST_F(MasterServiceSnapshotTest, UnreferencedObjectsAreEvictedBeforeStates) {
     EXPECT_EQ(service->SnapshotRemovedSince(0).removed.front(), "n1");
 }
 
+TEST_F(MasterServiceSnapshotTest, OrphanChurnDoesNotStallSnapshotEviction) {
+    // Snapshots hold usage past the watermark while writers keep leaving
+    // small unreferenced objects behind (partial batch puts that fail on
+    // allocation). Evicting those every round must not starve snapshot
+    // eviction: usage has to come back under the watermark.
+    auto service = MakeService(/*lease_ttl_ms=*/0, /*high_watermark=*/0.5,
+                               /*eviction_ratio=*/0.1);
+    std::atomic<bool> stop{false};
+    std::thread orphans([&] {
+        for (int i = 0; !stop.load(); ++i) {
+            Put(*service, "orphan_" + std::to_string(i), kSmall);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+    // 12 MiB of 16 referenced: 75% > 50% watermark.
+    for (int i = 0; i < 12; ++i) {
+        const std::string n = std::to_string(i);
+        ASSERT_TRUE(Put(*service, "k" + n));
+        ASSERT_TRUE(Commit(*service, "n" + n, "", {"k" + n}));
+    }
+    const bool relieved = WaitFor([&] {
+        return MasterServiceTestPeer::SegmentManager(*service)
+                   .GetMemoryUsage()
+                   .used_ratio() <= 0.5;
+    });
+    stop = true;
+    orphans.join();
+    EXPECT_TRUE(relieved);
+    EXPECT_GT(service->GetSnapshotStats().evict_leaf, 0u);
+}
+
 TEST_F(MasterServiceSnapshotTest, CommitOnAnotherTenantsNodeIsRejected) {
     MasterService service(MakeStrictTenantConfig({"tenant-a", "tenant-b"}));
     client_id_ = PrepareSimpleSegment(service, "snap_segment",

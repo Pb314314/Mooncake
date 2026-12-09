@@ -9699,7 +9699,7 @@ void MasterService::EvictionThreadFunc() {
         const bool allocation_pressure =
             need_mem_eviction_.load(std::memory_order_relaxed) &&
             eviction_ratio_ > 0.0;
-        bool objects_released = false;
+        uint64_t object_released_bytes = 0;
 
         const auto now = std::chrono::system_clock::now();
         double used_ratio = segment_manager_.GetMemoryUsage().used_ratio();
@@ -9715,8 +9715,8 @@ void MasterService::EvictionThreadFunc() {
             double evict_ratio_lowerbound =
                 std::max(evict_ratio_target * 0.5,
                          used_ratio - eviction_high_watermark_ratio_);
-            objects_released =
-                BatchEvict(evict_ratio_target, evict_ratio_lowerbound);
+            BatchEvict(evict_ratio_target, evict_ratio_lowerbound,
+                       &object_released_bytes);
             LOG(INFO) << "[EVICT-DONE] BatchEvict execution completed.";
             last_discard_time = now;
         } else if (now - last_discard_time > put_start_release_timeout_sec_) {
@@ -9733,7 +9733,7 @@ void MasterService::EvictionThreadFunc() {
             }
             last_discard_time = now;
         }
-        SnapshotLruEvict(allocation_pressure, objects_released);
+        SnapshotLruEvict(allocation_pressure, object_released_bytes);
 
         // The namespace policy's own round, such as a tenant over its OWN
         // watermark while the pool is still under the pool-wide one, so it is
@@ -10055,7 +10055,8 @@ MasterService::NamespaceEvictionResult MasterService::EvictNamespaceMemory(
 }
 
 bool MasterService::BatchEvict(double evict_ratio_target,
-                               double evict_ratio_lowerbound) {
+                               double evict_ratio_lowerbound,
+                               uint64_t* released_bytes) {
     // Consume the allocation-pressure signal before this round. A new failure
     // during the round remains visible to the next iteration.
     const bool allocation_pressure =
@@ -10076,6 +10077,7 @@ bool MasterService::BatchEvict(double evict_ratio_target,
                              .min_ratio = evict_ratio_lowerbound});
     object_evict_bytes_.fetch_add(report.released_bytes,
                                   std::memory_order_relaxed);
+    if (released_bytes != nullptr) *released_bytes = report.released_bytes;
     const bool made_progress = report.MadeProgress() || released_discarded > 0;
     if (allocation_pressure && !report.stopped && !made_progress &&
         report.filed > 0) {
