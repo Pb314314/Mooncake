@@ -285,7 +285,7 @@ class MasterService {
     std::vector<SnapshotNamespaceSpec> SnapshotRegistry(
         const std::string& model_key);
     tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotMatch(
-        const std::string& model_key, const std::vector<std::string>& hashes,
+        const SnapshotMatchKey& key, const std::vector<std::string>& hashes,
         bool hashes_are_hex, uint64_t num_tokens);
     // Per id: drops its state and frees it if it has no children (cascading);
     // 0, or OBJECT_NOT_FOUND if absent.
@@ -1734,7 +1734,8 @@ class MasterService {
     // reference. With --snapshot_lru_capacity_ratio > 0 also while
     // referenced bytes exceed that share of capacity. Eviction thread only.
     //
-    // Victims are taken --snapshot_evict_chunk (default 32) at a time; the
+    // Victims are taken in chunks of at most --snapshot_evict_chunk nodes
+    // (default 32) and about --snapshot_evict_hold_us (default 500 us); the
     // exclusive snapshot lock is released for kSnapshotEvictYieldUs between
     // chunks, so matches, lookups and commits wait at most one chunk.
     static constexpr int kSnapshotEvictYieldUs = 50;
@@ -1749,6 +1750,11 @@ class MasterService {
     std::atomic<uint64_t> snapshot_matches_{0};
     std::atomic<uint64_t> snapshot_match_ids_{0};
     std::atomic<uint64_t> snapshot_match_hits_{0};
+    std::atomic<uint64_t> snapshot_match_hash_mismatches_{0};
+    // Eviction chunks and the longest exclusive hold of one; guarded by
+    // snapshot_mutex_.
+    uint64_t snapshot_evict_chunks_{0};
+    uint64_t snapshot_evict_max_hold_us_{0};
     struct PendingSnapshotFree {
         TenantId tenant_id;
         route::ObjectRef ref;

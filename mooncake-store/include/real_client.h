@@ -422,7 +422,7 @@ class RealClient : public PyClient {
     tl::expected<std::vector<SnapshotNamespaceSpec>, ErrorCode>
     snapshot_registry(const std::string &model_key) override;
     tl::expected<SnapshotMatchResponse, ErrorCode> snapshot_match(
-        const std::string &model_key,
+        const SnapshotMatchKey &key,
         const std::vector<std::string> &block_hashes,
         uint64_t num_tokens) override;
     tl::expected<SnapshotRemovedSinceResponse, ErrorCode>

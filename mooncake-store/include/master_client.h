@@ -171,7 +171,7 @@ class MasterClient {
     [[nodiscard]] tl::expected<std::vector<SnapshotNamespaceSpec>, ErrorCode>
     SnapshotRegistry(const std::string& model_key);
     [[nodiscard]] tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotMatch(
-        const std::string& model_key,
+        const SnapshotMatchKey& key,
         const std::vector<std::string>& block_hashes, uint64_t num_tokens);
     [[nodiscard]] tl::expected<std::vector<int>, ErrorCode> SnapshotRemove(
         const std::vector<std::string>& ids);

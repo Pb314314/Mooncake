@@ -648,7 +648,8 @@ class PyClient {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     virtual tl::expected<SnapshotMatchResponse, ErrorCode> snapshot_match(
-        const std::string &, const std::vector<std::string> &, uint64_t) {
+        const SnapshotMatchKey &, const std::vector<std::string> &,
+        uint64_t) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     virtual tl::expected<SnapshotRemovedSinceResponse, ErrorCode>

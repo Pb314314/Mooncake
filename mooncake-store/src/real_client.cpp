@@ -3202,10 +3202,10 @@ RealClient::snapshot_registry(const std::string &model_key) {
 }
 
 tl::expected<SnapshotMatchResponse, ErrorCode> RealClient::snapshot_match(
-    const std::string &model_key, const std::vector<std::string> &block_hashes,
+    const SnapshotMatchKey &key, const std::vector<std::string> &block_hashes,
     uint64_t num_tokens) {
     if (!client_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    return client_->SnapshotMatch(model_key, block_hashes, num_tokens);
+    return client_->SnapshotMatch(key, block_hashes, num_tokens);
 }
 
 tl::expected<std::vector<int>, ErrorCode> RealClient::snapshot_remove(

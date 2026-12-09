@@ -720,10 +720,10 @@ MasterClient::SnapshotRegistry(const std::string& model_key) {
 }
 
 tl::expected<SnapshotMatchResponse, ErrorCode> MasterClient::SnapshotMatch(
-    const std::string& model_key, const std::vector<std::string>& block_hashes,
+    const SnapshotMatchKey& key, const std::vector<std::string>& block_hashes,
     uint64_t num_tokens) {
     return invoke_rpc<&WrappedMasterService::SnapshotMatch,
-                      SnapshotMatchResponse>(model_key, block_hashes,
+                      SnapshotMatchResponse>(key, block_hashes,
                                              num_tokens);
 }
 

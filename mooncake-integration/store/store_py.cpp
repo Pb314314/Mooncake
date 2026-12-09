@@ -482,6 +482,18 @@ inline int to_py_ret(ErrorCode error_code) {
     return static_cast<int>(error_code);
 }
 
+// Raw hash bytes as the lowercase hex the snapshot registry stores.
+inline std::string lower_hex(const std::string &bytes) {
+    static constexpr char kDigits[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (unsigned char c : bytes) {
+        out.push_back(kDigits[c >> 4]);
+        out.push_back(kDigits[c & 0xf]);
+    }
+    return out;
+}
+
 // View a Python buffer as the bytes it covers. `buffer_info::size` counts
 // elements, not bytes, so the byte length is size * itemsize; a span cannot
 // describe a non-contiguous buffer, so those are rejected. Call this before
@@ -2727,30 +2739,39 @@ PYBIND11_MODULE(_store, m) {
             [](MooncakeStorePyWrapper &self, const std::string &model_key,
                const std::string &ns, uint32_t granularity,
                uint32_t hash_block_size, uint32_t lookahead,
-               const std::string &resume) {
+               const std::string &resume, const std::string &hash_algo,
+               const py::bytes &none_hash) {
+                SnapshotNamespaceSpec spec{
+                    .model_key = model_key,
+                    .ns = ns,
+                    .granularity = granularity,
+                    .hash_block_size = hash_block_size,
+                    .hash_algo = hash_algo,
+                    .none_hash = lower_hex(std::string(none_hash)),
+                    .lookahead = lookahead,
+                    .resume = resume};
                 py::gil_scoped_release release;
-                SnapshotNamespaceSpec spec{.model_key = model_key,
-                                           .ns = ns,
-                                           .granularity = granularity,
-                                           .hash_block_size = hash_block_size,
-                                           .lookahead = lookahead,
-                                           .resume = resume};
                 auto result = self.store_->snapshot_register(spec);
                 return result ? 0 : toInt(result.error());
             },
             py::arg("model_key"), py::arg("namespace"),
             py::arg("granularity"), py::arg("hash_block_size"),
             py::arg("lookahead") = 0, py::arg("resume") = "state",
+            py::kw_only(), py::arg("hash_algo"), py::arg("none_hash"),
             "Register snapshot namespace `namespace` under `model_key` for "
             "snapshot_match: resume positions are positive multiples of "
             "`granularity` tokens, block hashes cover `hash_block_size` "
-            "tokens each, `lookahead` is the engine's hash lookahead, and "
+            "tokens each and are computed with `hash_algo` (vLLM's "
+            "--prefix-caching-hash-algo) from `none_hash` (the engine's "
+            "NONE_HASH bytes), `lookahead` is the engine's hash lookahead, "
+            "and "
             "`resume` is \"state\" (only nodes with state are resume points) "
             "or \"kv_prefix\" (any position a live node's KV chain covers, "
             "through commit aliases). Idempotent. Returns 0; "
             "SNAPSHOT_REGISTRY_CONFLICT (-1802) if the namespace is "
             "registered with other parameters or the model key's other "
-            "namespaces use another hash_block_size; INVALID_PARAMS (-600) "
+            "namespaces use another hash identity (hash_algo, "
+            "hash_block_size, none_hash); INVALID_PARAMS (-600) "
             "for a bad spec or a full registry.")
         .def(
             "snapshot_registry",
@@ -2772,6 +2793,8 @@ PYBIND11_MODULE(_store, m) {
                     d["namespace"] = spec.ns;
                     d["granularity"] = spec.granularity;
                     d["hash_block_size"] = spec.hash_block_size;
+                    d["hash_algo"] = spec.hash_algo;
+                    d["none_hash"] = spec.none_hash;
                     d["lookahead"] = spec.lookahead;
                     d["resume"] = spec.resume;
                     out.append(d);
@@ -2785,16 +2808,25 @@ PYBIND11_MODULE(_store, m) {
             "snapshot_match",
             [](MooncakeStorePyWrapper &self, const std::string &model_key,
                const std::vector<std::string> &block_hashes,
-               uint64_t num_tokens) {
+               uint64_t num_tokens, const std::string &hash_algo,
+               uint32_t hash_block_size, const py::bytes &none_hash) {
+                const SnapshotMatchKey key{
+                    .model_key = model_key,
+                    .hash_algo = hash_algo,
+                    .hash_block_size = hash_block_size,
+                    .none_hash = lower_hex(std::string(none_hash))};
                 tl::expected<SnapshotMatchResponse, ErrorCode> result;
                 {
                     py::gil_scoped_release release;
-                    result = self.store_->snapshot_match(model_key,
-                                                         block_hashes,
+                    result = self.store_->snapshot_match(key, block_hashes,
                                                          num_tokens);
                 }
                 py::dict out;
-                out["error"] = result ? 0 : toInt(result.error());
+                out["error"] =
+                    !result ? toInt(result.error())
+                    : result->hash_mismatch
+                        ? toInt(ErrorCode::SNAPSHOT_HASH_MISMATCH)
+                        : 0;
                 const SnapshotMatchResponse empty;
                 const SnapshotMatchResponse &r = result ? *result : empty;
                 out["m_tokens"] = r.m_tokens;
@@ -2802,16 +2834,26 @@ PYBIND11_MODULE(_store, m) {
                 out["namespace"] = r.ns;
                 out["epoch"] = r.epoch;
                 out["checked"] = r.checked;
+                out["hash_algo"] = r.hash_algo;
+                out["hash_block_size"] = r.hash_block_size;
+                out["none_hash"] = r.none_hash;
                 return out;
             },
             py::arg("model_key"), py::arg("block_hashes"),
-            py::arg("num_tokens"),
+            py::arg("num_tokens"), py::kw_only(), py::arg("hash_algo"),
+            py::arg("hash_block_size"), py::arg("none_hash"),
             "Deepest reusable snapshot position for a request: one read-only "
             "RPC (no LRU touch). `block_hashes` are the raw prompt block "
             "hashes (bytes) in prefix order, `num_tokens` the prompt length. "
-            "Returns {error, m_tokens, snapshot_id, namespace, epoch, "
-            "checked}: m_tokens 0 = no resume point; error "
-            "SNAPSHOT_MODEL_NOT_REGISTERED (-1801) for an unknown model key, "
+            "`hash_algo`, `hash_block_size` and `none_hash` (bytes) state how "
+            "the hashes were computed. Returns {error, m_tokens, snapshot_id, "
+            "namespace, epoch, checked, hash_algo, hash_block_size, "
+            "none_hash (hex)}, the last three as registered: m_tokens 0 = no "
+            "resume point; error SNAPSHOT_HASH_MISMATCH (-1803) if the "
+            "request's hash identity is not the registered one (nothing "
+            "probed), INVALID_PARAMS (-600) for a hash not as long as "
+            "none_hash, SNAPSHOT_MODEL_NOT_REGISTERED (-1801) for an unknown "
+            "model key, "
             "other negative values for RPC errors; epoch changes when a "
             "master starts or is promoted.")
         .def(
@@ -2939,11 +2981,16 @@ PYBIND11_MODULE(_store, m) {
                 stats["restore_invalidated"] = s.restore_invalidated;
                 stats["removed_log_epoch"] = s.removed_log_epoch;
                 stats["removed_log_truncated"] = s.removed_log_truncated;
-                stats["matches"] = s.matches;
-                stats["match_ids"] = s.match_ids;
-                stats["match_hits"] = s.match_hits;
-                stats["registered_namespaces"] = s.registered_namespaces;
-                stats["aliases"] = s.aliases;
+                const SnapshotStatsExt ext =
+                    s.ext.value_or(SnapshotStatsExt{});
+                stats["matches"] = ext.matches;
+                stats["match_ids"] = ext.match_ids;
+                stats["match_hits"] = ext.match_hits;
+                stats["match_hash_mismatches"] = ext.match_hash_mismatches;
+                stats["registered_namespaces"] = ext.registered_namespaces;
+                stats["aliases"] = ext.aliases;
+                stats["evict_chunks"] = ext.evict_chunks;
+                stats["evict_max_hold_us"] = ext.evict_max_hold_us;
                 return stats;
             },
             "Snapshot tree counters.")
@@ -2969,6 +3016,11 @@ PYBIND11_MODULE(_store, m) {
             "SNAPSHOT_REGISTRY_CONFLICT",
             [](py::object) {
                 return toInt(ErrorCode::SNAPSHOT_REGISTRY_CONFLICT);
+            })
+        .def_property_readonly_static(
+            "SNAPSHOT_HASH_MISMATCH",
+            [](py::object) {
+                return toInt(ErrorCode::SNAPSHOT_HASH_MISMATCH);
             })
         .def_property_readonly_static(
             "SNAPSHOT_TENANT_MISMATCH",

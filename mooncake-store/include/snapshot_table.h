@@ -66,6 +66,28 @@ struct SnapshotRemovedSinceResponse {
 };
 YLT_REFL(SnapshotRemovedSinceResponse, cursor, removed, epoch, truncated);
 
+// Counters added with snapshot_match; a compatible field of SnapshotStats so
+// that older clients still decode the stats.
+struct SnapshotStatsExt {
+    // snapshot_match calls (read-only), ids they probed, their hits, and
+    // those refused for another hash identity.
+    uint64_t matches{0};
+    uint64_t match_ids{0};
+    uint64_t match_hits{0};
+    uint64_t match_hash_mismatches{0};
+    uint64_t registered_namespaces{0};
+    // Alias listings (kv_prefix nodes).
+    uint64_t aliases{0};
+    // Snapshot LRU eviction: exclusive lock holds (chunks) and the longest.
+    uint64_t evict_chunks{0};
+    uint64_t evict_max_hold_us{0};
+
+    friend bool operator==(const SnapshotStatsExt&,
+                           const SnapshotStatsExt&) = default;
+};
+YLT_REFL(SnapshotStatsExt, matches, match_ids, match_hits,
+         match_hash_mismatches, registered_namespaces, aliases, evict_chunks, evict_max_hold_us);
+
 struct SnapshotStats {
     uint64_t nodes{0};
     uint64_t nodes_with_state{0};
@@ -105,12 +127,7 @@ struct SnapshotStats {
     // removed_since log: current epoch and entries lost to its bounds.
     uint64_t removed_log_epoch{0};
     uint64_t removed_log_truncated{0};
-    // snapshot_match calls (read-only), ids they probed, and their hits.
-    uint64_t matches{0};
-    uint64_t match_ids{0};
-    uint64_t match_hits{0};
-    uint64_t registered_namespaces{0};
-    uint64_t aliases{0};
+    struct_pack::compatible<SnapshotStatsExt, 20261209> ext;
 };
 YLT_REFL(SnapshotStats, nodes, nodes_with_state, state_objects, state_bytes,
          kv_objects, kv_bytes, referenced_objects, referenced_bytes,
@@ -119,8 +136,7 @@ YLT_REFL(SnapshotStats, nodes, nodes_with_state, state_objects, state_bytes,
          nodes_freed, objects_freed, lost_object_drops, commit_rejects_tenant,
          commit_rejects_size, object_evict_bytes, snapshot_evict_bytes,
          oplog_append_failures, restore_invalidated, removed_log_epoch,
-         removed_log_truncated, matches, match_ids, match_hits,
-         registered_namespaces, aliases);
+         removed_log_truncated, ext);
 
 // A snapshot namespace registered under a model key, with what the master
 // needs to turn a request's prompt block hashes into the ids the engine
@@ -133,11 +149,20 @@ YLT_REFL(SnapshotStats, nodes, nodes_with_state, state_objects, state_bytes,
 // - "kv_prefix": every position covered by a live node's KV chain is a
 //   resume point (full attention). The engine commits such nodes with the
 //   ids of the positions their delta KV covers as aliases.
+//
+// The engine's hash identity (`hash_algo`, `hash_block_size`, `none_hash`)
+// is one per model key; a router states its own in every match, so hashes
+// computed another way are an explicit SNAPSHOT_HASH_MISMATCH, not a miss.
 struct SnapshotNamespaceSpec {
     std::string model_key;
     std::string ns;
     uint32_t granularity{0};
     uint32_t hash_block_size{0};
+    // vLLM's --prefix-caching-hash-algo, e.g. "sha256_cbor".
+    std::string hash_algo;
+    // The engine's NONE_HASH (the parent hash of the first block), lowercase
+    // hex: it pins the hash seed (PYTHONHASHSEED) and the hash length.
+    std::string none_hash;
     // vLLM's num_hash_lookahead_tokens: the last max(1, lookahead) tokens of
     // a request are always recomputed.
     uint32_t lookahead{0};
@@ -147,7 +172,17 @@ struct SnapshotNamespaceSpec {
                            const SnapshotNamespaceSpec&) = default;
 };
 YLT_REFL(SnapshotNamespaceSpec, model_key, ns, granularity, hash_block_size,
-         lookahead, resume);
+         hash_algo, none_hash, lookahead, resume);
+
+// What a router states with snapshot_match: the model key and the hash
+// identity its block hashes were computed with (see SnapshotNamespaceSpec).
+struct SnapshotMatchKey {
+    std::string model_key;
+    std::string hash_algo;
+    uint32_t hash_block_size{0};
+    std::string none_hash;  // lowercase hex
+};
+YLT_REFL(SnapshotMatchKey, model_key, hash_algo, hash_block_size, none_hash);
 
 // snapshot_match result. `m_tokens` 0 means no resume point.
 struct SnapshotMatchResponse {
@@ -160,8 +195,15 @@ struct SnapshotMatchResponse {
     uint64_t epoch{0};
     // Ids probed.
     uint32_t checked{0};
+    // The model key's registered hash identity. `hash_mismatch`: the
+    // request's differs, nothing was probed (SNAPSHOT_HASH_MISMATCH).
+    bool hash_mismatch{false};
+    std::string hash_algo;
+    uint32_t hash_block_size{0};
+    std::string none_hash;
 };
-YLT_REFL(SnapshotMatchResponse, m_tokens, snapshot_id, ns, epoch, checked);
+YLT_REFL(SnapshotMatchResponse, m_tokens, snapshot_id, ns, epoch, checked,
+         hash_mismatch, hash_algo, hash_block_size, none_hash);
 
 // A node as persisted (oplog, standby checkpoint): enough to rebuild the
 // table, refcounts and children counts. Nodes are exported parents first.
@@ -313,7 +355,7 @@ class SnapshotTable {
     // identical spec. Errors: INVALID_PARAMS (bad spec, or past
     // kMaxNamespacesPerModel / kMaxNamespaces), SNAPSHOT_REGISTRY_CONFLICT
     // (`ns` registered with other parameters, under any model key, or a
-    // hash_block_size other than the model key's other namespaces': the
+    // hash identity other than the model key's other namespaces': the
     // router hashes a prompt once per model key). Returns whether the
     // registry changed.
     static constexpr std::string_view kResumeState = "state";
@@ -328,11 +370,13 @@ class SnapshotTable {
 
     // The deepest resume position of a request of `num_tokens` tokens with
     // prompt block hashes `hashes` (raw bytes, or lowercase hex if
-    // `hashes_are_hex`) over every namespace of `model_key`; ties go to the
-    // earliest registration. Read-only. SNAPSHOT_MODEL_NOT_REGISTERED if
-    // `model_key` has no namespace.
+    // `hashes_are_hex`) over every namespace of `key.model_key`; ties go to
+    // the earliest registration. Read-only. SNAPSHOT_MODEL_NOT_REGISTERED if
+    // the model key has no namespace; INVALID_PARAMS for an incomplete key
+    // or a hash whose length is not the none_hash's; a response with
+    // `hash_mismatch` if the key's hash identity is not the registered one.
     tl::expected<SnapshotMatchResponse, ErrorCode> Match(
-        const std::string& model_key, const std::vector<std::string>& hashes,
+        const SnapshotMatchKey& key, const std::vector<std::string>& hashes,
         bool hashes_are_hex, uint64_t num_tokens) const;
     // vLLM's snapshot_matcher.max_snapshot_position: the last
     // max(1, lookahead) tokens are recomputed and only hashed tokens match.

@@ -86,7 +86,8 @@ const std::string& toString(ErrorCode errorCode) noexcept {
         {ErrorCode::SNAPSHOT_PARENT_NOT_FOUND, "SNAPSHOT_PARENT_NOT_FOUND"},
         {ErrorCode::SNAPSHOT_MODEL_NOT_REGISTERED,
          "SNAPSHOT_MODEL_NOT_REGISTERED"},
-        {ErrorCode::SNAPSHOT_REGISTRY_CONFLICT, "SNAPSHOT_REGISTRY_CONFLICT"}};
+        {ErrorCode::SNAPSHOT_REGISTRY_CONFLICT, "SNAPSHOT_REGISTRY_CONFLICT"},
+        {ErrorCode::SNAPSHOT_HASH_MISMATCH, "SNAPSHOT_HASH_MISMATCH"}};
 
     auto it = errorCodeMap.find(errorCode);
     static const std::string unknownError = "UNKNOWN_ERROR";

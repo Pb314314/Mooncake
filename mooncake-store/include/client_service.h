@@ -585,9 +585,9 @@ class Client {
         return master_client_.SnapshotRegistry(model_key);
     }
     tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotMatch(
-        const std::string& model_key,
+        const SnapshotMatchKey& key,
         const std::vector<std::string>& block_hashes, uint64_t num_tokens) {
-        return master_client_.SnapshotMatch(model_key, block_hashes,
+        return master_client_.SnapshotMatch(key, block_hashes,
                                             num_tokens);
     }
     tl::expected<SnapshotRemovedSinceResponse, ErrorCode> SnapshotRemovedSince(

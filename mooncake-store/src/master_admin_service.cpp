@@ -1431,10 +1431,14 @@ void MasterAdminServer::HandleRemoveAll(coro_http::coro_http_request& req,
 
 struct HttpSnapshotMatchRequest {
     std::string model_key;
+    std::string hash_algo;
+    uint32_t hash_block_size{0};
+    std::string none_hash;  // hex
     uint64_t num_tokens{0};
     std::vector<std::string> block_hashes;  // hex
 };
-YLT_REFL(HttpSnapshotMatchRequest, model_key, num_tokens, block_hashes);
+YLT_REFL(HttpSnapshotMatchRequest, model_key, hash_algo, hash_block_size,
+         none_hash, num_tokens, block_hashes);
 
 namespace {
 
@@ -1495,9 +1499,18 @@ void MasterAdminServer::HandleSnapshotMatch(
                            std::string("Invalid JSON body: ") + e.what());
         return;
     }
-    if (request.model_key.empty()) {
+    if (request.model_key.empty() || request.hash_algo.empty() ||
+        request.hash_block_size == 0 || request.none_hash.empty()) {
+        WriteErrorResponse(
+            resp, coro_http::status_type::bad_request,
+            ErrorCode::INVALID_PARAMS,
+            "model_key, hash_algo, hash_block_size and none_hash are required");
+        return;
+    }
+    if (!NormalizeHex(request.none_hash)) {
         WriteErrorResponse(resp, coro_http::status_type::bad_request,
-                           ErrorCode::INVALID_PARAMS, "model_key is required");
+                           ErrorCode::INVALID_PARAMS,
+                           "none_hash must be a hex string");
         return;
     }
     for (auto& hash : request.block_hashes) {
@@ -1509,15 +1522,49 @@ void MasterAdminServer::HandleSnapshotMatch(
         }
     }
     WithActiveService(resp, [&](auto service) {
-        auto result = service->SnapshotMatchHex(
-            request.model_key, request.block_hashes, request.num_tokens);
+        const SnapshotMatchKey key{.model_key = request.model_key,
+                                   .hash_algo = request.hash_algo,
+                                   .hash_block_size = request.hash_block_size,
+                                   .none_hash = request.none_hash};
+        auto result = service->SnapshotMatchHex(key, request.block_hashes,
+                                                request.num_tokens);
         if (!result) {
             WriteErrorResponse(
                 resp,
                 result.error() == ErrorCode::SNAPSHOT_MODEL_NOT_REGISTERED
                     ? coro_http::status_type::not_found
                     : ErrorCodeToHttpStatus(result.error()),
-                result.error());
+                result.error(),
+                result.error() == ErrorCode::INVALID_PARAMS
+                    ? "block hashes must be as long as none_hash"
+                    : "");
+            return;
+        }
+        auto append_identity = [&](std::string& json) {
+            json += "\"hash_algo\":";
+            AppendJsonString(json, result->hash_algo);
+            json += ",\"hash_block_size\":";
+            json += std::to_string(result->hash_block_size);
+            json += ",\"none_hash\":";
+            AppendJsonString(json, result->none_hash);
+        };
+        if (result->hash_mismatch) {
+            std::string json =
+                "{\"success\":false,\"error_code\":" +
+                std::to_string(toInt(ErrorCode::SNAPSHOT_HASH_MISMATCH)) +
+                ",\"error_message\":\"SNAPSHOT_HASH_MISMATCH\",\"status\":"
+                "\"hash_mismatch\",\"registered\":{";
+            append_identity(json);
+            json += "},\"request\":{\"hash_algo\":";
+            AppendJsonString(json, request.hash_algo);
+            json += ",\"hash_block_size\":" +
+                    std::to_string(request.hash_block_size) +
+                    ",\"none_hash\":";
+            AppendJsonString(json, request.none_hash);
+            json += "}}";
+            resp.add_header("Content-Type", "application/json; charset=utf-8");
+            resp.set_status_and_content(coro_http::status_type::conflict,
+                                        std::move(json));
             return;
         }
         std::string json;
@@ -1534,6 +1581,8 @@ void MasterAdminServer::HandleSnapshotMatch(
         json += std::to_string(result->checked);
         json += ",\"status\":";
         json += result->m_tokens > 0 ? "2" : "0";
+        json += ",";
+        append_identity(json);
         json += "}";
         resp.add_header("Content-Type", "application/json; charset=utf-8");
         resp.set_status_and_content(coro_http::status_type::ok,
@@ -1565,6 +1614,10 @@ void MasterAdminServer::HandleSnapshotRegistry(
             json += ",\"granularity\":" + std::to_string(spec.granularity);
             json += ",\"hash_block_size\":" +
                     std::to_string(spec.hash_block_size);
+            json += ",\"hash_algo\":";
+            AppendJsonString(json, spec.hash_algo);
+            json += ",\"none_hash\":";
+            AppendJsonString(json, spec.none_hash);
             json += ",\"lookahead\":" + std::to_string(spec.lookahead);
             json += ",\"resume\":";
             AppendJsonString(json, spec.resume);

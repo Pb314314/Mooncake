@@ -75,10 +75,23 @@ bool ValidSpecString(const std::string& s) {
     return !s.empty() && s.size() <= SnapshotTable::kMaxRegistryStringBytes;
 }
 
+bool ValidLowerHex(const std::string& s) {
+    return !s.empty() && s.size() % 2 == 0 &&
+           s.size() <= SnapshotTable::kMaxRegistryStringBytes &&
+           std::all_of(s.begin(), s.end(), [](char c) {
+               return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+           });
+}
+
+bool SameHashIdentity(const SnapshotNamespaceSpec& a,
+                      const SnapshotNamespaceSpec& b) {
+    return a.hash_block_size == b.hash_block_size &&
+           a.hash_algo == b.hash_algo && a.none_hash == b.none_hash;
+}
+
 bool SameParams(const SnapshotNamespaceSpec& a,
                 const SnapshotNamespaceSpec& b) {
-    return a.granularity == b.granularity &&
-           a.hash_block_size == b.hash_block_size &&
+    return a.granularity == b.granularity && SameHashIdentity(a, b) &&
            a.lookahead == b.lookahead && a.resume == b.resume;
 }
 
@@ -87,6 +100,7 @@ bool SameParams(const SnapshotNamespaceSpec& a,
 tl::expected<bool, ErrorCode> SnapshotTable::Register(
     const SnapshotNamespaceSpec& spec) {
     if (!ValidSpecString(spec.model_key) || !ValidSpecString(spec.ns) ||
+        !ValidSpecString(spec.hash_algo) || !ValidLowerHex(spec.none_hash) ||
         spec.granularity == 0 || spec.hash_block_size == 0 ||
         spec.granularity % spec.hash_block_size != 0 ||
         (spec.resume != kResumeState && spec.resume != kResumeKvPrefix)) {
@@ -105,7 +119,7 @@ tl::expected<bool, ErrorCode> SnapshotTable::Register(
     }
     auto& indices = registry_by_model_[spec.model_key];
     for (size_t i : indices) {
-        if (registry_[i].hash_block_size != spec.hash_block_size) {
+        if (!SameHashIdentity(registry_[i], spec)) {
             return tl::make_unexpected(ErrorCode::SNAPSHOT_REGISTRY_CONFLICT);
         }
     }
@@ -133,14 +147,37 @@ std::vector<SnapshotNamespaceSpec> SnapshotTable::Registry(
 }
 
 tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotTable::Match(
-    const std::string& model_key, const std::vector<std::string>& hashes,
+    const SnapshotMatchKey& key, const std::vector<std::string>& hashes,
     bool hashes_are_hex, uint64_t num_tokens) const {
-    auto it = registry_by_model_.find(model_key);
+    auto it = registry_by_model_.find(key.model_key);
     if (it == registry_by_model_.end()) {
         return tl::make_unexpected(ErrorCode::SNAPSHOT_MODEL_NOT_REGISTERED);
     }
+    if (key.hash_algo.empty() || key.hash_block_size == 0 ||
+        key.none_hash.empty()) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     SnapshotMatchResponse response;
     response.epoch = counters_.removed_log_epoch;
+    // One hash identity per model key (Register).
+    const SnapshotNamespaceSpec& registered = registry_[it->second.front()];
+    response.hash_algo = registered.hash_algo;
+    response.hash_block_size = registered.hash_block_size;
+    response.none_hash = registered.none_hash;
+    if (key.hash_algo != registered.hash_algo ||
+        key.hash_block_size != registered.hash_block_size ||
+        key.none_hash != registered.none_hash) {
+        response.hash_mismatch = true;
+        return response;
+    }
+    // Block hashes are as long as NONE_HASH; ids carry them whole.
+    const size_t hash_len = hashes_are_hex ? registered.none_hash.size()
+                                           : registered.none_hash.size() / 2;
+    for (const auto& hash : hashes) {
+        if (hash.size() != hash_len) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+    }
     std::string id;
     uint64_t best = 0;
     const SnapshotNamespaceSpec* best_spec = nullptr;
@@ -663,8 +700,10 @@ SnapshotStats SnapshotTable::Stats() const {
     stats.kv_bytes = kv_bytes_;
     stats.referenced_objects = objects_.size();
     stats.referenced_bytes = referenced_bytes_;
-    stats.registered_namespaces = registry_.size();
-    stats.aliases = alias_entries_;
+    SnapshotStatsExt ext;
+    ext.registered_namespaces = registry_.size();
+    ext.aliases = alias_entries_;
+    stats.ext = ext;
     return stats;
 }
 

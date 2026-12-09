@@ -447,6 +447,7 @@ enum class ErrorCode : int32_t {
     SNAPSHOT_PARENT_NOT_FOUND = -1800,  ///< Snapshot commit names no parent.
     SNAPSHOT_MODEL_NOT_REGISTERED = -1801,  ///< snapshot_match: unknown model.
     SNAPSHOT_REGISTRY_CONFLICT = -1802,  ///< Namespace registered differently.
+    SNAPSHOT_HASH_MISMATCH = -1803,  ///< snapshot_match: other hash identity.
 };
 
 int32_t toInt(ErrorCode errorCode) noexcept;

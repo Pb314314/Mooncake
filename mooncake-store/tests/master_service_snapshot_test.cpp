@@ -18,6 +18,7 @@
 
 DECLARE_double(snapshot_lru_capacity_ratio);
 DECLARE_uint64(snapshot_evict_chunk);
+DECLARE_uint64(snapshot_evict_hold_us);
 
 namespace mooncake::test {
 
@@ -30,6 +31,7 @@ class MasterServiceSnapshotTest : public MasterServiceTest {
     void TearDown() override {
         FLAGS_snapshot_lru_capacity_ratio = 0.0;
         FLAGS_snapshot_evict_chunk = 32;
+        FLAGS_snapshot_evict_hold_us = 500;
         MasterServiceTest::TearDown();
     }
 
@@ -112,7 +114,8 @@ class MasterServiceSnapshotTest : public MasterServiceTest {
         return pred();
     }
 
-    std::pair<double, double> EvictionRoundWaits(uint64_t chunk);
+    std::pair<double, double> EvictionRoundWaits(uint64_t chunk,
+                                                 uint64_t hold_us);
 
     UUID client_id_;
 };
@@ -742,6 +745,10 @@ std::string SnapId(const std::string& ns, const std::vector<std::string>& h,
     return ns + "/" + Hex(h[pos / hbs - 1]);
 }
 
+// Test hashes are 4 bytes (Hashes()), so is the engine's NONE_HASH here.
+constexpr const char* kAlgo = "sha256_cbor";
+constexpr const char* kNoneHash = "0a0b0c0d";
+
 SnapshotNamespaceSpec Spec(const std::string& model, const std::string& ns,
                            uint32_t granularity, uint32_t hbs,
                            uint32_t lookahead = 0,
@@ -750,8 +757,18 @@ SnapshotNamespaceSpec Spec(const std::string& model, const std::string& ns,
                                  .ns = ns,
                                  .granularity = granularity,
                                  .hash_block_size = hbs,
+                                 .hash_algo = kAlgo,
+                                 .none_hash = kNoneHash,
                                  .lookahead = lookahead,
                                  .resume = resume};
+}
+
+// A router's match key with the registered hash identity.
+SnapshotMatchKey Key(const std::string& model, uint32_t hbs = 16) {
+    return SnapshotMatchKey{.model_key = model,
+                            .hash_algo = kAlgo,
+                            .hash_block_size = hbs,
+                            .none_hash = kNoneHash};
 }
 
 }  // namespace
@@ -785,7 +802,7 @@ TEST_F(MasterServiceSnapshotTest, RegisterIsIdempotentAndRejectsConflicts) {
     EXPECT_EQ(registry[1], Spec("m", "nsC", 16, 16));
     EXPECT_EQ(service->SnapshotRegistry("").size(), 3u);
     EXPECT_TRUE(service->SnapshotRegistry("nope").empty());
-    EXPECT_EQ(service->GetSnapshotStats().registered_namespaces, 3u);
+    EXPECT_EQ(service->GetSnapshotStats().ext->registered_namespaces, 3u);
 }
 
 TEST_F(MasterServiceSnapshotTest, MatchBlockAlignedFindsDeepestWithState) {
@@ -798,7 +815,7 @@ TEST_F(MasterServiceSnapshotTest, MatchBlockAlignedFindsDeepestWithState) {
     ASSERT_TRUE(Commit(*service, SnapId("ns", h, 48, 16),
                        SnapId("ns", h, 16, 16), {"k32", "k48"}, {"s48"}));
 
-    auto r = service->SnapshotMatch("m", h, false, 129);
+    auto r = service->SnapshotMatch(Key("m"), h, false, 129);
     ASSERT_TRUE(r);
     EXPECT_EQ(r->m_tokens, 48u);
     EXPECT_EQ(r->snapshot_id, SnapId("ns", h, 48, 16));
@@ -806,27 +823,124 @@ TEST_F(MasterServiceSnapshotTest, MatchBlockAlignedFindsDeepestWithState) {
     EXPECT_EQ(r->checked, 6u);  // 128, 112, 96, 80, 64, 48
     EXPECT_EQ(r->epoch, service->SnapshotRemovedSince(0).epoch);
     // The last token is always recomputed: 48 tokens resume at most at 32.
-    r = service->SnapshotMatch("m", h, false, 48);
+    r = service->SnapshotMatch(Key("m"), h, false, 48);
     EXPECT_EQ(r->m_tokens, 16u);
     EXPECT_EQ(r->checked, 2u);
     // Hex hashes (HTTP) give the same answer.
     std::vector<std::string> hex;
     for (const auto& x : h) hex.push_back(Hex(x));
-    auto rh = service->SnapshotMatch("m", hex, true, 129);
+    auto rh = service->SnapshotMatch(Key("m"), hex, true, 129);
     EXPECT_EQ(rh->m_tokens, 48u);
     EXPECT_EQ(rh->snapshot_id, SnapId("ns", h, 48, 16));
     // Nothing hashed, nothing matched.
-    r = service->SnapshotMatch("m", {}, false, 100);
+    r = service->SnapshotMatch(Key("m"), {}, false, 100);
     EXPECT_EQ(r->m_tokens, 0u);
     EXPECT_EQ(r->checked, 0u);
     EXPECT_TRUE(r->snapshot_id.empty());
     // An unknown model key is an error, not a miss.
-    EXPECT_EQ(service->SnapshotMatch("other", h, false, 129).error(),
+    EXPECT_EQ(service->SnapshotMatch(Key("other"), h, false, 129).error(),
               ErrorCode::SNAPSHOT_MODEL_NOT_REGISTERED);
     const auto stats = service->GetSnapshotStats();
-    EXPECT_EQ(stats.matches, 4u);
-    EXPECT_EQ(stats.match_hits, 3u);
-    EXPECT_EQ(stats.match_ids, 6u + 2u + 6u);
+    EXPECT_EQ(stats.ext->matches, 4u);
+    EXPECT_EQ(stats.ext->match_hits, 3u);
+    EXPECT_EQ(stats.ext->match_ids, 6u + 2u + 6u);
+}
+
+TEST_F(MasterServiceSnapshotTest, RegisterPinsOneHashIdentityPerModelKey) {
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "nsA", 32, 16)));
+    auto other_algo = Spec("m", "nsB", 32, 16);
+    other_algo.hash_algo = "sha256";
+    auto other_seed = Spec("m", "nsB", 32, 16);
+    other_seed.none_hash = "0a0b0c0e";
+    for (const auto& spec : {other_algo, other_seed}) {
+        EXPECT_EQ(service->SnapshotRegister(spec).error(),
+                  ErrorCode::SNAPSHOT_REGISTRY_CONFLICT);
+    }
+    // Another model key may use another identity.
+    other_algo.model_key = "m2";
+    EXPECT_TRUE(service->SnapshotRegister(other_algo));
+    for (const char* none_hash : {"", "0A0B", "abc", "zz"}) {
+        auto bad = Spec("m3", "nsC", 16, 16);
+        bad.none_hash = none_hash;
+        EXPECT_EQ(service->SnapshotRegister(bad).error(),
+                  ErrorCode::INVALID_PARAMS)
+            << none_hash;
+    }
+    auto no_algo = Spec("m3", "nsC", 16, 16);
+    no_algo.hash_algo = "";
+    EXPECT_EQ(service->SnapshotRegister(no_algo).error(),
+              ErrorCode::INVALID_PARAMS);
+}
+
+TEST_F(MasterServiceSnapshotTest, MatchWithAnotherHashIdentityIsExplicit) {
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "ns", 16, 16)));
+    const auto h = Hashes(4);
+    PutAll(*service, {"k", "s"}, kSmall);
+    ASSERT_TRUE(Commit(*service, SnapId("ns", h, 32, 16), "", {"k"}, {"s"}));
+    ASSERT_EQ(service->SnapshotMatch(Key("m"), h, false, 100)->m_tokens, 32u);
+
+    auto algo = Key("m");
+    algo.hash_algo = "sha256";
+    auto block = Key("m", 32);
+    auto seed = Key("m");
+    seed.none_hash = "0a0b0c0e";
+    for (const auto& key : {algo, block, seed}) {
+        auto r = service->SnapshotMatch(key, h, false, 100);
+        ASSERT_TRUE(r);
+        EXPECT_TRUE(r->hash_mismatch);
+        EXPECT_EQ(r->m_tokens, 0u);
+        EXPECT_EQ(r->checked, 0u);
+        // The registered identity, to debug the router.
+        EXPECT_EQ(r->hash_algo, kAlgo);
+        EXPECT_EQ(r->hash_block_size, 16u);
+        EXPECT_EQ(r->none_hash, kNoneHash);
+    }
+    auto ok = service->SnapshotMatch(Key("m"), h, false, 100);
+    EXPECT_FALSE(ok->hash_mismatch);
+    EXPECT_EQ(ok->hash_algo, kAlgo);
+    // Hashes are as long as NONE_HASH (truncated or hex-as-bytes: error).
+    auto short_h = h;
+    short_h[1].pop_back();
+    EXPECT_EQ(service->SnapshotMatch(Key("m"), short_h, false, 100).error(),
+              ErrorCode::INVALID_PARAMS);
+    std::vector<std::string> hex;
+    for (const auto& x : h) hex.push_back(Hex(x));
+    EXPECT_EQ(service->SnapshotMatch(Key("m"), hex, false, 100).error(),
+              ErrorCode::INVALID_PARAMS);
+    // An incomplete key is an error too.
+    auto incomplete = Key("m");
+    incomplete.none_hash.clear();
+    EXPECT_EQ(service->SnapshotMatch(incomplete, h, false, 100).error(),
+              ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(service->GetSnapshotStats().ext->match_hash_mismatches, 3u);
+}
+
+TEST_F(MasterServiceSnapshotTest, MatchBuildsIdsFromWholeSha256Hashes) {
+    // 32-byte hashes (sha256 / sha256_cbor): the id carries all 64 hex
+    // digits, as the connector's.
+    auto service = MakeService();
+    auto spec = Spec("m", "ns", 16, 16);
+    spec.none_hash.clear();
+    std::vector<std::string> h;
+    for (int i = 0; i < 3; ++i) {
+        std::string x;
+        for (int b = 0; b < 32; ++b) x.push_back(static_cast<char>(i * 32 + b));
+        h.push_back(x);
+    }
+    for (int b = 0; b < 32; ++b) spec.none_hash += "ee";
+    ASSERT_TRUE(service->SnapshotRegister(spec));
+    PutAll(*service, {"k", "s"}, kSmall);
+    const std::string id = "ns/" + Hex(h[1]);
+    ASSERT_EQ(id.size(), 3u + 64u);
+    ASSERT_TRUE(Commit(*service, id, "", {"k"}, {"s"}));
+    auto key = Key("m");
+    key.none_hash = spec.none_hash;
+    auto r = service->SnapshotMatch(key, h, false, 49);
+    ASSERT_TRUE(r);
+    EXPECT_EQ(r->m_tokens, 32u);
+    EXPECT_EQ(r->snapshot_id, id);
 }
 
 TEST_F(MasterServiceSnapshotTest, MatchPmuGranularityAndLookahead) {
@@ -845,7 +959,7 @@ TEST_F(MasterServiceSnapshotTest, MatchPmuGranularityAndLookahead) {
          std::vector<std::pair<uint64_t, uint64_t>>{
              {36, 32}, {35, 32}, {34, 24}, {27, 24}, {26, 8}, {11, 8},
              {10, 0}, {1000, 32}}) {
-        auto r = service->SnapshotMatch("m", h, false, num_tokens);
+        auto r = service->SnapshotMatch(Key("m", 4), h, false, num_tokens);
         ASSERT_TRUE(r);
         EXPECT_EQ(r->m_tokens, expected) << num_tokens;
         if (expected > 0) {
@@ -853,7 +967,7 @@ TEST_F(MasterServiceSnapshotTest, MatchPmuGranularityAndLookahead) {
         }
     }
     // 1000 tokens: hashes cover 40, so the deepest probe is 40.
-    EXPECT_EQ(service->SnapshotMatch("m", h, false, 1000)->checked, 2u);
+    EXPECT_EQ(service->SnapshotMatch(Key("m", 4), h, false, 1000)->checked, 2u);
     EXPECT_EQ(SnapshotTable::MaxResumePosition(36, 40, 8, 3), 32u);
     EXPECT_EQ(SnapshotTable::MaxResumePosition(36, 40, 8, 0), 32u);
     EXPECT_EQ(SnapshotTable::MaxResumePosition(33, 40, 8, 0), 32u);
@@ -876,8 +990,8 @@ TEST_F(MasterServiceSnapshotTest, MatchFallsBackPastInteriorWithoutState) {
     // The interior node at 32 loses its state, stays as KV for 48.
     EXPECT_EQ(service->SnapshotRemove({SnapId("ns", h, 32, 16)}),
               std::vector<int>({0}));
-    EXPECT_EQ(service->SnapshotMatch("m", h, false, 100)->m_tokens, 48u);
-    auto r = service->SnapshotMatch("m", other, false, 100);
+    EXPECT_EQ(service->SnapshotMatch(Key("m"), h, false, 100)->m_tokens, 48u);
+    auto r = service->SnapshotMatch(Key("m"), other, false, 100);
     EXPECT_EQ(r->m_tokens, 16u);
     EXPECT_EQ(r->snapshot_id, SnapId("ns", h, 16, 16));
     EXPECT_EQ(r->checked, 6u);  // 96 .. 16
@@ -897,7 +1011,7 @@ TEST_F(MasterServiceSnapshotTest, MatchIsReadOnly) {
     ASSERT_EQ(service->ExportSnapshotTable().lru, lru_before);
     const auto lookups = service->GetSnapshotStats().lookups;
     for (int i = 0; i < 3; ++i) {
-        EXPECT_EQ(service->SnapshotMatch("m", a, false, 17)->m_tokens, 16u);
+        EXPECT_EQ(service->SnapshotMatch(Key("m"), a, false, 17)->m_tokens, 16u);
     }
     EXPECT_EQ(service->ExportSnapshotTable().lru, lru_before);
     EXPECT_EQ(service->GetSnapshotStats().lookups, lookups);
@@ -919,7 +1033,7 @@ TEST_F(MasterServiceSnapshotTest, MatchTakesDeepestAcrossNamespaces) {
                        {"sa32"}));
     ASSERT_TRUE(Commit(*service, SnapId("tp4", h, 48, 16), "", {"b48"},
                        {"sb48"}));
-    auto r = service->SnapshotMatch("m", h, false, 100);
+    auto r = service->SnapshotMatch(Key("m"), h, false, 100);
     EXPECT_EQ(r->m_tokens, 48u);
     EXPECT_EQ(r->ns, "tp4");
     EXPECT_EQ(r->snapshot_id, SnapId("tp4", h, 48, 16));
@@ -928,7 +1042,7 @@ TEST_F(MasterServiceSnapshotTest, MatchTakesDeepestAcrossNamespaces) {
     ASSERT_TRUE(Commit(*service, SnapId("tp4", h, 64, 16),
                        SnapId("tp4", h, 48, 16), {"b64"}, {"sb64"}));
     // A tie goes to the earlier registration.
-    r = service->SnapshotMatch("m", h, false, 100);
+    r = service->SnapshotMatch(Key("m"), h, false, 100);
     EXPECT_EQ(r->m_tokens, 64u);
     EXPECT_EQ(r->ns, "tp2");
     // tp2 probes 96, 64; tp4 only what could beat 64: 96, 80.
@@ -952,16 +1066,16 @@ TEST_F(MasterServiceSnapshotTest, KvPrefixResolvesThroughAliases) {
     ASSERT_TRUE(service->SnapshotCommit(a, "", {"k16", "k32", "k48", "k64"},
                                         {}, "", TenantId::Default(),
                                         {id(h, 16), id(h, 32), id(h, 48)}));
-    EXPECT_EQ(service->GetSnapshotStats().aliases, 3u);
-    auto r = service->SnapshotMatch("m", h, false, 1000);
+    EXPECT_EQ(service->GetSnapshotStats().ext->aliases, 3u);
+    auto r = service->SnapshotMatch(Key("m"), h, false, 1000);
     EXPECT_EQ(r->m_tokens, 64u);
     EXPECT_EQ(r->snapshot_id, a);
     EXPECT_LE(r->checked, 4u);  // binary search over 10 positions
-    r = service->SnapshotMatch("m", other, false, 1000);
+    r = service->SnapshotMatch(Key("m"), other, false, 1000);
     EXPECT_EQ(r->m_tokens, 32u);
     EXPECT_EQ(r->snapshot_id, id(h, 32));
     // A short request: everything below 40 - 1.
-    EXPECT_EQ(service->SnapshotMatch("m", h, false, 40)->m_tokens, 32u);
+    EXPECT_EQ(service->SnapshotMatch(Key("m"), h, false, 40)->m_tokens, 32u);
     // The old lookup sees an alias as its node.
     EXPECT_EQ(service->SnapshotLookup({id(other, 48), id(h, 32)}),
               std::vector<int>({0, 2}));
@@ -972,23 +1086,23 @@ TEST_F(MasterServiceSnapshotTest, KvPrefixResolvesThroughAliases) {
                                         {}, "", TenantId::Default(),
                                         {id(other, 48), id(other, 64)}));
     EXPECT_EQ(service->SnapshotGet(b)->parent, a);
-    EXPECT_EQ(service->SnapshotMatch("m", other, false, 1000)->m_tokens, 80u);
+    EXPECT_EQ(service->SnapshotMatch(Key("m"), other, false, 1000)->m_tokens, 80u);
     // C extends A; A then loses its "state" (it has none): still a resume
     // point, its KV is held for C.
     ASSERT_TRUE(service->SnapshotCommit(id(h, 96), a, {"k80", "k96"}, {}, "",
                                         TenantId::Default(), {id(h, 80)}));
     EXPECT_EQ(service->SnapshotRemove({a}), std::vector<int>({0}));
     EXPECT_FALSE(service->SnapshotGet(a)->has_state);
-    EXPECT_EQ(service->SnapshotMatch("m", h, false, 1000)->m_tokens, 96u);
-    EXPECT_EQ(service->SnapshotMatch("m", h, false, 70)->m_tokens, 64u);
+    EXPECT_EQ(service->SnapshotMatch(Key("m"), h, false, 1000)->m_tokens, 96u);
+    EXPECT_EQ(service->SnapshotMatch(Key("m"), h, false, 70)->m_tokens, 64u);
     // Freeing B drops its aliases; the shared part still resolves to A.
     EXPECT_EQ(service->SnapshotRemove({b}), std::vector<int>({0}));
-    r = service->SnapshotMatch("m", other, false, 1000);
+    r = service->SnapshotMatch(Key("m"), other, false, 1000);
     EXPECT_EQ(r->m_tokens, 32u);
     // Freeing C cascades to the state-less A: nothing left.
     EXPECT_EQ(service->SnapshotRemove({id(h, 96)}), std::vector<int>({0}));
-    EXPECT_EQ(service->SnapshotMatch("m", h, false, 1000)->m_tokens, 0u);
-    EXPECT_EQ(service->GetSnapshotStats().aliases, 0u);
+    EXPECT_EQ(service->SnapshotMatch(Key("m"), h, false, 1000)->m_tokens, 0u);
+    EXPECT_EQ(service->GetSnapshotStats().ext->aliases, 0u);
     EXPECT_EQ(service->GetSnapshotStats().nodes, 0u);
 }
 
@@ -1000,15 +1114,16 @@ TEST_F(MasterServiceSnapshotTest, StateNamespacesIgnoreAliases) {
     ASSERT_TRUE(service->SnapshotCommit(SnapId("ns", h, 48, 16), "", {"k"},
                                         {"s"}, "", TenantId::Default(),
                                         {SnapId("ns", h, 32, 16)}));
-    EXPECT_EQ(service->SnapshotMatch("m", h, false, 40)->m_tokens, 0u);
-    EXPECT_EQ(service->SnapshotMatch("m", h, false, 49)->m_tokens, 48u);
+    EXPECT_EQ(service->SnapshotMatch(Key("m"), h, false, 40)->m_tokens, 0u);
+    EXPECT_EQ(service->SnapshotMatch(Key("m"), h, false, 49)->m_tokens, 48u);
 }
 
 // One eviction round over 6000 nodes under `chunk`; returns the round's
 // duration and the longest match a concurrent reader saw during it.
 std::pair<double, double> MasterServiceSnapshotTest::EvictionRoundWaits(
-    uint64_t chunk) {
+    uint64_t chunk, uint64_t hold_us) {
     FLAGS_snapshot_evict_chunk = chunk;
+    FLAGS_snapshot_evict_hold_us = hold_us;
     auto service = MakeService(/*lease_ttl_ms=*/0, /*high_watermark=*/0.95,
                                /*eviction_ratio=*/0.9);
     EXPECT_TRUE(service->SnapshotRegister(Spec("m", "ns", 16, 16)));
@@ -1017,7 +1132,7 @@ std::pair<double, double> MasterServiceSnapshotTest::EvictionRoundWaits(
     std::vector<std::vector<std::string>> hashes;
     for (int i = 0; i < kNodes; ++i) {
         hashes.push_back({std::string{'n', static_cast<char>(i & 0xff),
-                                      static_cast<char>(i >> 8)}});
+                                      static_cast<char>(i >> 8), '\x00'}});
         const std::string k = "k" + std::to_string(i);
         const std::string s = "s" + std::to_string(i);
         if (!Put(*service, k, kObject) || !Put(*service, s, kObject) ||
@@ -1036,7 +1151,7 @@ std::pair<double, double> MasterServiceSnapshotTest::EvictionRoundWaits(
             // Counted if it started during the round (it may end after).
             const bool during = evicting.load();
             const auto start = std::chrono::steady_clock::now();
-            auto r = service->SnapshotMatch("m", probe, false, 17);
+            auto r = service->SnapshotMatch(Key("m"), probe, false, 17);
             const double ms = std::chrono::duration<double, std::milli>(
                                   std::chrono::steady_clock::now() - start)
                                   .count();
@@ -1061,7 +1176,16 @@ std::pair<double, double> MasterServiceSnapshotTest::EvictionRoundWaits(
     EXPECT_FALSE(waits_ms.empty());
     if (waits_ms.empty()) return {round_ms, 0.0};
     const double max_wait = *std::max_element(waits_ms.begin(), waits_ms.end());
-    LOG(INFO) << "eviction chunk=" << chunk << " round_ms=" << round_ms
+    const auto ext = *stats.ext;
+    if (chunk != 0 || hold_us != 0) {
+        EXPECT_GT(ext.evict_chunks, 1u);
+    } else {
+        EXPECT_EQ(ext.evict_chunks, 1u);
+    }
+    LOG(INFO) << "eviction chunk=" << chunk << " hold_us=" << hold_us
+              << " chunks=" << ext.evict_chunks
+              << " max_hold_us=" << ext.evict_max_hold_us
+              << " round_ms=" << round_ms
               << " evicted=" << stats.evict_leaf
               << " matches_during_round=" << waits_ms.size()
               << " max_match_ms=" << max_wait;
@@ -1070,14 +1194,20 @@ std::pair<double, double> MasterServiceSnapshotTest::EvictionRoundWaits(
 
 TEST_F(MasterServiceSnapshotTest, EvictionRoundDoesNotBlockMatches) {
     // In chunks, a match waits for at most a chunk, not the round.
-    auto [round_ms, max_wait] = EvictionRoundWaits(/*chunk=*/32);
+    auto [round_ms, max_wait] = EvictionRoundWaits(/*chunk=*/32, 500);
     EXPECT_LT(max_wait, round_ms / 4) << "round_ms=" << round_ms;
     EXPECT_GT(round_ms, 5.0);
 }
 
+TEST_F(MasterServiceSnapshotTest, EvictionHoldIsBoundedByTime) {
+    // Without a count bound the time bound alone splits the round.
+    auto [round_ms, max_wait] = EvictionRoundWaits(/*chunk=*/0, 200);
+    EXPECT_LT(max_wait, round_ms / 4) << "round_ms=" << round_ms;
+}
+
 TEST_F(MasterServiceSnapshotTest, UnchunkedEvictionRoundBlocksMatches) {
     // Control: one lock hold for the whole round makes a match wait it out.
-    auto [round_ms, max_wait] = EvictionRoundWaits(/*chunk=*/0);
+    auto [round_ms, max_wait] = EvictionRoundWaits(/*chunk=*/0, 0);
     EXPECT_GT(max_wait, round_ms / 2) << "round_ms=" << round_ms;
 }
 

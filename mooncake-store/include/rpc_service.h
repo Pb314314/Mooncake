@@ -93,11 +93,11 @@ class WrappedMasterService {
     SnapshotRegistry(const std::string& model_key);
     // `block_hashes`: raw prompt block hash bytes, in prefix order.
     tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotMatch(
-        const std::string& model_key,
+        const SnapshotMatchKey& key,
         const std::vector<std::string>& block_hashes, uint64_t num_tokens);
     // The same with lowercase hex hashes (HTTP admin server; not an RPC).
     tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotMatchHex(
-        const std::string& model_key,
+        const SnapshotMatchKey& key,
         const std::vector<std::string>& block_hashes_hex, uint64_t num_tokens);
     tl::expected<std::vector<int>, ErrorCode> SnapshotRemove(
         const std::vector<std::string>& ids);

@@ -542,12 +542,16 @@ TEST_F(MasterServiceSnapshotHATest, RegistryAndAliasesSurviveFailover) {
                                        .ns = "hy",
                                        .granularity = 32,
                                        .hash_block_size = 16,
+                                       .hash_algo = "sha256_cbor",
+                                       .none_hash = "abcd",
                                        .lookahead = 0,
                                        .resume = "state"};
     const SnapshotNamespaceSpec dense{.model_key = "m",
                                       .ns = "kv",
                                       .granularity = 16,
                                       .hash_block_size = 16,
+                                      .hash_algo = "sha256_cbor",
+                                      .none_hash = "abcd",
                                       .lookahead = 2,
                                       .resume = "kv_prefix"};
     ASSERT_EQ(primary->SnapshotRegister(hybrid), true);
@@ -555,6 +559,10 @@ TEST_F(MasterServiceSnapshotHATest, RegistryAndAliasesSurviveFailover) {
     ASSERT_EQ(primary->SnapshotRegister(dense), false);  // not logged again
     Put(*primary, {"a", "b", "c", "s"});
     const std::vector<std::string> h{"h0", "h1", "h2", "h3"};
+    const SnapshotMatchKey key{.model_key = "m",
+                               .hash_algo = "sha256_cbor",
+                               .hash_block_size = 16,
+                               .none_hash = "abcd"};
     auto id = [&](const std::string& ns, int pos) {
         std::string hex;
         for (unsigned char c : h[pos / 16 - 1]) {
@@ -568,7 +576,7 @@ TEST_F(MasterServiceSnapshotHATest, RegistryAndAliasesSurviveFailover) {
                                         "", TenantId::Default(),
                                         {id("kv", 16), id("kv", 32)}));
     ASSERT_TRUE(Commit(*primary, id("hy", 32), "", {"a", "b"}, {"s"}));
-    const auto expected_match = primary->SnapshotMatch("m", h, false, 100);
+    const auto expected_match = primary->SnapshotMatch(key, h, false, 100);
     ASSERT_TRUE(expected_match);
     EXPECT_EQ(expected_match->m_tokens, 48u);
     const auto expected = primary->ExportSnapshotTable();
@@ -598,13 +606,13 @@ TEST_F(MasterServiceSnapshotHATest, RegistryAndAliasesSurviveFailover) {
     auto promoted = Promote(std::move(standby));
     EXPECT_EQ(promoted->SnapshotRegistry("m"),
               std::vector<SnapshotNamespaceSpec>({hybrid, dense}));
-    auto match = promoted->SnapshotMatch("m", h, false, 100);
+    auto match = promoted->SnapshotMatch(key, h, false, 100);
     ASSERT_TRUE(match);
     EXPECT_EQ(match->m_tokens, 48u);
     EXPECT_EQ(match->snapshot_id, expected_match->snapshot_id);
     // A new master instance: another epoch.
     EXPECT_NE(match->epoch, expected_match->epoch);
-    EXPECT_EQ(promoted->SnapshotMatch("m", h, false, 35)->snapshot_id,
+    EXPECT_EQ(promoted->SnapshotMatch(key, h, false, 35)->snapshot_id,
               id("hy", 32));
     EXPECT_EQ(promoted->SnapshotLookup({id("kv", 16)}), std::vector<int>({2}));
 }

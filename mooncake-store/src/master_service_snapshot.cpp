@@ -20,7 +20,11 @@ DEFINE_double(snapshot_lru_capacity_ratio, 0.0,
 DEFINE_uint64(snapshot_evict_chunk, 32,
               "Snapshot LRU eviction drops at most this many nodes per hold "
               "of the snapshot lock, then lets waiting RPCs (matches, "
-              "lookups, commits) in; 0 holds it for the whole round.");
+              "lookups, commits) in; 0: no count bound.");
+DEFINE_uint64(snapshot_evict_hold_us, 500,
+              "Snapshot LRU eviction holds the snapshot lock at most about "
+              "this long (plus one node) per chunk; 0: no time bound. With "
+              "both bounds 0 a round holds it throughout.");
 
 namespace mooncake {
 
@@ -437,15 +441,18 @@ std::vector<SnapshotNamespaceSpec> MasterService::SnapshotRegistry(
 }
 
 tl::expected<SnapshotMatchResponse, ErrorCode> MasterService::SnapshotMatch(
-    const std::string& model_key, const std::vector<std::string>& hashes,
+    const SnapshotMatchKey& key, const std::vector<std::string>& hashes,
     bool hashes_are_hex, uint64_t num_tokens) {
     tl::expected<SnapshotMatchResponse, ErrorCode> result;
     {
         std::shared_lock<std::shared_mutex> lock(snapshot_mutex_);
-        result = snapshot_table_.Match(model_key, hashes, hashes_are_hex,
+        result = snapshot_table_.Match(key, hashes, hashes_are_hex,
                                        num_tokens);
     }
-    if (result) {
+    if (result && result->hash_mismatch) {
+        snapshot_match_hash_mismatches_.fetch_add(1,
+                                                  std::memory_order_relaxed);
+    } else if (result) {
         snapshot_matches_.fetch_add(1, std::memory_order_relaxed);
         snapshot_match_ids_.fetch_add(result->checked,
                                       std::memory_order_relaxed);
@@ -485,9 +492,15 @@ SnapshotStats MasterService::GetSnapshotStats() {
     SnapshotStats stats = snapshot_table_.Stats();
     stats.object_evict_bytes =
         object_evict_bytes_.load(std::memory_order_relaxed);
-    stats.matches = snapshot_matches_.load(std::memory_order_relaxed);
-    stats.match_ids = snapshot_match_ids_.load(std::memory_order_relaxed);
-    stats.match_hits = snapshot_match_hits_.load(std::memory_order_relaxed);
+    SnapshotStatsExt ext = stats.ext.value_or(SnapshotStatsExt{});
+    ext.matches = snapshot_matches_.load(std::memory_order_relaxed);
+    ext.match_ids = snapshot_match_ids_.load(std::memory_order_relaxed);
+    ext.match_hits = snapshot_match_hits_.load(std::memory_order_relaxed);
+    ext.match_hash_mismatches =
+        snapshot_match_hash_mismatches_.load(std::memory_order_relaxed);
+    ext.evict_chunks = snapshot_evict_chunks_;
+    ext.evict_max_hold_us = snapshot_evict_max_hold_us_;
+    stats.ext = ext;
     return stats;
 }
 
@@ -600,17 +613,27 @@ void MasterService::SnapshotLruEvict(bool allocation_pressure,
     const uint64_t chunk_flag = FLAGS_snapshot_evict_chunk;
     const size_t chunk = chunk_flag == 0 ? std::numeric_limits<size_t>::max()
                                          : static_cast<size_t>(chunk_flag);
+    const auto hold_budget =
+        std::chrono::microseconds(FLAGS_snapshot_evict_hold_us);
     uint64_t freed = 0;
     size_t state_only = 0;
     size_t leaves = 0;
     for (;;) {
         auto& counters = snapshot_table_.Counters();
+        const auto chunk_start = std::chrono::steady_clock::now();
         size_t taken = 0;
-        while (taken < chunk &&
-               snapshot_table_.NodesWithState() > 0 &&
+        bool more = false;
+        while (snapshot_table_.NodesWithState() > 0 &&
                (static_cast<double>(freed) < to_free ||
                 static_cast<double>(snapshot_table_.ReferencedBytes()) >
                     referenced_limit)) {
+            if (taken >= chunk ||
+                (taken > 0 && hold_budget.count() > 0 &&
+                 std::chrono::steady_clock::now() - chunk_start >=
+                     hold_budget)) {
+                more = true;
+                break;
+            }
             const std::string id = *snapshot_table_.LruVictim();
             const bool leaf = snapshot_table_.Find(id)->children.empty();
             SnapshotTable::Effects effects;
@@ -630,7 +653,16 @@ void MasterService::SnapshotLruEvict(bool allocation_pressure,
                 ++counters.evict_state_only;
             }
         }
-        if (taken < chunk) break;
+        if (taken > 0) {
+            const uint64_t hold_us =
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - chunk_start)
+                    .count();
+            ++snapshot_evict_chunks_;
+            snapshot_evict_max_hold_us_ =
+                std::max(snapshot_evict_max_hold_us_, hold_us);
+        }
+        if (!more) break;
         // The lock is not fair: sleep (not just yield) so that waiting RPC
         // threads get it before the next chunk.
         lock.unlock();

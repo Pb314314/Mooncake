@@ -269,17 +269,17 @@ WrappedMasterService::SnapshotRegistry(const std::string& model_key) {
 
 tl::expected<SnapshotMatchResponse, ErrorCode>
 WrappedMasterService::SnapshotMatch(
-    const std::string& model_key, const std::vector<std::string>& block_hashes,
+    const SnapshotMatchKey& key, const std::vector<std::string>& block_hashes,
     uint64_t num_tokens) {
-    return master_service_.SnapshotMatch(model_key, block_hashes,
+    return master_service_.SnapshotMatch(key, block_hashes,
                                          /*hashes_are_hex=*/false, num_tokens);
 }
 
 tl::expected<SnapshotMatchResponse, ErrorCode>
 WrappedMasterService::SnapshotMatchHex(
-    const std::string& model_key,
+    const SnapshotMatchKey& key,
     const std::vector<std::string>& block_hashes_hex, uint64_t num_tokens) {
-    return master_service_.SnapshotMatch(model_key, block_hashes_hex,
+    return master_service_.SnapshotMatch(key, block_hashes_hex,
                                          /*hashes_are_hex=*/true, num_tokens);
 }
 
