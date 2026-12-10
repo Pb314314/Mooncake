@@ -164,8 +164,8 @@ struct ObjectMetadata {
     // PutEnd time (ms) of an uncommitted object under a registered snapshot
     // key prefix; 0 = not pending. Soft state.
     int64_t snapshot_pending_since_ms{0};
-    // The table released it while it could not be removed (leased, or a
-    // replica awaiting its segment): left to ordinary eviction. Soft state.
+    // The table released it but it is still in use (leased, a replica
+    // awaiting its segment, or an HA REMOVE not durable yet). Soft state.
     bool snapshot_released{false};
     bool memory_cache_total_accounted{false};
     bool disk_cache_total_accounted{false};

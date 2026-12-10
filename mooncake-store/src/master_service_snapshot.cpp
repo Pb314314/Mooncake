@@ -135,18 +135,18 @@ uint64_t MasterService::ReleaseSnapshotRefs(
         freed += metadata.TotalLength();
         // An object still leased or pinned is left to ordinary eviction.
         if (metadata.IsHardPinned()) continue;
-        if (!CheckRemovable(metadata, accessor.GetState(), false, now)) {
+        // Not removable yet, or (HA) removed once the REMOVE is durable:
+        // the bytes stay in use until the object is erased.
+        if (!CheckRemovable(metadata, accessor.GetState(), false, now) ||
+            (enable_ha_ && enable_oplog_ &&
+             MarkRemovedAndPersist(tenant_id, key, metadata))) {
             if (!metadata.snapshot_released) {
                 metadata.snapshot_released = true;
                 snapshot_released_bytes_ += metadata.TotalLength();
             }
             continue;
         }
-        if (enable_ha_ && enable_oplog_) {
-            (void)MarkRemovedAndPersist(tenant_id, key, metadata);
-        } else {
-            accessor.Erase();
-        }
+        if (!enable_ha_ || !enable_oplog_) accessor.Erase();
     }
     return freed;
 }
@@ -487,9 +487,9 @@ uint64_t MasterService::SnapshotLruEvict(bool allocation_pressure,
     const StorageUsage usage = segment_manager_.GetMemoryUsage();
     const double capacity = static_cast<double>(usage.capacity_bytes);
     const double referenced = static_cast<double>(snapshot_referenced_bytes_);
-    // Released by earlier rounds but not removable yet (leased, or after a
-    // promotion awaiting their segment): ordinary eviction takes them once
-    // it can, so they are not wanted from the table again.
+    // Released by earlier rounds but still in use (leased, awaiting their
+    // segment after a promotion, or an HA REMOVE not durable yet): they go
+    // without the table's help, so they are not wanted from it again.
     const double released = static_cast<double>(snapshot_released_bytes_);
     const double target =
         std::max(0.0, eviction_high_watermark_ratio_ - eviction_ratio_) *

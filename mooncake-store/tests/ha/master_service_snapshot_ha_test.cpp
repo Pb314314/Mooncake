@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -50,6 +51,9 @@ class FakeKvBackend : public HaKvBackend {
     }
     bool SupportsTxn() const override { return true; }
     ErrorCode Txn(const KvTxn& txn) override {
+        while (hold.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
         std::lock_guard<std::mutex> lock(mu_);
         for (const auto& compare : txn.compares) {
             auto it = kvs_.find(compare.key);
@@ -63,6 +67,9 @@ class FakeKvBackend : public HaKvBackend {
         for (const auto& put : txn.puts) kvs_[put.key] = put.value;
         return ErrorCode::OK;
     }
+
+    // While set, OpLog batches do not become durable.
+    std::atomic<bool> hold{false};
 
    private:
     std::mutex mu_;
@@ -88,11 +95,15 @@ class MasterServiceSnapshotHATest : public MasterServiceTest {
     const std::string kSegment = "snap_ha_segment";
 
     // Eviction rounds under allocation pressure take one victim.
-    std::unique_ptr<MasterService> MakePrimary(const std::string& cluster_id) {
+    std::unique_ptr<MasterService> MakePrimary(
+        const std::string& cluster_id, double eviction_ratio = 1e-9,
+        double high_watermark = DEFAULT_EVICTION_HIGH_WATERMARK_RATIO) {
         auto service =
             std::make_unique<MasterService>(MasterServiceConfig::builder()
                                                 .set_default_kv_lease_ttl(0)
-                                                .set_eviction_ratio(1e-9)
+                                                .set_eviction_ratio(eviction_ratio)
+                                                .set_eviction_high_watermark_ratio(
+                                                    high_watermark)
                                                 .set_enable_ha(true)
                                                 .set_enable_oplog(true)
                                                 .set_cluster_id(cluster_id)
@@ -264,6 +275,44 @@ TEST_F(MasterServiceSnapshotHATest, FailoverDropsNodesWithMissingObjects) {
               ErrorCode::OBJECT_HAS_LEASE);
     // Objects of dropped nodes are ordinary objects again.
     EXPECT_TRUE(promoted->Remove("c", TenantId::Default(), true).has_value());
+}
+
+TEST_F(MasterServiceSnapshotHATest, EvictionWaitsForDurableRemoves) {
+    // An HA release frees memory only once its REMOVE is durable; rounds
+    // before that must not evict more nodes for the same excess.
+    const std::string cluster = "snap_ha_inflight";
+    auto primary = MakePrimary(cluster, /*eviction_ratio=*/0.1,
+                               /*high_watermark=*/0.5);
+    ASSERT_TRUE(primary->SnapshotRegister({.model_key = "m",
+                                           .ns = "st",
+                                           .granularity = 32,
+                                           .hash_block_size = 16,
+                                           .hash_algo = "sha256_cbor",
+                                           .none_hash = kNoneHash,
+                                           .resume = "state",
+                                           .key_prefixes = {"eng@"}}));
+    constexpr int kNodes = 12;
+    for (int i = 0; i < kNodes; ++i) {  // pending: kept from eviction
+        ReplicateConfig config;
+        config.replica_num = 1;
+        const std::string key = "eng@" + std::to_string(i);
+        ASSERT_TRUE(primary->PutStart(client_id_, key, TenantId::Default(),
+                                      kDefaultSegmentSize / 16, config));
+        ASSERT_TRUE(primary->PutEnd(client_id_, key, TenantId::Default(),
+                                    ReplicaType::MEMORY));
+    }
+    backend_->hold = true;
+    for (int i = 0; i < kNodes; ++i) {
+        ASSERT_TRUE(primary->SnapshotCommit(
+            {.id = "n" + std::to_string(i), .keys = {"eng@" + std::to_string(i)}},
+            TenantId::Default()));
+    }
+    // 12 of 16 against a 0.4 target: about 6 nodes.
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    const size_t left = primary->ExportSnapshotTable().nodes.size();
+    backend_->hold = false;
+    EXPECT_GE(left, 4u);
+    EXPECT_LT(left, size_t{kNodes});
 }
 
 }  // namespace mooncake::test
