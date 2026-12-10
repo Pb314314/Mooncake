@@ -56,7 +56,9 @@ uint64_t PositionOf(const std::string& id, const std::string& node_id,
 
 SnapshotTable::SnapshotTable(size_t tombstone_cap)
     : tombstone_cap_(tombstone_cap),
-      epoch_(std::chrono::system_clock::now().time_since_epoch().count()) {}
+      epoch_(std::chrono::system_clock::now().time_since_epoch().count()) {
+    tombstones_.reserve(tombstone_cap_);  // no rehash under the lock
+}
 
 const SnapshotTable::Node* SnapshotTable::Find(const std::string& id) const {
     auto it = nodes_.find(id);
@@ -206,12 +208,12 @@ void SnapshotTable::EvictState(const std::string& id, Effects* effects) {
     if (it->second.children.empty()) to_free_.push_back(id);
 }
 
-bool SnapshotTable::FreeSome(size_t max_nodes, Effects* effects) {
-    while (!to_free_.empty() && max_nodes > 0) {
+bool SnapshotTable::FreeSome(size_t budget, Effects* effects) {
+    while (!to_free_.empty() && budget > 0) {
         std::string id = std::move(to_free_.back());
         to_free_.pop_back();
         while (!id.empty()) {
-            if (max_nodes == 0) {
+            if (budget == 0) {
                 to_free_.push_back(std::move(id));
                 break;
             }
@@ -222,8 +224,8 @@ bool SnapshotTable::FreeSome(size_t max_nodes, Effects* effects) {
                 break;
             }
             std::string parent = it->second.parent;
+            budget -= std::min(budget, 1 + it->second.aliases.size());
             EraseNode(id, effects);
-            --max_nodes;
             id = std::move(parent);
         }
     }

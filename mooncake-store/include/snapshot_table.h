@@ -177,9 +177,9 @@ class SnapshotTable {
     // DropState for LRU eviction: the freeing is left to FreeSome, so a long
     // cascade can be split across lock holds.
     void EvictState(const std::string& id, Effects* effects);
-    // Frees up to `max_nodes` of what EvictState left (cascading); returns
-    // whether some is left.
-    bool FreeSome(size_t max_nodes, Effects* effects);
+    // Frees what EvictState left (cascading), a node costing 1 + its aliases
+    // out of `budget`; returns whether some is left.
+    bool FreeSome(size_t budget, Effects* effects);
     bool Freeing() const { return !to_free_.empty(); }
     // Referenced objects that were erased (tenant-scoped keys): a node
     // listing one as KV is freed with its subtree, as state loses state.

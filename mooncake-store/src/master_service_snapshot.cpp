@@ -26,7 +26,7 @@ namespace mooncake {
 namespace {
 
 constexpr auto kSnapshotEvictYield = std::chrono::microseconds(50);
-constexpr size_t kSnapshotFreeStep = 64;  // nodes freed between time checks
+constexpr size_t kSnapshotFreeStep = 64;  // FreeSome budget per time check
 
 std::vector<std::string> Unique(std::vector<std::string> keys) {
     std::unordered_set<std::string> seen;
