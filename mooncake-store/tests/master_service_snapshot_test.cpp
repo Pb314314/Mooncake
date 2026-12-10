@@ -453,29 +453,48 @@ TEST_F(MasterServiceSnapshotTest, HintWalksThroughTombstones) {
     ASSERT_TRUE(Commit(*service, c1, "", {"k1"}, {"s1"}, 32));
     ASSERT_TRUE(Commit(*service, c2, c1, {"k2"}, {"s2"}, 64));
     ASSERT_TRUE(Commit(*service, c3, c2, {"k3"}, {"s3"}, 96));
+
+    // Only the hashes from the hint's block on (5..7) are sent.
+    auto request = MatchRequest("m", 8, 129);
+    request.block_hashes = Packed(5, 3);
+    request.hash_offset = 5;
+    request.hint_position = 96;
+    auto response = service->SnapshotMatch(request);
+    EXPECT_EQ(response.m_tokens, 96u);
+    EXPECT_EQ(response.snapshot_id, c3);
+    EXPECT_EQ(response.hint_used, "resolved");
+
+    // Prompt edited before the hint: the hint misses, as with no hint.
+    auto edited = MatchRequest("m", 8, 129);
+    edited.block_hashes = Packed(0, 4) + Packed(104, 4);
+    const auto plain = service->SnapshotMatch(edited);
+    edited.hint_position = 96;
+    response = service->SnapshotMatch(edited);
+    EXPECT_EQ(response.hint_used, "fallback");
+    EXPECT_EQ(response.m_tokens, 64u);
+    EXPECT_EQ(response.m_tokens, plain.m_tokens);
+    EXPECT_EQ(response.snapshot_id, plain.snapshot_id);
+
+    // Not a multiple of the granularity, or its hash not sent: ignored.
+    for (uint64_t position : {80u, 32u}) {
+        request.hint_position = position;
+        response = service->SnapshotMatch(request);
+        EXPECT_EQ(response.hint_used, "fallback") << position;
+        EXPECT_EQ(response.m_tokens, 96u) << position;  // found without it
+    }
+
     ASSERT_TRUE(Commit(*service, c1, "", {}));  // touch
     Evict(*service);                            // c2 -> KV only
     Evict(*service);  // c3 freed, c2 with it: tombstones c3 -> c2 -> c1
     ASSERT_EQ(Nodes(*service).size(), 1u);
-
-    // Only the turn's new hashes (blocks 6, 7) are sent.
-    auto request = MatchRequest("m", 8, 129);
-    request.block_hashes = Packed(6, 2);
-    request.hash_offset = 6;
-    request.hint_id = c3;
-    auto response = service->SnapshotMatch(request);
+    request.hint_position = 96;
+    response = service->SnapshotMatch(request);
     EXPECT_EQ(response.m_tokens, 32u);
     EXPECT_EQ(response.snapshot_id, c1);
     EXPECT_EQ(response.hint_used, "walked");
 
-    request.hint_id = "st/" + H(77);
-    response = service->SnapshotMatch(request);
-    EXPECT_EQ(response.m_tokens, 0u);
-    EXPECT_EQ(response.hint_used, "fallback");
-
     // A candidate deeper than the hint's answer wins.
     ASSERT_TRUE(Commit(*service, "st/" + H(7), c1, {"k4"}, {"s4"}, 128));
-    request.hint_id = c3;
     response = service->SnapshotMatch(request);
     EXPECT_EQ(response.m_tokens, 128u);
     EXPECT_EQ(response.hint_used, "deeper");

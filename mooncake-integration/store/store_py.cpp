@@ -2751,7 +2751,7 @@ PYBIND11_MODULE(_store, m) {
             [](MooncakeStorePyWrapper &self, const std::string &model_key,
                const py::object &block_hashes, uint64_t num_tokens,
                const std::string &hash_algo, uint32_t hash_block_size,
-               const py::bytes &none_hash, const std::string &hint_id,
+               const py::bytes &none_hash, uint64_t hint_position,
                uint64_t hash_offset, bool touch) {
                 SnapshotMatchRequest request{
                     .model_key = model_key,
@@ -2759,8 +2759,8 @@ PYBIND11_MODULE(_store, m) {
                     .hash_block_size = hash_block_size,
                     .none_hash = to_hex(std::string(none_hash)),
                     .num_tokens = num_tokens,
-                    .hint_id = hint_id,
                     .hash_offset = hash_offset,
+                    .hint_position = hint_position,
                     .touch = touch};
                 const py::buffer packed =
                     py::isinstance<py::buffer>(block_hashes)
@@ -2792,7 +2792,7 @@ PYBIND11_MODULE(_store, m) {
             py::arg("model_key"), py::arg("block_hashes"),
             py::arg("num_tokens"), py::kw_only(), py::arg("hash_algo"),
             py::arg("hash_block_size"), py::arg("none_hash"),
-            py::arg("hint_id") = "", py::arg("hash_offset") = 0,
+            py::arg("hint_position") = 0, py::arg("hash_offset") = 0,
             py::arg("touch") = false,
             "Deepest resume point for a request's block hashes: one packed "
             "bytes-like buffer (or a list of bytes). "

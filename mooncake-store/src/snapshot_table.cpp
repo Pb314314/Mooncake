@@ -412,12 +412,12 @@ bool SnapshotTable::Ready(const Node& node, const Readable& readable) const {
     return true;
 }
 
-uint64_t SnapshotTable::ResolveHint(const SnapshotMatchRequest& request,
+uint64_t SnapshotTable::ResolveHint(const std::string& anchor,
                                     const SnapshotNamespaceSpec& spec,
                                     uint64_t top, const Readable& readable,
                                     SnapshotMatchResponse* response) const {
     const bool kv_prefix = spec.resume == kResumeKvPrefix;
-    const std::string* cur = &request.hint_id;
+    const std::string* cur = &anchor;
     for (uint32_t steps = 0; !cur->empty() && steps <= kMaxHintWalk; ++steps) {
         const std::string* node_id = cur;
         const Node* node = kv_prefix ? Resolve(*cur, &node_id) : Find(*cur);
@@ -476,19 +476,32 @@ SnapshotMatchResponse SnapshotTable::Match(const SnapshotMatchRequest& request,
     const uint64_t hashed_blocks = offset + hashes.size() / hash_size;
     uint64_t best = 0;
     const SnapshotNamespaceSpec* best_spec = nullptr;
-    if (!request.hint_id.empty()) {
+    const uint64_t hint_block =
+        request.hint_position / registered.hash_block_size;
+    if (request.hint_position > 0) {
         response.hint_used = "fallback";
-        for (const auto* spec : specs) {
-            const std::string& ns = spec->ns;
-            if (request.hint_id.size() > ns.size() &&
-                request.hint_id.compare(0, ns.size(), ns) == 0 &&
-                request.hint_id[ns.size()] == '/') {
-                const uint64_t top = MaxResumePosition(
-                    request.num_tokens, hashed_blocks * spec->hash_block_size,
-                    *spec);
-                best = ResolveHint(request, *spec, top, readable, &response);
-                if (best > 0) best_spec = spec;
-                break;
+        // Usable only if its hash was sent: hash_offset < hint_block.
+        if (request.hint_position % registered.hash_block_size == 0 &&
+            hint_block > offset && hint_block <= hashed_blocks) {
+            for (const auto* spec : specs) {
+                if (request.hint_position % spec->granularity != 0) continue;
+                std::string anchor = spec->ns + "/";
+                AppendHex(anchor,
+                          hashes.substr((hint_block - 1 - offset) * hash_size,
+                                        hash_size));
+                SnapshotMatchResponse hit;
+                const uint64_t position = ResolveHint(
+                    anchor, *spec,
+                    MaxResumePosition(request.num_tokens,
+                                      hashed_blocks * spec->hash_block_size,
+                                      *spec),
+                    readable, &hit);
+                if (position > best) {
+                    best = position;
+                    best_spec = spec;
+                    response.hint_used = hit.hint_used;
+                    response.snapshot_id = hit.snapshot_id;
+                }
             }
         }
     }

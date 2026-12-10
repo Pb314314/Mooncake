@@ -71,15 +71,16 @@ struct SnapshotMatchRequest {
     std::string none_hash;     // lowercase hex
     std::string block_hashes;  // raw hashes packed back to back
     uint64_t num_tokens{0};
-    // A snapshot_id an earlier match of the same session returned, trusted
-    // to be a prefix of this request; the first hash is block hash_offset.
-    std::string hint_id;
+    // The first hash sent is block hash_offset.
     uint64_t hash_offset{0};
+    // Tokens an earlier match of the session returned (0: none). Its node
+    // id comes from this request's hashes, so an edited prompt misses it.
+    uint64_t hint_position{0};
     // Mark the hit recently used (engines; routers leave it off).
     bool touch{false};
 };
 YLT_REFL(SnapshotMatchRequest, model_key, hash_algo, hash_block_size, none_hash,
-         block_hashes, num_tokens, hint_id, hash_offset, touch);
+         block_hashes, num_tokens, hash_offset, hint_position, touch);
 
 struct SnapshotMatchResponse {
     // 0, SNAPSHOT_MODEL_NOT_REGISTERED, SNAPSHOT_HASH_MISMATCH (the
@@ -216,7 +217,7 @@ class SnapshotTable {
 
    private:
     bool Ready(const Node& node, const Readable& readable) const;
-    uint64_t ResolveHint(const SnapshotMatchRequest& request,
+    uint64_t ResolveHint(const std::string& anchor,
                          const SnapshotNamespaceSpec& spec, uint64_t top,
                          const Readable& readable,
                          SnapshotMatchResponse* response) const;
