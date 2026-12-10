@@ -1668,6 +1668,7 @@ class MasterService {
                                   ObjectMetadata& metadata);
     void MarkSnapshotPending(ObjectMetadata& metadata, const std::string& key);
     void ClearSnapshotPending(ObjectMetadata& metadata);
+    void ClearSnapshotReleased(ObjectMetadata& metadata);
     bool SnapshotPendingProtects(
         const ObjectMetadata& metadata,
         std::chrono::system_clock::time_point now) const;
@@ -1684,6 +1685,8 @@ class MasterService {
     // Bytes of referenced / pending objects.
     std::atomic<uint64_t> snapshot_referenced_bytes_{0};
     std::atomic<uint64_t> snapshot_pending_bytes_{0};
+    // Bytes of objects marked snapshot_released.
+    std::atomic<uint64_t> snapshot_released_bytes_{0};
     // Registered key prefixes; a leaf lock.
     mutable std::shared_mutex snapshot_prefix_mutex_;
     std::vector<std::string> snapshot_key_prefixes_;

@@ -360,6 +360,32 @@ TEST_F(MasterServiceSnapshotTest, PutFailureEvictsOneRoundNotTheTable) {
     EXPECT_GE(static_cast<int>(Nodes(*service).size()), committed - 3);
 }
 
+TEST_F(MasterServiceSnapshotTest, UnremovableReleasesAreNotEvictedAgain) {
+    // Leased objects (or, after a promotion, replicas awaiting their
+    // segment) stay after the snapshot releases them: usage does not drop
+    // until ordinary eviction can take them, and later rounds must not
+    // evict more nodes for the same excess.
+    auto service = MakeService(/*high_watermark=*/0.5, /*eviction_ratio=*/0.1,
+                               16 * kBlock, /*lease_ttl_ms=*/5000);
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 32, "state")));
+    constexpr int kNodes = 12;
+    for (int i = 0; i < kNodes; ++i) {
+        const std::string key = "eng@" + std::to_string(i);
+        ASSERT_TRUE(Put(*service, key));  // pending: kept from eviction
+        ASSERT_TRUE(service->ExistKey(key, TenantId::Default()).value_or(false));
+    }
+    for (int i = 0; i < kNodes; ++i) {
+        ASSERT_TRUE(Commit(*service, "n" + std::to_string(i), "",
+                           {"eng@" + std::to_string(i)}));
+    }
+    // 12 of 16 MiB against a 0.4 target: about 6 nodes, then nothing until
+    // the leases expire.
+    EXPECT_TRUE(WaitFor([&] { return Nodes(*service).size() < kNodes; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    EXPECT_GE(Nodes(*service).size(), 4u);
+    ExpectInvariant(*service);
+}
+
 TEST_F(MasterServiceSnapshotTest, MatchDoesNotWaitForEvictionReleases) {
     auto service = MakeService();
     ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 32, "state")));

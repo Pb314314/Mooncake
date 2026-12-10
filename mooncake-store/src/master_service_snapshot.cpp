@@ -78,6 +78,7 @@ bool MasterService::AcquireSnapshotRefsLocked(
             snapshot_referenced_bytes_ += metadata.TotalLength();
         }
         ClearSnapshotPending(metadata);
+        ClearSnapshotReleased(metadata);
     }
     if (taken == keys.size()) return true;
     state_lock.unlock();
@@ -129,8 +130,12 @@ uint64_t MasterService::ReleaseSnapshotRefs(
         snapshot_referenced_bytes_ -= metadata.TotalLength();
         freed += metadata.TotalLength();
         // An object still leased or pinned is left to ordinary eviction.
-        if (metadata.IsHardPinned() ||
-            !CheckRemovable(metadata, accessor.GetState(), false, now)) {
+        if (metadata.IsHardPinned()) continue;
+        if (!CheckRemovable(metadata, accessor.GetState(), false, now)) {
+            if (!metadata.snapshot_released) {
+                metadata.snapshot_released = true;
+                snapshot_released_bytes_ += metadata.TotalLength();
+            }
             continue;
         }
         if (enable_ha_ && enable_oplog_) {
@@ -161,6 +166,7 @@ void MasterService::NoteSnapshotObjectErased(const TenantId& tenant_id,
                                              const std::string& key,
                                              ObjectMetadata& metadata) {
     ClearSnapshotPending(metadata);
+    ClearSnapshotReleased(metadata);
     if (metadata.snapshot_refs == 0) return;
     // Lost underneath (segment or client loss): the table drops what
     // depended on it at its next mutation or eviction round.
@@ -388,6 +394,12 @@ void MasterService::ClearSnapshotPending(ObjectMetadata& metadata) {
     snapshot_pending_bytes_ -= metadata.TotalLength();
 }
 
+void MasterService::ClearSnapshotReleased(ObjectMetadata& metadata) {
+    if (!metadata.snapshot_released) return;
+    metadata.snapshot_released = false;
+    snapshot_released_bytes_ -= metadata.TotalLength();
+}
+
 bool MasterService::SnapshotPendingProtects(
     const ObjectMetadata& metadata,
     std::chrono::system_clock::time_point now) const {
@@ -401,6 +413,10 @@ uint64_t MasterService::SnapshotLruEvict(bool allocation_pressure,
     const StorageUsage usage = segment_manager_.GetMemoryUsage();
     const double capacity = static_cast<double>(usage.capacity_bytes);
     const double referenced = static_cast<double>(snapshot_referenced_bytes_);
+    // Released by earlier rounds but not removable yet (leased, or after a
+    // promotion awaiting their segment): ordinary eviction takes them once
+    // it can, so they are not wanted from the table again.
+    const double released = static_cast<double>(snapshot_released_bytes_);
     const double target =
         std::max(0.0, eviction_high_watermark_ratio_ - eviction_ratio_) *
         capacity;
@@ -409,7 +425,8 @@ uint64_t MasterService::SnapshotLruEvict(bool allocation_pressure,
     // to the target themselves; otherwise they cover the whole excess.
     double wanted = 0.0;
     if (capacity > 0 && usage.used_ratio() > eviction_high_watermark_ratio_) {
-        const double excess = static_cast<double>(usage.used_bytes) - target;
+        const double excess =
+            static_cast<double>(usage.used_bytes) - target - released;
         wanted = object_released_bytes == 0
                      ? excess
                      : std::min(excess,
@@ -418,7 +435,8 @@ uint64_t MasterService::SnapshotLruEvict(bool allocation_pressure,
     if (allocation_pressure) {
         wanted =
             std::max(wanted, std::max(eviction_ratio_ * capacity, 1.0) -
-                                 static_cast<double>(object_released_bytes));
+                                 static_cast<double>(object_released_bytes) -
+                                 released);
     }
     wanted = std::min(wanted, referenced);
 
