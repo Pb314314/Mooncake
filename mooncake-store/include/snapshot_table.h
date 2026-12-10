@@ -174,6 +174,13 @@ class SnapshotTable {
                      std::vector<std::string> state_keys);
     // Drops `id`'s state, then frees it if it has no children (cascading).
     void DropState(const std::string& id, Effects* effects);
+    // DropState for LRU eviction: the freeing is left to FreeSome, so a long
+    // cascade can be split across lock holds.
+    void EvictState(const std::string& id, Effects* effects);
+    // Frees up to `max_nodes` of what EvictState left (cascading); returns
+    // whether some is left.
+    bool FreeSome(size_t max_nodes, Effects* effects);
+    bool Freeing() const { return !to_free_.empty(); }
     // Referenced objects that were erased (tenant-scoped keys): a node
     // listing one as KV is freed with its subtree, as state loses state.
     void ObjectsLost(const std::unordered_set<std::string>& scoped_keys,
@@ -237,6 +244,7 @@ class SnapshotTable {
                        std::pair<std::string, std::list<std::string>::iterator>>
         tombstones_;
     std::list<std::string> tombstone_fifo_;
+    std::vector<std::string> to_free_;  // EvictState'd ids not yet freed
     size_t tombstone_cap_;
     std::vector<SnapshotNamespaceSpec> registry_;
     uint64_t epoch_;

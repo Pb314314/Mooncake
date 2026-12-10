@@ -26,6 +26,7 @@ namespace mooncake {
 namespace {
 
 constexpr auto kSnapshotEvictYield = std::chrono::microseconds(50);
+constexpr size_t kSnapshotFreeStep = 64;  // nodes freed between time checks
 
 std::vector<std::string> Unique(std::vector<std::string> keys) {
     std::unordered_set<std::string> seen;
@@ -434,7 +435,8 @@ uint64_t MasterService::SnapshotLruEvict(bool allocation_pressure,
     const auto hold = std::chrono::microseconds(FLAGS_snapshot_evict_hold_us);
     double freed = 0;
     size_t leaves = 0, interior = 0, victims = 0, batch = 1;
-    while (freed < wanted) {
+    bool freeing = false;
+    while (freed < wanted || freeing) {
         SnapshotTable::Effects effects;
         size_t taken = 0;
         {
@@ -442,17 +444,24 @@ uint64_t MasterService::SnapshotLruEvict(bool allocation_pressure,
             const auto start = std::chrono::steady_clock::now();
             DrainLostSnapshotObjectsLocked();
             const int64_t now_ms = SteadyMs();
-            while (taken < batch &&
-                   (taken == 0 ||
-                    std::chrono::steady_clock::now() - start < hold)) {
+            // Victims, and the nodes their eviction frees, a step at a time
+            // until the hold budget is spent (at least one step).
+            for (bool first = true;
+                 first || std::chrono::steady_clock::now() - start < hold;
+                 first = false) {
+                if (snapshot_table_.FreeSome(kSnapshotFreeStep, &effects)) {
+                    continue;
+                }
+                if (freed >= wanted || taken >= batch) break;
                 const std::string* victim = snapshot_table_.LruVictim(now_ms);
                 if (victim == nullptr) break;  // none, or all leased
                 const std::string id = *victim;
                 ++(snapshot_table_.Find(id)->children.empty() ? leaves
                                                               : interior);
-                snapshot_table_.DropState(id, &effects);
+                snapshot_table_.EvictState(id, &effects);
                 ++taken;
             }
+            freeing = snapshot_table_.Freeing();
             PersistSnapshotNodesLocked(effects.changed);
             std::lock_guard<std::mutex> lost_lock(snapshot_lost_mutex_);
             for (const auto& [tenant_id, key] : effects.released) {
@@ -467,16 +476,17 @@ uint64_t MasterService::SnapshotLruEvict(bool allocation_pressure,
             snapshot_releasing_.clear();
             snapshot_release_void_.clear();
         }
-        if (taken == 0) break;
+        if (taken == 0 && !freeing && effects.changed.empty()) break;
         victims += taken;
         // Size the next chunk by the bytes a victim has released so far.
-        batch = freed > 0
-                    ? std::clamp<size_t>(static_cast<size_t>((wanted - freed) *
-                                                             victims / freed) +
-                                             1,
-                                         1, size_t{1} << 16)
-                    : std::min(batch * 2, size_t{1} << 16);
-        if (freed < wanted) std::this_thread::sleep_for(kSnapshotEvictYield);
+        const double rest = std::max(0.0, wanted - freed);
+        batch = freed > 0 ? std::clamp<size_t>(
+                                static_cast<size_t>(rest * victims / freed) + 1,
+                                1, size_t{1} << 16)
+                          : std::min(batch * 2, size_t{1} << 16);
+        if (freed < wanted || freeing) {
+            std::this_thread::sleep_for(kSnapshotEvictYield);
+        }
     }
     if (leaves + interior > 0) {
         std::shared_lock<std::shared_mutex> lock(snapshot_mutex_);

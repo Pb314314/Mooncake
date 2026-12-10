@@ -199,6 +199,37 @@ void SnapshotTable::DropState(const std::string& id, Effects* effects) {
     FreeCascade(id, effects);
 }
 
+void SnapshotTable::EvictState(const std::string& id, Effects* effects) {
+    auto it = nodes_.find(id);
+    if (it == nodes_.end()) return;
+    DropStateOnly(id, it->second, effects);
+    if (it->second.children.empty()) to_free_.push_back(id);
+}
+
+bool SnapshotTable::FreeSome(size_t max_nodes, Effects* effects) {
+    while (!to_free_.empty() && max_nodes > 0) {
+        std::string id = std::move(to_free_.back());
+        to_free_.pop_back();
+        while (!id.empty()) {
+            if (max_nodes == 0) {
+                to_free_.push_back(std::move(id));
+                break;
+            }
+            auto it = nodes_.find(id);
+            // Re-attached, re-parented or lost meanwhile: nothing to free.
+            if (it == nodes_.end() || it->second.has_state ||
+                !it->second.children.empty()) {
+                break;
+            }
+            std::string parent = it->second.parent;
+            EraseNode(id, effects);
+            --max_nodes;
+            id = std::move(parent);
+        }
+    }
+    return !to_free_.empty();
+}
+
 void SnapshotTable::FreeSubtree(const std::string& root, Effects* effects) {
     // Post-order: a node goes after its children.
     std::vector<std::pair<std::string, bool>> stack{{root, false}};
@@ -281,6 +312,7 @@ std::vector<std::string> SnapshotTable::Import(
     aliases_.clear();
     tombstones_.clear();
     tombstone_fifo_.clear();
+    to_free_.clear();
     registry_.clear();
     restored_ = 0;
     for (const auto& spec : image.registry) (void)Register(spec);
