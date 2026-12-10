@@ -190,8 +190,10 @@ class MasterServiceSnapshotHATest : public MasterServiceTest {
     }
 
     static uint64_t MatchTokens(MasterService& service) {
-        std::vector<std::string> hashes;
-        for (int i = 0; i < 8; ++i) hashes.push_back(H(i));
+        std::string hashes;  // raw form of H(0) .. H(7)
+        for (int i = 0; i < 8; ++i) {
+            hashes += std::string(31, '\xaa') + static_cast<char>(0xa0 + i);
+        }
         return service
             .SnapshotMatch({.model_key = "m",
                             .hash_algo = "sha256_cbor",

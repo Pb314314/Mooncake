@@ -6,6 +6,7 @@
 #include <thread>
 #include <ylt/struct_pack.hpp>
 
+#include "common/scoped_vlog_timer.h"
 #include "master_service.h"
 
 DEFINE_uint64(snapshot_pending_timeout_ms, 30000,
@@ -33,6 +34,12 @@ std::vector<std::string> Unique(std::vector<std::string> keys) {
     return keys;
 }
 
+int64_t SteadyMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 int64_t ToMs(std::chrono::system_clock::time_point t) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                t.time_since_epoch())
@@ -56,6 +63,14 @@ bool MasterService::AcquireSnapshotRefsLocked(
         if (!accessor.Exists() ||
             (require_readable && !HasReadableReplica(accessor.Get()))) {
             break;
+        }
+        {
+            // A re-put of a key whose loss is not drained yet: the table
+            // tracks losses by key, so refuse rather than mix instances.
+            std::lock_guard<std::mutex> lost_lock(snapshot_lost_mutex_);
+            if (snapshot_lost_.count(tenant_id.MakeScopedKey(keys[taken]))) {
+                break;
+            }
         }
         auto& metadata = accessor.Get();
         if (metadata.snapshot_refs++ == 0) {
@@ -265,21 +280,29 @@ tl::expected<bool, ErrorCode> MasterService::SnapshotRegister(
 
 SnapshotMatchResponse MasterService::SnapshotMatch(
     const SnapshotMatchRequest& request) {
+    ScopedVLogTimer timer(1, "SnapshotMatch");
+    auto readable = [this](const TenantId& tenant_id, const std::string& key) {
+        return SnapshotObjectReadable(tenant_id, key);
+    };
     SnapshotMatchResponse response;
-    {
+    if (!request.touch) {
         std::shared_lock<std::shared_mutex> lock(snapshot_mutex_);
-        response = snapshot_table_.Match(
-            request, [this](const TenantId& tenant_id, const std::string& key) {
-                return SnapshotObjectReadable(tenant_id, key);
-            });
-    }
-    if (request.touch && response.m_tokens > 0) {
+        response = snapshot_table_.Match(request, readable);
+    } else {
+        // Engine path: the hit is leased for the load like a key found by
+        // batch_is_exist; its ancestors' KV is pinned by refcounts.
         std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
+        response = snapshot_table_.Match(request, readable);
         const std::string* node_id = nullptr;
-        if (snapshot_table_.Resolve(response.snapshot_id, &node_id)) {
-            snapshot_table_.Touch(*node_id);
+        if (response.m_tokens > 0 &&
+            snapshot_table_.Resolve(response.snapshot_id, &node_id) &&
+            snapshot_table_.Lease(*node_id,
+                                  SteadyMs() + default_kv_lease_ttl_)) {
+            PersistSnapshotNodesLocked({*node_id});
         }
     }
+    timer.LogResponse("error=", response.error,
+                      ", m_tokens=", response.m_tokens);
     return response;
 }
 
@@ -393,7 +416,12 @@ void MasterService::SnapshotLruEvict(bool allocation_pressure,
     while (more()) {
         const auto start = std::chrono::steady_clock::now();
         do {
-            const std::string id = *snapshot_table_.LruVictim();
+            const std::string* victim = snapshot_table_.LruVictim(SteadyMs());
+            if (victim == nullptr) {
+                wanted = freed;  // the rest is leased
+                break;
+            }
+            const std::string id = *victim;
             ++(snapshot_table_.Find(id)->children.empty() ? leaves : interior);
             SnapshotTable::Effects effects;
             snapshot_table_.DropState(id, &effects);

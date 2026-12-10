@@ -17,6 +17,14 @@ bool IsLowerHex(const std::string& s) {
            });
 }
 
+void AppendHex(std::string& out, std::string_view bytes) {
+    static constexpr char kDigits[] = "0123456789abcdef";
+    for (unsigned char c : bytes) {
+        out.push_back(kDigits[c >> 4]);
+        out.push_back(kDigits[c & 15]);
+    }
+}
+
 bool SameHashIdentity(const SnapshotNamespaceSpec& a,
                       const SnapshotNamespaceSpec& b) {
     return a.hash_algo == b.hash_algo &&
@@ -86,6 +94,24 @@ void SnapshotTable::Touch(const std::string& id) {
     if (it != nodes_.end() && it->second.has_state) {
         lru_.splice(lru_.begin(), lru_, it->second.lru_it);
     }
+}
+
+const std::string* SnapshotTable::LruVictim(int64_t now_ms) const {
+    for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) {
+        if (nodes_.at(*it).lease_until_ms <= now_ms) return &*it;
+    }
+    return nullptr;
+}
+
+bool SnapshotTable::Lease(const std::string& id, int64_t until_ms) {
+    Node& node = nodes_.at(id);
+    node.lease_until_ms = std::max(node.lease_until_ms, until_ms);
+    if (node.has_state) {
+        Touch(id);
+        return false;
+    }
+    AttachState(id, {});
+    return true;
 }
 
 void SnapshotTable::Insert(const SnapshotCommitRequest& request,
@@ -438,17 +464,16 @@ SnapshotMatchResponse SnapshotTable::Match(const SnapshotMatchRequest& request,
         response.error = toInt(ErrorCode::SNAPSHOT_HASH_MISMATCH);
         return response;
     }
-    const auto& hashes = request.block_hashes;
-    if (hashes.size() > kMaxMatchHashes ||
-        request.hash_offset > kMaxMatchHashes ||
-        std::any_of(hashes.begin(), hashes.end(), [&](const auto& h) {
-            return h.size() != registered.none_hash.size() || !IsLowerHex(h);
-        })) {
+    const std::string_view hashes = request.block_hashes;
+    const size_t hash_size = registered.none_hash.size() / 2;
+    if (hashes.size() % hash_size != 0 ||
+        hashes.size() / hash_size > kMaxMatchHashes ||
+        request.hash_offset > kMaxMatchHashes) {
         response.error = toInt(ErrorCode::INVALID_PARAMS);
         return response;
     }
     const uint64_t offset = request.hash_offset;
-    const uint64_t hashed_blocks = offset + hashes.size();
+    const uint64_t hashed_blocks = offset + hashes.size() / hash_size;
     uint64_t best = 0;
     const SnapshotNamespaceSpec* best_spec = nullptr;
     if (!request.hint_id.empty()) {
@@ -475,7 +500,10 @@ SnapshotMatchResponse SnapshotTable::Match(const SnapshotMatchRequest& request,
             request.num_tokens, hashed_blocks * spec->hash_block_size, *spec);
         if (top <= best) continue;
         auto probe = [&](uint64_t k) {
-            id = spec->ns + "/" + hashes[k * blocks_per_g - 1 - offset];
+            id.assign(spec->ns).push_back('/');
+            AppendHex(id,
+                      hashes.substr((k * blocks_per_g - 1 - offset) * hash_size,
+                                    hash_size));
             const Node* node =
                 spec->resume == kResumeKvPrefix ? Resolve(id) : Find(id);
             return node != nullptr &&

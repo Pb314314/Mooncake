@@ -318,6 +318,16 @@ class MasterServiceTestPeer {
         service.SnapshotLruEvict(allocation_pressure, object_released_bytes);
     }
 
+    static auto& SnapshotMutex(MasterService& service) {
+        return service.snapshot_mutex_;
+    }
+    // Caller holds SnapshotMutex.
+    static bool AcquireSnapshotRefs(MasterService& service,
+                                    const std::string& key) {
+        return service.AcquireSnapshotRefsLocked(TenantId::Default(), {key},
+                                                 true);
+    }
+
     static auto& MasterStateMutex(MasterService& service) {
         return service.master_state_mutex_;
     }

@@ -68,11 +68,11 @@ struct SnapshotMatchRequest {
     std::string model_key;
     std::string hash_algo;
     uint32_t hash_block_size{0};
-    std::string none_hash;                  // lowercase hex
-    std::vector<std::string> block_hashes;  // lowercase hex
+    std::string none_hash;     // lowercase hex
+    std::string block_hashes;  // raw hashes packed back to back
     uint64_t num_tokens{0};
     // A snapshot_id an earlier match of the same session returned, trusted
-    // to be a prefix of this request; block_hashes[0] is block hash_offset.
+    // to be a prefix of this request; the first hash is block hash_offset.
     std::string hint_id;
     uint64_t hash_offset{0};
     // Mark the hit recently used (engines; routers leave it off).
@@ -143,6 +143,9 @@ class SnapshotTable {
         std::list<std::string>::iterator lru_it;  // valid while has_state
         // Restored by a promotion and not yet seen readable.
         mutable std::atomic<bool> restored{false};
+        // steady_clock ms until which LRU eviction skips it (an engine's
+        // match leased it for the load). Not persisted.
+        int64_t lease_until_ms{0};
     };
 
     // What a mutation did: object references to release, and the ids whose
@@ -174,9 +177,11 @@ class SnapshotTable {
     // listing one as KV is freed with its subtree, as state loses state.
     void ObjectsLost(const std::unordered_set<std::string>& scoped_keys,
                      Effects* effects);
-    const std::string* LruVictim() const {
-        return lru_.empty() ? nullptr : &lru_.back();
-    }
+    // Least recently used node with state and no active lease.
+    const std::string* LruVictim(int64_t now_ms) const;
+    // Leases `id` until `until_ms`, giving a KV-only node back (empty) state
+    // so it stays in the LRU. Returns whether it gained state.
+    bool Lease(const std::string& id, int64_t until_ms);
     size_t Size() const { return nodes_.size(); }
     size_t NodesWithState() const { return lru_.size(); }
 

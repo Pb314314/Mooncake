@@ -29,10 +29,16 @@ std::string H(int i) {
     return std::string(56, 'a') + buf;
 }
 
-std::vector<std::string> Hashes(int n) {
-    std::vector<std::string> hashes;
-    for (int i = 0; i < n; ++i) hashes.push_back(H(i));
-    return hashes;
+// Raw block hashes first .. first + n - 1, packed back to back.
+std::string Packed(int first, int n) {
+    std::string packed;
+    for (int i = first; i < first + n; ++i) {
+        packed.append(28, '\xaa');
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            packed.push_back(static_cast<char>((i >> shift) & 0xff));
+        }
+    }
+    return packed;
 }
 
 SnapshotNamespaceSpec Spec(const std::string& model, const std::string& ns,
@@ -53,7 +59,7 @@ SnapshotMatchRequest MatchRequest(const std::string& model, int num_hashes,
             .hash_algo = "sha256_cbor",
             .hash_block_size = 16,
             .none_hash = kNoneHash,
-            .block_hashes = Hashes(num_hashes),
+            .block_hashes = Packed(0, num_hashes),
             .num_tokens = num_tokens};
 }
 
@@ -70,10 +76,11 @@ class MasterServiceSnapshotTest : public MasterServiceTest {
     std::unique_ptr<MasterService> MakeService(double high_watermark = 0.95,
                                                double eviction_ratio = 1.0 / 16,
                                                size_t segment_size = 16 *
-                                                                     kBlock) {
+                                                                     kBlock,
+                                               uint64_t lease_ttl_ms = 0) {
         auto service = std::make_unique<MasterService>(
             MasterServiceConfig::builder()
-                .set_default_kv_lease_ttl(0)
+                .set_default_kv_lease_ttl(lease_ttl_ms)
                 .set_eviction_high_watermark_ratio(high_watermark)
                 .set_eviction_ratio(eviction_ratio)
                 .set_client_live_ttl_sec(3600)
@@ -251,6 +258,83 @@ TEST_F(MasterServiceSnapshotTest, LostObjectsDropDependents) {
     ExpectInvariant(*service);
 }
 
+TEST_F(MasterServiceSnapshotTest, ReputOfLostKeyWaitsForTheLossToDrain) {
+    auto service = MakeService();
+    auto lost = PrepareSimpleSegment(
+        *service, "lost", kDefaultSegmentBase + 64 * kBlock, 16 * kBlock);
+    ASSERT_TRUE(Put(*service, "K", kBlock, "lost"));
+    ASSERT_TRUE(Commit(*service, "n0", "", {"K"}));
+    {
+        // A commit between its drain and its acquire: K is lost and put
+        // again; the new K must not be referenced while the loss is pending.
+        std::unique_lock lock(MasterServiceTestPeer::SnapshotMutex(*service));
+        ASSERT_TRUE(service->UnmountSegment(lost.segment_id, lost.client_id));
+        ASSERT_TRUE(Put(*service, "K", kBlock, "snap"));
+        EXPECT_FALSE(MasterServiceTestPeer::AcquireSnapshotRefs(*service, "K"));
+    }
+    ASSERT_TRUE(WaitFor([&] { return Nodes(*service).empty(); }));
+    ASSERT_TRUE(Commit(*service, "n1", "", {"K"}));
+    Evict(*service);  // the last reference goes: the new K is deleted
+    EXPECT_TRUE(Nodes(*service).empty());
+    EXPECT_FALSE(Exists(*service, "K"));
+}
+
+TEST_F(MasterServiceSnapshotTest, TouchedMatchIsNotEvictedFirst) {
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 32, "state")));
+    const std::string a = "st/" + H(1);
+    for (int i = 0; i < 1000; ++i) {
+        for (const char* key : {"a", "sa", "b"}) {
+            ASSERT_TRUE(Put(*service, key));
+        }
+        ASSERT_TRUE(Commit(*service, a, "", {"a"}, {"sa"}, 32));
+        ASSERT_TRUE(Commit(*service, "b", "", {"b"}));  // a is the LRU tail
+        auto request = MatchRequest("m", 2, 65);
+        request.touch = true;
+        SnapshotMatchResponse response;
+        std::thread match([&] { response = service->SnapshotMatch(request); });
+        Evict(*service);  // one node
+        match.join();
+        if (response.m_tokens > 0) {
+            ASSERT_EQ(response.snapshot_id, a);
+            ASSERT_TRUE(Nodes(*service).count(a)) << "iteration " << i;
+        }
+        while (!Nodes(*service).empty()) Evict(*service);
+    }
+}
+
+TEST_F(MasterServiceSnapshotTest, EngineMatchLeasesTheHitForTheLoad) {
+    auto service = MakeService(0.95, 1.0 / 16, 16 * kBlock, 500);
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 32, "state")));
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "kv", 16, "kv_prefix")));
+    for (const char* key : {"a", "sa", "p", "sp", "c"}) {
+        ASSERT_TRUE(Put(*service, key));
+    }
+    const std::string a = "st/" + H(1), p = "kv/" + H(0), c = "kv/" + H(1);
+    ASSERT_TRUE(Commit(*service, a, "", {"a"}, {"sa"}, 32));
+    auto request = MatchRequest("m", 2, 65);
+    EXPECT_EQ(service->SnapshotMatch(request).snapshot_id, a);  // router
+    Evict(*service);  // no lease: evicted
+    EXPECT_FALSE(Nodes(*service).count(a));
+
+    // kv_prefix: p is KV-only (interior); the engine's match leases it.
+    ASSERT_TRUE(Commit(*service, p, "", {"p"}, {"sp"}, 16));
+    ASSERT_TRUE(Commit(*service, c, p, {"c"}, {}, 32));
+    ASSERT_TRUE(Commit(*service, c, p, {"c"}));  // touch: p is the tail
+    Evict(*service);
+    ASSERT_EQ(Nodes(*service),
+              (std::map<std::string, bool>{{p, false}, {c, true}}));
+    request = MatchRequest("m", 1, 33);
+    request.touch = true;
+    EXPECT_EQ(service->SnapshotMatch(request).snapshot_id, p);
+    for (int i = 0; i < 3; ++i) Evict(*service);  // c goes, p stays
+    EXPECT_EQ(Nodes(*service), (std::map<std::string, bool>{{p, true}}));
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    Evict(*service);  // lease expired
+    EXPECT_TRUE(Nodes(*service).empty());
+    ExpectInvariant(*service);
+}
+
 TEST_F(MasterServiceSnapshotTest, PendingPutsSurviveObjectEvictionUntilCommit) {
     FLAGS_snapshot_pending_timeout_ms = 2000;
     auto service = MakeService(/*high_watermark=*/0.5, /*eviction_ratio=*/0.1);
@@ -306,13 +390,10 @@ TEST_F(MasterServiceSnapshotTest, MatchErrorsAreExplicit) {
     EXPECT_EQ(response.error, toInt(ErrorCode::SNAPSHOT_HASH_MISMATCH));
     EXPECT_EQ(response.hash_algo, "sha256_cbor");  // the registered one
     request = MatchRequest("m", 4, 65);
-    request.block_hashes[1] = "abcd";
+    request.block_hashes.pop_back();  // not a multiple of 32 bytes
     EXPECT_EQ(service->SnapshotMatch(request).error,
               toInt(ErrorCode::INVALID_PARAMS));
-    request.block_hashes[1] = std::string(64, 'z');
-    EXPECT_EQ(service->SnapshotMatch(request).error,
-              toInt(ErrorCode::INVALID_PARAMS));
-    request.block_hashes.assign(SnapshotTable::kMaxMatchHashes + 1, H(0));
+    request.block_hashes = Packed(0, SnapshotTable::kMaxMatchHashes + 1);
     EXPECT_EQ(service->SnapshotMatch(request).error,
               toInt(ErrorCode::INVALID_PARAMS));
 }
@@ -358,7 +439,7 @@ TEST_F(MasterServiceSnapshotTest, MatchKvPrefixResolvesAliases) {
     EXPECT_EQ(response.m_tokens, 32u);
     EXPECT_EQ(response.snapshot_id, "kv/" + H(1));
     auto request = MatchRequest("m", 8, 129);
-    for (int i = 0; i < 8; ++i) request.block_hashes[i] = H(100 + i);
+    request.block_hashes = Packed(100, 8);
     EXPECT_EQ(service->SnapshotMatch(request).m_tokens, 0u);  // other prefix
 }
 
@@ -379,7 +460,7 @@ TEST_F(MasterServiceSnapshotTest, HintWalksThroughTombstones) {
 
     // Only the turn's new hashes (blocks 6, 7) are sent.
     auto request = MatchRequest("m", 8, 129);
-    request.block_hashes = {H(6), H(7)};
+    request.block_hashes = Packed(6, 2);
     request.hash_offset = 6;
     request.hint_id = c3;
     auto response = service->SnapshotMatch(request);

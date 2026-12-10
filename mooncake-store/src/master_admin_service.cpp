@@ -36,6 +36,22 @@ const uint64_t kMetricReportIntervalSeconds = 10;
 
 namespace {
 
+std::string FromHex(std::string_view hex) {
+    auto nibble = [](char c) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        throw std::invalid_argument("bad hex");
+    };
+    if (hex.size() % 2 != 0) throw std::invalid_argument("odd hex length");
+    std::string out(hex.size() / 2, '\0');
+    for (size_t i = 0; i < out.size(); ++i) {
+        out[i] =
+            static_cast<char>(nibble(hex[2 * i]) << 4 | nibble(hex[2 * i + 1]));
+    }
+    return out;
+}
+
 std::string AppendMetricSections(std::string primary, std::string secondary) {
     if (!primary.empty() && primary.back() != '\n') {
         primary.push_back('\n');
@@ -898,25 +914,36 @@ async_simple::coro::Lazy<void> MasterAdminServer::HandleExpandDfsShards(
                       HttpDfsShardCountResponse{true, *result});
 }
 
-// POST /snapshot/match: SnapshotMatchRequest as JSON (hex hashes) ->
-// SnapshotMatchResponse; 404 unknown model, 409 hash mismatch, 400 bad input.
+// POST /snapshot/match -> SnapshotMatchResponse JSON; 404 unknown model, 409
+// hash mismatch, 400 bad input. Body: SnapshotMatchRequest as one line of
+// JSON, then (Content-Type: application/octet-stream) "\n" and the raw hashes
+// packed back to back, or (JSON) block_hashes as one hex string.
 void MasterAdminServer::HandleSnapshotMatch(
     coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
     SnapshotMatchRequest request;
+    std::string_view body = req.get_body();
+    const bool binary = req.get_header_value("content-type")
+                            .starts_with("application/octet-stream");
+    const size_t newline = binary ? body.find('\n') : body.size();
     try {
-        struct_json::from_json(request, req.get_body());
+        if (newline == std::string_view::npos) {
+            throw std::invalid_argument("missing newline after JSON");
+        }
+        struct_json::from_json(request, body.substr(0, newline));
+        if (binary) {
+            request.block_hashes = body.substr(newline + 1);
+        } else {
+            request.block_hashes = FromHex(request.block_hashes);
+        }
     } catch (const std::exception& e) {
         WriteErrorResponse(resp, coro_http::status_type::bad_request,
                            ErrorCode::INVALID_PARAMS,
-                           std::string("Invalid JSON body: ") + e.what());
+                           std::string("Invalid body: ") + e.what());
         return;
     }
-    auto lower = [](std::string& s) {
-        std::transform(s.begin(), s.end(), s.begin(),
-                       [](unsigned char c) { return std::tolower(c); });
-    };
-    lower(request.none_hash);
-    for (auto& hash : request.block_hashes) lower(hash);
+    std::transform(request.none_hash.begin(), request.none_hash.end(),
+                   request.none_hash.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
     WithActiveService(resp, [&](auto service) {
         auto result = service->SnapshotMatch(request);
         if (!result) {

@@ -2749,7 +2749,7 @@ PYBIND11_MODULE(_store, m) {
         .def(
             "snapshot_match",
             [](MooncakeStorePyWrapper &self, const std::string &model_key,
-               const std::vector<py::bytes> &block_hashes, uint64_t num_tokens,
+               const py::object &block_hashes, uint64_t num_tokens,
                const std::string &hash_algo, uint32_t hash_block_size,
                const py::bytes &none_hash, const std::string &hint_id,
                uint64_t hash_offset, bool touch) {
@@ -2762,9 +2762,13 @@ PYBIND11_MODULE(_store, m) {
                     .hint_id = hint_id,
                     .hash_offset = hash_offset,
                     .touch = touch};
-                for (const auto &hash : block_hashes) {
-                    request.block_hashes.push_back(to_hex(std::string(hash)));
-                }
+                const py::buffer packed =
+                    py::isinstance<py::buffer>(block_hashes)
+                        ? block_hashes
+                        : py::bytes().attr("join")(block_hashes);
+                const py::buffer_info info = packed.request();
+                request.block_hashes.assign(static_cast<const char *>(info.ptr),
+                                            info.size * info.itemsize);
                 tl::expected<SnapshotMatchResponse, ErrorCode> result;
                 {
                     py::gil_scoped_release release;
@@ -2790,7 +2794,8 @@ PYBIND11_MODULE(_store, m) {
             py::arg("hash_block_size"), py::arg("none_hash"),
             py::arg("hint_id") = "", py::arg("hash_offset") = 0,
             py::arg("touch") = false,
-            "Deepest resume point for a request's block hashes (bytes). "
+            "Deepest resume point for a request's block hashes: one packed "
+            "bytes-like buffer (or a list of bytes). "
             "Returns a dict; `error` is 0 or a negative ErrorCode.")
         .def(
             "probe_key",
