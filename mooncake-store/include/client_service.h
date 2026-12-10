@@ -549,6 +549,10 @@ class Client {
         const SnapshotCommitRequest& request) {
         return master_client_.SnapshotCommit(request);
     }
+    tl::expected<std::vector<ErrorCode>, ErrorCode> SnapshotCommitBatch(
+        const std::vector<SnapshotCommitRequest>& requests) {
+        return master_client_.SnapshotCommitBatch(requests);
+    }
     tl::expected<bool, ErrorCode> SnapshotRegister(
         const SnapshotNamespaceSpec& spec) {
         return master_client_.SnapshotRegister(spec);

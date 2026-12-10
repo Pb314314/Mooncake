@@ -38,6 +38,11 @@ struct RpcNameTraits<&WrappedMasterService::SnapshotCommit> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::SnapshotCommitBatch> {
+    static constexpr const char* value = "SnapshotCommitBatch";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::SnapshotRegister> {
     static constexpr const char* value = "SnapshotRegister";
 };
@@ -637,6 +642,13 @@ tl::expected<void, ErrorCode> MasterClient::SnapshotCommit(
     const SnapshotCommitRequest& request) {
     return invoke_rpc<&WrappedMasterService::SnapshotCommit, void>(
         request, tenant_id_.value());
+}
+
+tl::expected<std::vector<ErrorCode>, ErrorCode>
+MasterClient::SnapshotCommitBatch(
+    const std::vector<SnapshotCommitRequest>& requests) {
+    return invoke_rpc<&WrappedMasterService::SnapshotCommitBatch,
+                      std::vector<ErrorCode>>(requests, tenant_id_.value());
 }
 
 tl::expected<bool, ErrorCode> MasterClient::SnapshotRegister(

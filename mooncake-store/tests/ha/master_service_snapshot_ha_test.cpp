@@ -259,6 +259,47 @@ TEST_F(MasterServiceSnapshotHATest, FailoverKeepsTableRefsAndRegistry) {
     EXPECT_EQ(MatchTokens(*promoted), 96u);
 }
 
+TEST_F(MasterServiceSnapshotHATest, BatchCommitReplays) {
+    const std::string cluster = "snap_ha_batch";
+    auto primary = MakePrimary(cluster);
+    ASSERT_TRUE(primary->SnapshotRegister({.model_key = "m",
+                                           .ns = "kv",
+                                           .granularity = 16,
+                                           .hash_block_size = 16,
+                                           .hash_algo = "sha256_cbor",
+                                           .none_hash = kNoneHash,
+                                           .resume = "kv_prefix",
+                                           .key_prefixes = {"eng@"}}));
+    std::vector<SnapshotCommitRequest> units;
+    for (int i = 0; i < 3; ++i) {
+        const std::string key = "u" + std::to_string(i);
+        ReplicateConfig config;
+        config.replica_num = 1;
+        ASSERT_TRUE(primary->PutStart(client_id_, key, TenantId::Default(),
+                                      kSmall, config));
+        ASSERT_TRUE(primary->PutEnd(client_id_, key, TenantId::Default(),
+                                    ReplicaType::MEMORY));
+        units.push_back({.id = "kv/" + H(2 * i + 1),
+                         .parent = i == 0 ? "" : "kv/" + H(2 * i - 1),
+                         .keys = {key},
+                         .aliases = {"kv/" + H(2 * i)},
+                         .position = 32 * (i + 1u)});
+    }
+    EXPECT_EQ(primary->SnapshotCommitBatch(units, TenantId::Default()),
+              std::vector<ErrorCode>(3, ErrorCode::OK));
+    MasterServiceTestPeer::SnapshotLruEvict(*primary, true, 0);  // the leaf
+    const auto expected = primary->ExportSnapshotTable();
+    ASSERT_EQ(expected.nodes.size(), 2u);
+
+    auto standby = Replay(cluster, *primary);
+    EXPECT_EQ(ById(standby->SnapshotNodes()), ById(expected));
+    auto promoted = Promote(std::move(standby));
+    EXPECT_EQ(ById(promoted->ExportSnapshotTable()), ById(expected));
+    ASSERT_TRUE(
+        promoted->ReMountSegment({MakeSegment(kSegment)}, generate_uuid()));
+    EXPECT_EQ(MatchTokens(*promoted), 64u);
+}
+
 TEST_F(MasterServiceSnapshotHATest, FailoverDropsNodesWithMissingObjects) {
     const std::string cluster = "snap_ha_missing";
     auto primary = MakePrimary(cluster);

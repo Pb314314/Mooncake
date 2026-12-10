@@ -2747,6 +2747,39 @@ PYBIND11_MODULE(_store, m) {
             "Commit snapshot node `id` atomically. Returns 0 or a negative "
             "ErrorCode.")
         .def(
+            "snapshot_commit_batch",
+            [](MooncakeStorePyWrapper &self, const py::list &commits) {
+                std::vector<SnapshotCommitRequest> requests;
+                for (const auto &item : commits) {
+                    const auto c = item.cast<py::dict>();
+                    auto get = [&](const char *name, auto fallback) {
+                        return c.contains(name)
+                                   ? c[name].cast<decltype(fallback)>()
+                                   : fallback;
+                    };
+                    requests.push_back(
+                        {.id = c["id"].cast<std::string>(),
+                         .parent = get("parent", std::string()),
+                         .keys = get("keys", std::vector<std::string>{}),
+                         .state_keys =
+                             get("state_keys", std::vector<std::string>{}),
+                         .aliases = get("aliases", std::vector<std::string>{}),
+                         .position = get("position", uint64_t{0})});
+                }
+                py::gil_scoped_release release;
+                auto result = self.store_->snapshot_commit_batch(requests);
+                std::vector<int> codes(requests.size(),
+                                       result ? 0 : toInt(result.error()));
+                for (size_t i = 0; result && i < result->size(); ++i) {
+                    codes[i] = toInt((*result)[i]);
+                }
+                return codes;
+            },
+            py::arg("commits"),
+            "Commit dicts with snapshot_commit's arguments, in order, in one "
+            "RPC; a commit may name the previous one as its parent. Returns "
+            "0 or a negative ErrorCode per commit.")
+        .def(
             "snapshot_match",
             [](MooncakeStorePyWrapper &self, const std::string &model_key,
                const py::object &block_hashes, uint64_t num_tokens,

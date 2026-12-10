@@ -7,6 +7,8 @@
 // exists only while its own and all its ancestors' delta KV are referenced,
 // and has state (is a resume point) only while its state keys are referenced
 // too. A node with neither state nor children is freed, cascading upwards.
+// A kv_prefix node always resumes: LRU eviction frees its leaves only, one
+// at a time, and never cascades into the parent.
 // MasterService keeps the per-object refcounts (ObjectMetadata) and
 // serializes mutations; const methods may run under a shared lock.
 
@@ -14,6 +16,7 @@
 #include <cstdint>
 #include <functional>
 #include <list>
+#include <map>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -143,7 +146,7 @@ YLT_REFL(SnapshotCheckReport, nodes, nodes_with_state, tombstones, orphan_nodes,
          stale_pending_objects, pending_bytes, pending_bytes_counter,
          released_objects, released_bytes, released_bytes_counter);
 
-// Ids with state least recently used first.
+// lru: ids with state or kv_prefix, least recently used first.
 struct SnapshotTableImage {
     std::vector<SnapshotNodeRecord> nodes;
     std::vector<std::string> lru;
@@ -170,12 +173,29 @@ class SnapshotTable {
         std::vector<std::string> aliases;
         uint64_t position{0};
         std::unordered_set<std::string> children;
-        std::list<std::string>::iterator lru_it;  // valid while has_state
+        std::list<std::string>::iterator lru_it;  // state, while has_state
+        bool kv_prefix{false};
+        uint64_t last_used{0};  // LRU clock
+        // kv_prefix, while it has no children.
+        std::map<uint64_t, std::string>::iterator leaf_it;
         // Restored by a promotion and not yet seen readable.
         mutable std::atomic<bool> restored{false};
         // steady_clock ms until which LRU eviction skips it (an engine's
         // match leased it for the load). Not persisted.
         int64_t lease_until_ms{0};
+        // Cost accounting of the state (not persisted).
+        uint64_t state_bytes{0};
+        int64_t state_since_ms{0};
+        bool state_read{false};  // leased by an engine match
+    };
+
+    // States dropped so far (evicted, lost, or freed with their node).
+    struct StateStats {
+        uint64_t dropped{0};
+        uint64_t dropped_never_read{0};
+        uint64_t bytes_dropped{0};
+        double byte_seconds{0};
+        double byte_seconds_never_read{0};
     };
 
     // What a mutation did: object references to release, and the ids whose
@@ -198,9 +218,10 @@ class SnapshotTable {
     std::optional<SnapshotNodeRecord> RecordOf(const std::string& id) const;
     void Touch(const std::string& id);
     // `request` keys are distinct and referenced; the parent exists.
-    void Insert(const SnapshotCommitRequest& request, const TenantId& tenant);
-    void AttachState(const std::string& id,
-                     std::vector<std::string> state_keys);
+    void Insert(const SnapshotCommitRequest& request, const TenantId& tenant,
+                uint64_t state_bytes = 0);
+    void AttachState(const std::string& id, std::vector<std::string> state_keys,
+                     uint64_t state_bytes = 0);
     // Drops `id`'s state, then frees it if it has no children (cascading).
     void DropState(const std::string& id, Effects* effects);
     // DropState for LRU eviction: the freeing is left to FreeSome, so a long
@@ -214,7 +235,7 @@ class SnapshotTable {
     // listing one as KV is freed with its subtree, as state loses state.
     void ObjectsLost(const std::unordered_set<std::string>& scoped_keys,
                      Effects* effects);
-    // Least recently used node with state and no active lease.
+    // Least recently used unleased node with state or kv_prefix leaf.
     const std::string* LruVictim(int64_t now_ms) const;
     // Leases `id` until `until_ms`, giving a KV-only node back (empty) state
     // so it stays in the LRU. Returns whether it gained state.
@@ -222,6 +243,7 @@ class SnapshotTable {
     size_t Size() const { return nodes_.size(); }
     size_t NodesWithState() const { return lru_.size(); }
     size_t Tombstones() const { return tombstones_.size(); }
+    const StateStats& Stats() const { return stats_; }
 
     SnapshotTableImage Export() const;
     // Replaces the table with `image`. `acquire` references a node's
@@ -264,9 +286,13 @@ class SnapshotTable {
     void EraseNode(const std::string& id, Effects* effects);
     void AddTombstone(const std::string& id, const std::string& parent);
     void EraseTombstone(const std::string& id);
+    bool IsKvPrefix(const std::string& id) const;
 
     std::unordered_map<std::string, Node> nodes_;
     std::list<std::string> lru_;  // front: most recently used
+    std::map<uint64_t, std::string> kv_leaves_;  // by last_used
+    uint64_t clock_{0};
+    StateStats stats_;
     // alias -> live nodes listing it, in insertion order.
     std::unordered_map<std::string, std::vector<std::string>> aliases_;
     // Freed id -> parent id, for hint walks. Soft state, oldest first out.

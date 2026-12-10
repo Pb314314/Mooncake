@@ -10,6 +10,12 @@ namespace {
 constexpr std::string_view kResumeState = "state";
 constexpr std::string_view kResumeKvPrefix = "kv_prefix";
 
+int64_t NowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 bool IsLowerHex(const std::string& s) {
     return !s.empty() && s.size() % 2 == 0 &&
            std::all_of(s.begin(), s.end(), [](char c) {
@@ -93,20 +99,40 @@ std::optional<SnapshotNodeRecord> SnapshotTable::RecordOf(
 
 void SnapshotTable::Touch(const std::string& id) {
     auto it = nodes_.find(id);
-    if (it != nodes_.end() && it->second.has_state) {
-        lru_.splice(lru_.begin(), lru_, it->second.lru_it);
+    if (it == nodes_.end()) return;
+    Node& node = it->second;
+    if (node.kv_prefix) {
+        const bool leaf = node.children.empty();
+        if (leaf) kv_leaves_.erase(node.leaf_it);
+        node.last_used = ++clock_;
+        if (leaf) node.leaf_it = kv_leaves_.emplace(node.last_used, id).first;
+    } else if (node.has_state) {
+        node.last_used = ++clock_;
+        lru_.splice(lru_.begin(), lru_, node.lru_it);
     }
 }
 
 const std::string* SnapshotTable::LruVictim(int64_t now_ms) const {
+    const std::string* victim = nullptr;
     for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) {
-        if (nodes_.at(*it).lease_until_ms <= now_ms) return &*it;
+        if (nodes_.at(*it).lease_until_ms <= now_ms) {
+            victim = &*it;
+            break;
+        }
     }
-    return nullptr;
+    for (const auto& [last_used, id] : kv_leaves_) {
+        if (nodes_.at(id).lease_until_ms > now_ms) continue;
+        if (victim == nullptr || last_used < nodes_.at(*victim).last_used) {
+            return &id;
+        }
+        break;
+    }
+    return victim;
 }
 
 bool SnapshotTable::Lease(const std::string& id, int64_t until_ms) {
     Node& node = nodes_.at(id);
+    node.state_read = true;
     node.lease_until_ms = std::max(node.lease_until_ms, until_ms);
     if (node.has_state) {
         Touch(id);
@@ -117,10 +143,16 @@ bool SnapshotTable::Lease(const std::string& id, int64_t until_ms) {
 }
 
 void SnapshotTable::Insert(const SnapshotCommitRequest& request,
-                           const TenantId& tenant) {
+                           const TenantId& tenant, uint64_t state_bytes) {
     const std::string& id = request.id;
     EraseTombstone(id);
-    if (!request.parent.empty()) nodes_.at(request.parent).children.insert(id);
+    if (!request.parent.empty()) {
+        Node& parent = nodes_.at(request.parent);
+        if (parent.kv_prefix && parent.children.empty()) {
+            kv_leaves_.erase(parent.leaf_it);
+        }
+        parent.children.insert(id);
+    }
     Node& node = nodes_[id];
     node.tenant_id = tenant;
     node.parent = request.parent;
@@ -129,8 +161,16 @@ void SnapshotTable::Insert(const SnapshotCommitRequest& request,
     node.has_state = true;
     node.position = request.position;
     node.aliases = request.aliases;
-    lru_.push_front(id);
-    node.lru_it = lru_.begin();
+    node.state_bytes = state_bytes;
+    node.state_since_ms = NowMs();
+    node.kv_prefix = IsKvPrefix(id);
+    node.last_used = ++clock_;
+    if (node.kv_prefix) {
+        node.leaf_it = kv_leaves_.emplace(node.last_used, id).first;
+    } else {
+        lru_.push_front(id);
+        node.lru_it = lru_.begin();
+    }
     for (const auto& alias : node.aliases) {
         aliases_[alias].push_back(id);
         EraseTombstone(alias);
@@ -138,24 +178,44 @@ void SnapshotTable::Insert(const SnapshotCommitRequest& request,
 }
 
 void SnapshotTable::AttachState(const std::string& id,
-                                std::vector<std::string> state_keys) {
+                                std::vector<std::string> state_keys,
+                                uint64_t state_bytes) {
     Node& node = nodes_.at(id);
     node.state_keys = std::move(state_keys);
     node.has_state = true;
+    node.state_bytes = state_bytes;
+    node.state_since_ms = NowMs();
+    node.state_read = false;
+    node.last_used = ++clock_;
     lru_.push_front(id);
     node.lru_it = lru_.begin();
 }
 
 void SnapshotTable::DropStateOnly(const std::string& id, Node& node,
                                   Effects* effects) {
-    if (!node.has_state) return;
+    if (!node.has_state || (node.kv_prefix && node.state_keys.empty())) {
+        return;
+    }
     for (const auto& key : node.state_keys) {
         effects->released.emplace_back(node.tenant_id, key);
     }
+    if (!node.state_keys.empty()) {
+        const double byte_seconds = static_cast<double>(node.state_bytes) *
+                                    (NowMs() - node.state_since_ms) / 1000.0;
+        ++stats_.dropped;
+        stats_.bytes_dropped += node.state_bytes;
+        stats_.byte_seconds += byte_seconds;
+        if (!node.state_read) {
+            ++stats_.dropped_never_read;
+            stats_.byte_seconds_never_read += byte_seconds;
+        }
+    }
     node.state_keys.clear();
+    node.state_bytes = 0;
+    effects->changed.push_back(id);
+    if (node.kv_prefix) return;  // resumes without state
     node.has_state = false;
     lru_.erase(node.lru_it);
-    effects->changed.push_back(id);
 }
 
 void SnapshotTable::EraseNode(const std::string& id, Effects* effects) {
@@ -164,8 +224,13 @@ void SnapshotTable::EraseNode(const std::string& id, Effects* effects) {
     for (const auto& key : node.keys) {
         effects->released.emplace_back(node.tenant_id, key);
     }
+    if (node.kv_prefix) kv_leaves_.erase(node.leaf_it);  // children go first
     if (auto parent = nodes_.find(node.parent); parent != nodes_.end()) {
-        parent->second.children.erase(id);
+        Node& p = parent->second;
+        p.children.erase(id);
+        if (p.kv_prefix && p.children.empty()) {
+            p.leaf_it = kv_leaves_.emplace(p.last_used, parent->first).first;
+        }
     }
     for (const auto& alias : node.aliases) {
         auto owners = aliases_.find(alias);
@@ -205,7 +270,19 @@ void SnapshotTable::EvictState(const std::string& id, Effects* effects) {
     auto it = nodes_.find(id);
     if (it == nodes_.end()) return;
     DropStateOnly(id, it->second, effects);
-    if (it->second.children.empty()) to_free_.push_back(id);
+    if (it->second.kv_prefix) {
+        EraseNode(id, effects);  // a leaf (LruVictim)
+    } else if (it->second.children.empty()) {
+        to_free_.push_back(id);
+    }
+}
+
+bool SnapshotTable::IsKvPrefix(const std::string& id) const {
+    const std::string_view ns(id.data(), std::min(id.find('/'), id.size()));
+    return ns.size() < id.size() &&
+           std::any_of(registry_.begin(), registry_.end(), [&](const auto& s) {
+               return s.ns == ns && s.resume == kResumeKvPrefix;
+           });
 }
 
 bool SnapshotTable::FreeSome(size_t budget, Effects* effects) {
@@ -298,8 +375,13 @@ void SnapshotTable::EraseTombstone(const std::string& id) {
 
 SnapshotTableImage SnapshotTable::Export() const {
     SnapshotTableImage image;
-    for (const auto& [id, node] : nodes_) image.nodes.push_back(*RecordOf(id));
-    image.lru.assign(lru_.rbegin(), lru_.rend());
+    std::vector<std::pair<uint64_t, const std::string*>> lru;
+    for (const auto& [id, node] : nodes_) {
+        image.nodes.push_back(*RecordOf(id));
+        if (node.has_state) lru.emplace_back(node.last_used, &id);
+    }
+    std::sort(lru.begin(), lru.end());
+    for (const auto& [last_used, id] : lru) image.lru.push_back(*id);
     image.registry = registry_;
     return image;
 }
@@ -311,6 +393,7 @@ std::vector<std::string> SnapshotTable::Import(
     Effects* effects) {
     nodes_.clear();
     lru_.clear();
+    kv_leaves_.clear();
     aliases_.clear();
     tombstones_.clear();
     tombstone_fifo_.clear();
@@ -362,7 +445,7 @@ std::vector<std::string> SnapshotTable::Import(
         Node& node = nodes_.at(record.id);
         node.restored = true;
         ++restored_;
-        if (!has_state) {
+        if (!has_state && !node.kv_prefix) {
             node.has_state = false;
             lru_.erase(node.lru_it);
         }

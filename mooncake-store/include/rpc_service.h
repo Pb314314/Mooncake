@@ -63,6 +63,9 @@ class WrappedMasterService {
     tl::expected<void, ErrorCode> SnapshotCommit(
         const SnapshotCommitRequest& request,
         const std::string& tenant_id = "default");
+    tl::expected<std::vector<ErrorCode>, ErrorCode> SnapshotCommitBatch(
+        const std::vector<SnapshotCommitRequest>& requests,
+        const std::string& tenant_id = "default");
     tl::expected<bool, ErrorCode> SnapshotRegister(
         const SnapshotNamespaceSpec& spec);
     tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotMatch(

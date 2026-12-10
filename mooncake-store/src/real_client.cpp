@@ -3165,6 +3165,13 @@ tl::expected<void, ErrorCode> RealClient::snapshot_commit(
     return client_->SnapshotCommit(request);
 }
 
+tl::expected<std::vector<ErrorCode>, ErrorCode>
+RealClient::snapshot_commit_batch(
+    const std::vector<SnapshotCommitRequest> &requests) {
+    if (!client_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    return client_->SnapshotCommitBatch(requests);
+}
+
 tl::expected<bool, ErrorCode> RealClient::snapshot_register(
     const SnapshotNamespaceSpec &spec) {
     if (!client_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);

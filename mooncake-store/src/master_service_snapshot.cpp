@@ -18,8 +18,9 @@ DEFINE_uint64(snapshot_tombstone_cap, 1000000,
               "Freed snapshot ids (id -> parent) kept for match hint walks; "
               "the oldest go first; 0: none.");
 DEFINE_uint64(snapshot_evict_hold_us, 500,
-              "Snapshot LRU eviction releases the snapshot lock after about "
-              "this long (at least one node), so matches wait at most that.");
+              "Snapshot LRU eviction and batch commits release the snapshot "
+              "lock after about this long (at least one node), so matches "
+              "wait at most that.");
 DEFINE_bool(snapshot_check_endpoint, false,
             "Test only: serve GET /snapshot/check on the metrics port, a "
             "consistency report of the snapshot table that holds off "
@@ -59,7 +60,7 @@ size_t MasterService::SnapshotTombstoneCap() {
 
 bool MasterService::AcquireSnapshotRefsLocked(
     const TenantId& tenant_id, const std::vector<std::string>& keys,
-    bool require_readable) {
+    bool require_readable, uint64_t* bytes) {
     std::shared_lock<std::shared_mutex> state_lock(master_state_mutex_);
     size_t taken = 0;
     for (; taken < keys.size(); ++taken) {
@@ -78,6 +79,7 @@ bool MasterService::AcquireSnapshotRefsLocked(
             }
         }
         auto& metadata = accessor.Get();
+        if (bytes != nullptr) *bytes += metadata.TotalLength();
         if (metadata.snapshot_refs++ == 0) {
             snapshot_referenced_bytes_ += metadata.TotalLength();
         }
@@ -208,11 +210,42 @@ bool MasterService::SnapshotObjectReadable(const TenantId& tenant_id,
 
 tl::expected<void, ErrorCode> MasterService::SnapshotCommit(
     SnapshotCommitRequest request, const TenantId& tenant_id) {
+    std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
+    DrainLostSnapshotObjectsLocked();
+    ++snapshot_commit_rpcs_;
+    return SnapshotCommitLocked(std::move(request),
+                                ResolveRequestTenantId(tenant_id));
+}
+
+std::vector<ErrorCode> MasterService::SnapshotCommitBatch(
+    std::vector<SnapshotCommitRequest> requests, const TenantId& tenant_id) {
+    const TenantId& tenant = ResolveRequestTenantId(tenant_id);
+    std::vector<ErrorCode> results;
+    const auto hold = std::chrono::microseconds(FLAGS_snapshot_evict_hold_us);
+    std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
+    DrainLostSnapshotObjectsLocked();
+    ++snapshot_commit_rpcs_;
+    auto start = std::chrono::steady_clock::now();
+    for (auto& request : requests) {
+        // Let matches in between commits, as eviction does.
+        if (std::chrono::steady_clock::now() - start >= hold) {
+            lock.unlock();
+            lock.lock();
+            DrainLostSnapshotObjectsLocked();
+            start = std::chrono::steady_clock::now();
+        }
+        auto result = SnapshotCommitLocked(std::move(request), tenant);
+        results.push_back(result ? ErrorCode::OK : result.error());
+    }
+    return results;
+}
+
+tl::expected<void, ErrorCode> MasterService::SnapshotCommitLocked(
+    SnapshotCommitRequest request, const TenantId& tenant) {
     const std::string& id = request.id;
     if (id.empty() || id == request.parent) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    const TenantId& tenant = ResolveRequestTenantId(tenant_id);
     request.keys = Unique(std::move(request.keys));
     request.state_keys = Unique(std::move(request.state_keys));
     request.aliases = Unique(std::move(request.aliases));
@@ -223,9 +256,6 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommit(
                struct_pack::get_needed_size(record).size() <=
                    kMaxOpLogPayloadSize;
     };
-
-    std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
-    DrainLostSnapshotObjectsLocked();
     if (const auto* node = snapshot_table_.Find(id)) {
         if (node->tenant_id != tenant) {
             return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
@@ -238,10 +268,13 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommit(
         record.state_keys = request.state_keys;
         if (!fits(record))
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        if (!AcquireSnapshotRefsLocked(tenant, request.state_keys, true)) {
+        uint64_t state_bytes = 0;
+        if (!AcquireSnapshotRefsLocked(tenant, request.state_keys, true,
+                                       &state_bytes)) {
             return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
         }
-        snapshot_table_.AttachState(id, request.state_keys);
+        snapshot_table_.AttachState(id, request.state_keys, state_bytes);
+        ++snapshot_nodes_committed_;
         PersistSnapshotNodesLocked({id});
         return {};
     }
@@ -269,11 +302,14 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommit(
     if (!AcquireSnapshotRefsLocked(tenant, request.keys, true)) {
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
-    if (!AcquireSnapshotRefsLocked(tenant, request.state_keys, true)) {
+    uint64_t state_bytes = 0;
+    if (!AcquireSnapshotRefsLocked(tenant, request.state_keys, true,
+                                   &state_bytes)) {
         UnrefSnapshotObjectsLocked(tenant, request.keys, request.keys.size());
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
-    snapshot_table_.Insert(request, tenant);
+    snapshot_table_.Insert(request, tenant, state_bytes);
+    ++snapshot_nodes_committed_;
     PersistSnapshotNodesLocked({id});
     return {};
 }
@@ -482,8 +518,34 @@ bool MasterService::SnapshotPendingProtects(
                static_cast<int64_t>(FLAGS_snapshot_pending_timeout_ms);
 }
 
+void MasterService::MaybeLogSnapshotStats() {
+    const int64_t now_ms = SteadyMs();
+    int64_t last = snapshot_stats_logged_ms_;
+    if (now_ms - last < 10000 ||
+        !snapshot_stats_logged_ms_.compare_exchange_strong(last, now_ms)) {
+        return;
+    }
+    std::shared_lock<std::shared_mutex> lock(snapshot_mutex_);
+    if (snapshot_table_.Registry().empty()) return;
+    const auto& s = snapshot_table_.Stats();
+    LOG(INFO) << "[SNAPSHOT-STATS] commit_rpcs=" << snapshot_commit_rpcs_
+              << " nodes_committed=" << snapshot_nodes_committed_
+              << " nodes=" << snapshot_table_.Size()
+              << " nodes_with_state=" << snapshot_table_.NodesWithState()
+              << " states_dropped=" << s.dropped
+              << " states_dropped_never_read=" << s.dropped_never_read
+              << " state_bytes_dropped=" << s.bytes_dropped
+              << " state_byte_seconds_total=" << s.byte_seconds
+              << " state_byte_seconds_never_read=" << s.byte_seconds_never_read
+              << " waste_ratio="
+              << (s.byte_seconds > 0
+                      ? s.byte_seconds_never_read / s.byte_seconds
+                      : 0.0);
+}
+
 uint64_t MasterService::SnapshotLruEvict(bool allocation_pressure,
                                          uint64_t object_released_bytes) {
+    MaybeLogSnapshotStats();
     const StorageUsage usage = segment_manager_.GetMemoryUsage();
     const double capacity = static_cast<double>(usage.capacity_bytes);
     const double referenced = static_cast<double>(snapshot_referenced_bytes_);

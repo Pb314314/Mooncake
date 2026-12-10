@@ -318,6 +318,11 @@ class MasterServiceTestPeer {
         service.SnapshotLruEvict(allocation_pressure, object_released_bytes);
     }
 
+    static SnapshotTable::StateStats SnapshotStats(MasterService& service) {
+        std::shared_lock<std::shared_mutex> lock(service.snapshot_mutex_);
+        return service.snapshot_table_.Stats();
+    }
+
     static auto& SnapshotMutex(MasterService& service) {
         return service.snapshot_mutex_;
     }

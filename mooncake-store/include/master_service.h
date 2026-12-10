@@ -250,6 +250,11 @@ class MasterService {
     // id is touched if it has state, or gets `state_keys` as its state.
     tl::expected<void, ErrorCode> SnapshotCommit(SnapshotCommitRequest request,
                                                  const TenantId& tenant_id);
+    // Commits in order, releasing the snapshot lock between commits after
+    // --snapshot_evict_hold_us. Each is atomic on its own: a failure fails
+    // only the requests below it (their parent is missing).
+    std::vector<ErrorCode> SnapshotCommitBatch(
+        std::vector<SnapshotCommitRequest> requests, const TenantId& tenant_id);
     tl::expected<bool, ErrorCode> SnapshotRegister(
         const SnapshotNamespaceSpec& spec);
     SnapshotMatchResponse SnapshotMatch(const SnapshotMatchRequest& request);
@@ -1641,10 +1646,16 @@ class MasterService {
         NO_THREAD_SAFETY_ANALYSIS;
 
     // Snapshot tree. Helpers named *Locked run under snapshot_mutex_.
-    // References `keys` (all or none; readable or, on restore, present).
+    tl::expected<void, ErrorCode> SnapshotCommitLocked(
+        SnapshotCommitRequest request, const TenantId& tenant);
+    // References `keys` (all or none; readable or, on restore, present),
+    // adding their sizes to `bytes`.
     bool AcquireSnapshotRefsLocked(const TenantId& tenant_id,
                                    const std::vector<std::string>& keys,
-                                   bool require_readable);
+                                   bool require_readable,
+                                   uint64_t* bytes = nullptr);
+    // A [SNAPSHOT-STATS] line every 10 s (eviction thread).
+    void MaybeLogSnapshotStats();
     // Drops the references on the first `count` keys; deletes nothing.
     void UnrefSnapshotObjectsLocked(const TenantId& tenant_id,
                                     const std::vector<std::string>& keys,
@@ -1702,6 +1713,10 @@ class MasterService {
     std::unordered_set<std::string> snapshot_releasing_;
     std::unordered_set<std::string> snapshot_release_void_;
     std::mutex snapshot_evict_mutex_;  // one eviction batch at a time
+    // Under snapshot_mutex_.
+    uint64_t snapshot_commit_rpcs_{0};
+    uint64_t snapshot_nodes_committed_{0};
+    std::atomic<int64_t> snapshot_stats_logged_ms_{0};
 
     // Lease related members
     const uint64_t default_kv_lease_ttl_;     // in milliseconds

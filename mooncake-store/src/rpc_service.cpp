@@ -179,6 +179,20 @@ tl::expected<void, ErrorCode> WrappedMasterService::SnapshotCommit(
         });
 }
 
+tl::expected<std::vector<ErrorCode>, ErrorCode>
+WrappedMasterService::SnapshotCommitBatch(
+    const std::vector<SnapshotCommitRequest>& requests,
+    const std::string& tenant_id) {
+    return WithRequestTenant(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        [&](const TenantId& resolved_tenant_id)
+            -> tl::expected<std::vector<ErrorCode>, ErrorCode> {
+            return master_service_.SnapshotCommitBatch(requests,
+                                                       resolved_tenant_id);
+        });
+}
+
 tl::expected<bool, ErrorCode> WrappedMasterService::SnapshotRegister(
     const SnapshotNamespaceSpec& spec) {
     return master_service_.SnapshotRegister(spec);
@@ -2130,6 +2144,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::BatchExistKey,
         &WrappedMasterService::BatchProbeKey,
         &WrappedMasterService::SnapshotCommit,
+        &WrappedMasterService::SnapshotCommitBatch,
         &WrappedMasterService::SnapshotRegister,
         &WrappedMasterService::SnapshotMatch,
         &WrappedMasterService::MountLocalDiskSegment,

@@ -619,6 +619,10 @@ class PyClient {
         const SnapshotCommitRequest &) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
+    virtual tl::expected<std::vector<ErrorCode>, ErrorCode>
+    snapshot_commit_batch(const std::vector<SnapshotCommitRequest> &) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     virtual tl::expected<bool, ErrorCode> snapshot_register(
         const SnapshotNamespaceSpec &) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);

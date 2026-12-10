@@ -151,6 +151,8 @@ class MasterClient {
      */
     [[nodiscard]] tl::expected<void, ErrorCode> SnapshotCommit(
         const SnapshotCommitRequest& request);
+    [[nodiscard]] tl::expected<std::vector<ErrorCode>, ErrorCode>
+    SnapshotCommitBatch(const std::vector<SnapshotCommitRequest>& requests);
     [[nodiscard]] tl::expected<bool, ErrorCode> SnapshotRegister(
         const SnapshotNamespaceSpec& spec);
     [[nodiscard]] tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotMatch(

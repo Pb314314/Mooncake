@@ -308,7 +308,7 @@ TEST_F(MasterServiceSnapshotTest, EngineMatchLeasesTheHitForTheLoad) {
     auto service = MakeService(0.95, 1.0 / 16, 16 * kBlock, 500);
     ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 32, "state")));
     ASSERT_TRUE(service->SnapshotRegister(Spec("m", "kv", 16, "kv_prefix")));
-    for (const char* key : {"a", "sa", "p", "sp", "c"}) {
+    for (const char* key : {"a", "sa", "p", "c"}) {
         ASSERT_TRUE(Put(*service, key));
     }
     const std::string a = "st/" + H(1), p = "kv/" + H(0), c = "kv/" + H(1);
@@ -318,13 +318,9 @@ TEST_F(MasterServiceSnapshotTest, EngineMatchLeasesTheHitForTheLoad) {
     Evict(*service);  // no lease: evicted
     EXPECT_FALSE(Nodes(*service).count(a));
 
-    // kv_prefix: p is KV-only (interior); the engine's match leases it.
-    ASSERT_TRUE(Commit(*service, p, "", {"p"}, {"sp"}, 16));
+    // kv_prefix: the engine's match leases p, a leaf once c goes.
+    ASSERT_TRUE(Commit(*service, p, "", {"p"}, {}, 16));
     ASSERT_TRUE(Commit(*service, c, p, {"c"}, {}, 32));
-    ASSERT_TRUE(Commit(*service, c, p, {"c"}));  // touch: p is the tail
-    Evict(*service);
-    ASSERT_EQ(Nodes(*service),
-              (std::map<std::string, bool>{{p, false}, {c, true}}));
     request = MatchRequest("m", 1, 33);
     request.touch = true;
     EXPECT_EQ(service->SnapshotMatch(request).snapshot_id, p);
@@ -334,6 +330,31 @@ TEST_F(MasterServiceSnapshotTest, EngineMatchLeasesTheHitForTheLoad) {
     Evict(*service);  // lease expired
     EXPECT_TRUE(Nodes(*service).empty());
     ExpectInvariant(*service);
+}
+
+TEST_F(MasterServiceSnapshotTest, DroppedStatesAreAccounted) {
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 32, "state")));
+    for (const char* key : {"a", "sa", "b", "sb"}) {
+        ASSERT_TRUE(Put(*service, key));
+    }
+    const std::string a = "st/" + H(1);
+    ASSERT_TRUE(Commit(*service, a, "", {"a"}, {"sa"}, 32));
+    ASSERT_TRUE(Commit(*service, "b", "", {"b"}, {"sb"}));
+    auto request = MatchRequest("m", 2, 65);
+    request.touch = true;  // engine: a is read
+    ASSERT_EQ(service->SnapshotMatch(request).snapshot_id, a);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    Evict(*service);
+    Evict(*service);
+    ASSERT_TRUE(Nodes(*service).empty());
+    const auto stats = MasterServiceTestPeer::SnapshotStats(*service);
+    EXPECT_EQ(stats.dropped, 2u);
+    EXPECT_EQ(stats.dropped_never_read, 1u);
+    EXPECT_EQ(stats.bytes_dropped, 2 * kBlock);
+    EXPECT_GE(stats.byte_seconds, 2 * kBlock * 0.1);
+    EXPECT_GE(stats.byte_seconds_never_read, kBlock * 0.1);
+    EXPECT_LT(stats.byte_seconds_never_read, stats.byte_seconds);
 }
 
 TEST_F(MasterServiceSnapshotTest, PutFailureEvictsOneRoundNotTheTable) {
@@ -515,6 +536,65 @@ TEST_F(MasterServiceSnapshotTest, MatchKvPrefixResolvesAliases) {
     auto request = MatchRequest("m", 8, 129);
     request.block_hashes = Packed(100, 8);
     EXPECT_EQ(service->SnapshotMatch(request).m_tokens, 0u);  // other prefix
+}
+
+TEST_F(MasterServiceSnapshotTest, KvPrefixEvictionTrimsLeavesOneUnitAtATime) {
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "kv", 16, "kv_prefix")));
+    for (const char* key : {"p", "a1", "a2", "b1"}) {
+        ASSERT_TRUE(Put(*service, key));
+    }
+    auto unit = [&](int last, const std::string& parent,
+                    const std::string& key) {
+        std::vector<std::string> aliases;
+        for (int i = last - 3; i < last; ++i) aliases.push_back("kv/" + H(i));
+        return Commit(*service, "kv/" + H(last), parent, {key}, {},
+                      16 * (last % 100 + 1), aliases);
+    };
+    // Shared prefix p, session a's tail a1 -> a2, then session b's b1.
+    ASSERT_TRUE(unit(3, "", "p"));
+    ASSERT_TRUE(unit(7, "kv/" + H(3), "a1"));
+    ASSERT_TRUE(unit(11, "kv/" + H(7), "a2"));
+    ASSERT_TRUE(unit(107, "kv/" + H(3), "b1"));
+    auto a_tokens = [&] {
+        return service->SnapshotMatch(MatchRequest("m", 12, 1000)).m_tokens;
+    };
+    ASSERT_EQ(a_tokens(), 192u);
+
+    // a's unused tail goes first, a unit per victim; each parent stays.
+    Evict(*service);
+    EXPECT_EQ(a_tokens(), 128u);
+    Evict(*service);
+    EXPECT_EQ(a_tokens(), 64u);
+    EXPECT_EQ(Nodes(*service),
+              (std::map<std::string, bool>{{"kv/" + H(3), true},
+                                           {"kv/" + H(107), true}}));
+    // p is interior while b1 lives, then the last leaf.
+    Evict(*service);
+    EXPECT_EQ(Nodes(*service).count("kv/" + H(3)), 1u);
+    EXPECT_EQ(a_tokens(), 64u);
+    Evict(*service);
+    EXPECT_TRUE(Nodes(*service).empty());
+    EXPECT_FALSE(Exists(*service, "p"));
+}
+
+TEST_F(MasterServiceSnapshotTest, BatchCommitStopsBelowAFailure) {
+    auto service = MakeService();
+    for (const char* key : {"u0", "u1", "u3"}) ASSERT_TRUE(Put(*service, key));
+    std::vector<SnapshotCommitRequest> chain;
+    for (int i = 0; i < 4; ++i) {
+        chain.push_back({.id = "n" + std::to_string(i),
+                         .parent = i == 0 ? "" : "n" + std::to_string(i - 1),
+                         .keys = {"u" + std::to_string(i)}});
+    }
+    EXPECT_EQ(service->SnapshotCommitBatch(chain, TenantId::Default()),
+              (std::vector<ErrorCode>{ErrorCode::OK, ErrorCode::OK,
+                                      ErrorCode::OBJECT_NOT_FOUND,
+                                      ErrorCode::SNAPSHOT_PARENT_NOT_FOUND}));
+    EXPECT_EQ(Nodes(*service),
+              (std::map<std::string, bool>{{"n0", true}, {"n1", true}}));
+    EXPECT_TRUE(service->Remove("u3", TenantId::Default()).has_value());
+    ExpectInvariant(*service);
 }
 
 TEST_F(MasterServiceSnapshotTest, HintWalksThroughTombstones) {
