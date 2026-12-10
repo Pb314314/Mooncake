@@ -1668,8 +1668,9 @@ class MasterService {
         std::chrono::system_clock::time_point now) const;
     // Eviction thread: snapshot LRU eviction after ordinary object eviction,
     // in chunks bounded in time so matches wait at most one chunk.
-    void SnapshotLruEvict(bool allocation_pressure,
-                          uint64_t object_released_bytes);
+    // Returns the bytes it released.
+    uint64_t SnapshotLruEvict(bool allocation_pressure,
+                              uint64_t object_released_bytes);
 
     std::shared_mutex snapshot_mutex_;  // shared: match only
     static size_t SnapshotTombstoneCap();

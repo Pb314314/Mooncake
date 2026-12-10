@@ -335,6 +335,30 @@ TEST_F(MasterServiceSnapshotTest, EngineMatchLeasesTheHitForTheLoad) {
     ExpectInvariant(*service);
 }
 
+TEST_F(MasterServiceSnapshotTest, PutFailureEvictsOneRoundNotTheTable) {
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 32, "state")));
+    // Uncommitted puts (skipped by object eviction) and snapshot-referenced
+    // objects until a put fails: only the snapshot LRU can free anything.
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_TRUE(Put(*service, "eng@p" + std::to_string(i)));
+    }
+    int committed = 0;
+    for (; committed < 32; ++committed) {
+        const std::string key = "k" + std::to_string(committed);
+        if (!Put(*service, key)) break;
+        ASSERT_TRUE(
+            Commit(*service, "n" + std::to_string(committed), "", {key}));
+    }
+    ASSERT_GT(committed, 8);
+    ASSERT_LT(committed, 32);
+    EXPECT_TRUE(WaitFor(
+        [&] { return static_cast<int>(Nodes(*service).size()) < committed; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    // About eviction_ratio (1 MiB of 16) plus the excess over the target.
+    EXPECT_GE(static_cast<int>(Nodes(*service).size()), committed - 3);
+}
+
 TEST_F(MasterServiceSnapshotTest, PendingPutsSurviveObjectEvictionUntilCommit) {
     FLAGS_snapshot_pending_timeout_ms = 2000;
     auto service = MakeService(/*high_watermark=*/0.5, /*eviction_ratio=*/0.1);

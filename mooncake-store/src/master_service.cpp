@@ -9727,7 +9727,12 @@ void MasterService::EvictionThreadFunc() {
             }
             last_discard_time = now;
         }
-        SnapshotLruEvict(allocation_pressure, object_released_bytes);
+        if (SnapshotLruEvict(allocation_pressure, object_released_bytes) > 0 &&
+            allocation_pressure) {
+            // Snapshot eviction answered the allocation failure that object
+            // eviction could not (all referenced): do not evict again.
+            need_mem_eviction_.store(false, std::memory_order_relaxed);
+        }
 
         // The namespace policy's own round, such as a tenant over its OWN
         // watermark while the pool is still under the pool-wide one, so it is

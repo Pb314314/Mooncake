@@ -379,8 +379,8 @@ bool MasterService::SnapshotPendingProtects(
                static_cast<int64_t>(FLAGS_snapshot_pending_timeout_ms);
 }
 
-void MasterService::SnapshotLruEvict(bool allocation_pressure,
-                                     uint64_t object_released_bytes) {
+uint64_t MasterService::SnapshotLruEvict(bool allocation_pressure,
+                                         uint64_t object_released_bytes) {
     const StorageUsage usage = segment_manager_.GetMemoryUsage();
     const double capacity = static_cast<double>(usage.capacity_bytes);
     const double referenced = static_cast<double>(snapshot_referenced_bytes_);
@@ -440,6 +440,7 @@ void MasterService::SnapshotLruEvict(bool allocation_pressure,
         << " nodes=" << snapshot_table_.Size()
         << " nodes_with_state=" << snapshot_table_.NodesWithState()
         << " pending_bytes=" << snapshot_pending_bytes_;
+    return static_cast<uint64_t>(freed);
 }
 
 }  // namespace mooncake
