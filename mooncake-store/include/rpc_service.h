@@ -67,6 +67,7 @@ class WrappedMasterService {
         const SnapshotNamespaceSpec& spec);
     tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotMatch(
         const SnapshotMatchRequest& request);
+    SnapshotCheckReport CheckSnapshotTable();
 
     std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
         const std::vector<std::string>& keys,

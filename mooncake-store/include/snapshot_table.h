@@ -114,6 +114,35 @@ struct SnapshotNodeRecord {
 YLT_REFL(SnapshotNodeRecord, id, tenant_id, parent, keys, state_keys, has_state,
          aliases, position);
 
+// Test-only consistency report (MasterService::CheckSnapshotTable).
+struct SnapshotCheckReport {
+    uint64_t nodes{0};
+    uint64_t nodes_with_state{0};
+    uint64_t tombstones{0};
+    uint64_t orphan_nodes{0};        // parent not in the table
+    uint64_t missing_objects{0};     // listed, no object
+    uint64_t unreadable_objects{0};  // listed, no readable replica
+    uint64_t referenced_objects{0};  // distinct listed objects
+    uint64_t refcount_mismatches{0};  // snapshot_refs != listings
+    uint64_t leaked_refs{0};          // snapshot_refs > 0, listed by none
+    uint64_t referenced_bytes{0};
+    uint64_t referenced_bytes_counter{0};
+    uint64_t objects{0};
+    uint64_t pending_objects{0};
+    uint64_t stale_pending_objects{0};  // older than the pending timeout
+    uint64_t pending_bytes{0};
+    uint64_t pending_bytes_counter{0};
+    uint64_t released_objects{0};  // released, awaiting ordinary eviction
+    uint64_t released_bytes{0};
+    uint64_t released_bytes_counter{0};
+};
+YLT_REFL(SnapshotCheckReport, nodes, nodes_with_state, tombstones, orphan_nodes,
+         missing_objects, unreadable_objects, referenced_objects,
+         refcount_mismatches, leaked_refs, referenced_bytes,
+         referenced_bytes_counter, objects, pending_objects,
+         stale_pending_objects, pending_bytes, pending_bytes_counter,
+         released_objects, released_bytes, released_bytes_counter);
+
 // Ids with state least recently used first.
 struct SnapshotTableImage {
     std::vector<SnapshotNodeRecord> nodes;
@@ -192,6 +221,7 @@ class SnapshotTable {
     bool Lease(const std::string& id, int64_t until_ms);
     size_t Size() const { return nodes_.size(); }
     size_t NodesWithState() const { return lru_.size(); }
+    size_t Tombstones() const { return tombstones_.size(); }
 
     SnapshotTableImage Export() const;
     // Replaces the table with `image`. `acquire` references a node's

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <asio/executor_work_guard.hpp>
+#include <gflags/gflags.h>
 #include <glog/logging.h>
 #if __has_include(<jsoncpp/json/json.h>)
 #include <jsoncpp/json/json.h>
@@ -29,6 +30,8 @@
 #include "rpc_service.h"
 #include "types.h"
 #include "version.h"
+
+DECLARE_bool(snapshot_check_endpoint);
 
 namespace mooncake {
 
@@ -963,6 +966,16 @@ void MasterAdminServer::HandleSnapshotMatch(
     });
 }
 
+// GET /snapshot/check (only with --snapshot_check_endpoint): test-only
+// consistency report of the snapshot table.
+void MasterAdminServer::HandleSnapshotCheck(
+    coro_http::coro_http_request&, coro_http::coro_http_response& resp) {
+    WithActiveService(resp, [&](auto service) {
+        WriteJsonResponse(resp, coro_http::status_type::ok,
+                          service->CheckSnapshotTable());
+    });
+}
+
 void MasterAdminServer::HandleCreateDrainJob(
     coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
     CreateDrainJobRequest request;
@@ -1502,6 +1515,13 @@ void MasterAdminServer::RegisterHandler() {
         [this](coro_http_request& req, coro_http_response& resp) {
             HandleSnapshotMatch(req, resp);
         });
+    if (FLAGS_snapshot_check_endpoint) {
+        http_server_.set_http_handler<GET>(
+            "/snapshot/check",
+            [this](coro_http_request& req, coro_http_response& resp) {
+                HandleSnapshotCheck(req, resp);
+            });
+    }
     http_server_.set_http_handler<POST>(
         "/api/v1/soft_pin",
         [this](coro_http_request& req, coro_http_response& resp) {

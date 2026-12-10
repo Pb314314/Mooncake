@@ -20,6 +20,10 @@ DEFINE_uint64(snapshot_tombstone_cap, 1000000,
 DEFINE_uint64(snapshot_evict_hold_us, 500,
               "Snapshot LRU eviction releases the snapshot lock after about "
               "this long (at least one node), so matches wait at most that.");
+DEFINE_bool(snapshot_check_endpoint, false,
+            "Test only: serve GET /snapshot/check on the metrics port, a "
+            "consistency report of the snapshot table that holds off "
+            "eviction and snapshot mutations while it runs.");
 
 namespace mooncake {
 
@@ -333,6 +337,76 @@ SnapshotTableImage MasterService::ExportSnapshotTable() {
     std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
     DrainLostSnapshotObjectsLocked();
     return snapshot_table_.Export();
+}
+
+SnapshotCheckReport MasterService::CheckSnapshotTable() {
+    std::lock_guard<std::mutex> evict_lock(snapshot_evict_mutex_);
+    std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
+    DrainLostSnapshotObjectsLocked();
+    const SnapshotTableImage image = snapshot_table_.Export();
+    SnapshotCheckReport report;
+    report.nodes = image.nodes.size();
+    report.nodes_with_state = snapshot_table_.NodesWithState();
+    report.tombstones = snapshot_table_.Tombstones();
+    // Tenant-scoped key -> listings.
+    std::unordered_map<std::string, uint32_t> listed;
+    std::unordered_set<std::string> ids;
+    for (const auto& record : image.nodes) ids.insert(record.id);
+    for (const auto& record : image.nodes) {
+        if (!record.parent.empty() && ids.count(record.parent) == 0) {
+            ++report.orphan_nodes;
+        }
+        const TenantId tenant(record.tenant_id);
+        for (const auto& key : record.keys) {
+            ++listed[tenant.MakeScopedKey(key)];
+        }
+        if (record.has_state) {
+            for (const auto& key : record.state_keys) {
+                ++listed[tenant.MakeScopedKey(key)];
+            }
+        }
+    }
+    report.referenced_objects = listed.size();
+    report.referenced_bytes_counter = snapshot_referenced_bytes_;
+    report.pending_bytes_counter = snapshot_pending_bytes_;
+    report.released_bytes_counter = snapshot_released_bytes_;
+    const auto now = std::chrono::system_clock::now();
+    size_t found = 0;
+    std::shared_lock<std::shared_mutex> state_lock(master_state_mutex_);
+    namespaces_.Visit([&](const TenantId& tenant_id, metadata::Namespace& ns) {
+        for (auto object : ns.objects.ReadCursor()) {
+            const auto& metadata = object.metadata();
+            ++report.objects;
+            const std::string scoped = tenant_id.MakeScopedKey(
+                metadata.user_key.empty() ? object.key() : metadata.user_key);
+            auto it = listed.find(scoped);
+            if (it == listed.end()) {
+                if (metadata.snapshot_refs > 0) ++report.leaked_refs;
+            } else {
+                ++found;
+                if (metadata.snapshot_refs != it->second) {
+                    ++report.refcount_mismatches;
+                }
+                if (!HasReadableReplica(metadata)) {
+                    ++report.unreadable_objects;
+                }
+                report.referenced_bytes += metadata.TotalLength();
+            }
+            if (metadata.snapshot_released) {
+                ++report.released_objects;
+                report.released_bytes += metadata.TotalLength();
+            }
+            if (metadata.snapshot_pending_since_ms != 0) {
+                ++report.pending_objects;
+                report.pending_bytes += metadata.TotalLength();
+                if (!SnapshotPendingProtects(metadata, now)) {
+                    ++report.stale_pending_objects;
+                }
+            }
+        }
+    });
+    report.missing_objects = listed.size() - found;
+    return report;
 }
 
 void MasterService::RestoreSnapshotTable(const SnapshotTableImage& image) {
