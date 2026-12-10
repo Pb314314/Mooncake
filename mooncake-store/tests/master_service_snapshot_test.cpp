@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <map>
 #include <set>
 #include <thread>
@@ -357,6 +358,29 @@ TEST_F(MasterServiceSnapshotTest, PutFailureEvictsOneRoundNotTheTable) {
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     // About eviction_ratio (1 MiB of 16) plus the excess over the target.
     EXPECT_GE(static_cast<int>(Nodes(*service).size()), committed - 3);
+}
+
+TEST_F(MasterServiceSnapshotTest, MatchDoesNotWaitForEvictionReleases) {
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 32, "state")));
+    for (const char* key : {"k1", "s1", "k2"}) ASSERT_TRUE(Put(*service, key));
+    ASSERT_TRUE(Commit(*service, "st/" + H(1), "", {"k1"}, {"s1"}, 32));
+    ASSERT_TRUE(Commit(*service, "x", "", {"k2"}));
+    // Object releases need the metadata locks: hold them.
+    std::unique_lock state(MasterServiceTestPeer::MasterStateMutex(*service));
+    std::thread evict([&] { Evict(*service); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    auto match = std::async(std::launch::async, [&] {
+        return service->SnapshotMatch(MatchRequest("m", 2, 65));
+    });
+    const bool answered =
+        match.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+    state.unlock();
+    evict.join();
+    EXPECT_TRUE(answered);
+    EXPECT_EQ(match.get().error, 0);
+    EXPECT_EQ(Nodes(*service).size(), 1u);
+    ExpectInvariant(*service);
 }
 
 TEST_F(MasterServiceSnapshotTest, PendingPutsSurviveObjectEvictionUntilCommit) {

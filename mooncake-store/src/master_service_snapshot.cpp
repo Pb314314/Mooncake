@@ -99,34 +99,45 @@ void MasterService::UnrefSnapshotObjectsLocked(
 uint64_t MasterService::ApplySnapshotEffectsLocked(
     const SnapshotTable::Effects& effects,
     const std::unordered_set<std::string>& lost) {
+    const uint64_t freed = ReleaseSnapshotRefs(effects.released, lost, false);
+    PersistSnapshotNodesLocked(effects.changed);
+    return freed;
+}
+
+uint64_t MasterService::ReleaseSnapshotRefs(
+    const std::vector<std::pair<TenantId, std::string>>& released,
+    const std::unordered_set<std::string>& lost, bool evicting) {
+    if (released.empty()) return 0;
     uint64_t freed = 0;
-    if (!effects.released.empty()) {
-        std::shared_lock<std::shared_mutex> state_lock(master_state_mutex_);
-        const auto now = std::chrono::system_clock::now();
-        for (const auto& [tenant_id, key] : effects.released) {
-            // A lost key may hold an unrelated new object by now.
-            if (lost.count(tenant_id.MakeScopedKey(key)) > 0) continue;
-            MetadataAccessorRW accessor(this, ObjectIdentity{tenant_id, key});
-            if (!accessor.IsPublished() || accessor.Get().snapshot_refs == 0) {
-                continue;
-            }
-            auto& metadata = accessor.Get();
-            if (--metadata.snapshot_refs > 0) continue;
-            snapshot_referenced_bytes_ -= metadata.TotalLength();
-            freed += metadata.TotalLength();
-            // An object still leased or pinned is left to ordinary eviction.
-            if (metadata.IsHardPinned() ||
-                !CheckRemovable(metadata, accessor.GetState(), false, now)) {
-                continue;
-            }
-            if (enable_ha_ && enable_oplog_) {
-                (void)MarkRemovedAndPersist(tenant_id, key, metadata);
-            } else {
-                accessor.Erase();
-            }
+    std::shared_lock<std::shared_mutex> state_lock(master_state_mutex_);
+    const auto now = std::chrono::system_clock::now();
+    for (const auto& [tenant_id, key] : released) {
+        const std::string scoped = tenant_id.MakeScopedKey(key);
+        // A lost key may hold an unrelated new object by now.
+        if (lost.count(scoped) > 0) continue;
+        MetadataAccessorRW accessor(this, ObjectIdentity{tenant_id, key});
+        if (evicting) {
+            std::lock_guard<std::mutex> lost_lock(snapshot_lost_mutex_);
+            if (snapshot_release_void_.count(scoped) > 0) continue;
+        }
+        if (!accessor.IsPublished() || accessor.Get().snapshot_refs == 0) {
+            continue;
+        }
+        auto& metadata = accessor.Get();
+        if (--metadata.snapshot_refs > 0) continue;
+        snapshot_referenced_bytes_ -= metadata.TotalLength();
+        freed += metadata.TotalLength();
+        // An object still leased or pinned is left to ordinary eviction.
+        if (metadata.IsHardPinned() ||
+            !CheckRemovable(metadata, accessor.GetState(), false, now)) {
+            continue;
+        }
+        if (enable_ha_ && enable_oplog_) {
+            (void)MarkRemovedAndPersist(tenant_id, key, metadata);
+        } else {
+            accessor.Erase();
         }
     }
-    PersistSnapshotNodesLocked(effects.changed);
     return freed;
 }
 
@@ -154,7 +165,12 @@ void MasterService::NoteSnapshotObjectErased(const TenantId& tenant_id,
     // depended on it at its next mutation or eviction round.
     snapshot_referenced_bytes_ -= metadata.TotalLength();
     std::lock_guard<std::mutex> lock(snapshot_lost_mutex_);
-    snapshot_lost_.insert(tenant_id.MakeScopedKey(key));
+    std::string scoped = tenant_id.MakeScopedKey(key);
+    // An eviction batch's pending releases were on this (gone) object.
+    if (snapshot_releasing_.count(scoped) > 0) {
+        snapshot_release_void_.insert(scoped);
+    }
+    snapshot_lost_.insert(std::move(scoped));
 }
 
 void MasterService::DrainLostSnapshotObjectsLocked() {
@@ -405,41 +421,71 @@ uint64_t MasterService::SnapshotLruEvict(bool allocation_pressure,
     }
     wanted = std::min(wanted, referenced);
 
-    std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
-    DrainLostSnapshotObjectsLocked();
-    const auto hold = std::chrono::microseconds(FLAGS_snapshot_evict_hold_us);
-    double freed = 0;
-    size_t leaves = 0, interior = 0;
-    auto more = [&] {
-        return freed < wanted && snapshot_table_.NodesWithState() > 0;
-    };
-    while (more()) {
-        const auto start = std::chrono::steady_clock::now();
-        do {
-            const std::string* victim = snapshot_table_.LruVictim(SteadyMs());
-            if (victim == nullptr) {
-                wanted = freed;  // the rest is leased
-                break;
-            }
-            const std::string id = *victim;
-            ++(snapshot_table_.Find(id)->children.empty() ? leaves : interior);
-            SnapshotTable::Effects effects;
-            snapshot_table_.DropState(id, &effects);
-            freed += ApplySnapshotEffectsLocked(effects);
-        } while (more() && std::chrono::steady_clock::now() - start < hold);
-        if (!more()) break;
-        // The lock is not fair: sleep so that waiting matches get it.
-        lock.unlock();
-        std::this_thread::sleep_for(kSnapshotEvictYield);
-        lock.lock();
+    std::lock_guard<std::mutex> evict_lock(snapshot_evict_mutex_);
+    bool lost_pending;
+    {
+        std::lock_guard<std::mutex> lost_lock(snapshot_lost_mutex_);
+        lost_pending = !snapshot_lost_.empty();
+    }
+    if (lost_pending && wanted <= 0) {
+        std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
         DrainLostSnapshotObjectsLocked();
     }
-    LOG_IF(INFO, leaves + interior > 0)
-        << "[SNAPSHOT-EVICT] leaves=" << leaves << " interior=" << interior
-        << " freed_bytes=" << freed << " wanted=" << wanted
-        << " nodes=" << snapshot_table_.Size()
-        << " nodes_with_state=" << snapshot_table_.NodesWithState()
-        << " pending_bytes=" << snapshot_pending_bytes_;
+    const auto hold = std::chrono::microseconds(FLAGS_snapshot_evict_hold_us);
+    double freed = 0;
+    size_t leaves = 0, interior = 0, victims = 0, batch = 1;
+    while (freed < wanted) {
+        SnapshotTable::Effects effects;
+        size_t taken = 0;
+        {
+            std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
+            const auto start = std::chrono::steady_clock::now();
+            DrainLostSnapshotObjectsLocked();
+            const int64_t now_ms = SteadyMs();
+            while (taken < batch &&
+                   (taken == 0 ||
+                    std::chrono::steady_clock::now() - start < hold)) {
+                const std::string* victim = snapshot_table_.LruVictim(now_ms);
+                if (victim == nullptr) break;  // none, or all leased
+                const std::string id = *victim;
+                ++(snapshot_table_.Find(id)->children.empty() ? leaves
+                                                              : interior);
+                snapshot_table_.DropState(id, &effects);
+                ++taken;
+            }
+            PersistSnapshotNodesLocked(effects.changed);
+            std::lock_guard<std::mutex> lost_lock(snapshot_lost_mutex_);
+            for (const auto& [tenant_id, key] : effects.released) {
+                snapshot_releasing_.insert(tenant_id.MakeScopedKey(key));
+            }
+        }
+        // Object releases wait on key locks that ordinary eviction holds:
+        // without the snapshot lock, so matches never wait for them.
+        freed += ReleaseSnapshotRefs(effects.released, {}, true);
+        {
+            std::lock_guard<std::mutex> lost_lock(snapshot_lost_mutex_);
+            snapshot_releasing_.clear();
+            snapshot_release_void_.clear();
+        }
+        if (taken == 0) break;
+        victims += taken;
+        // Size the next chunk by the bytes a victim has released so far.
+        batch = freed > 0
+                    ? std::clamp<size_t>(static_cast<size_t>((wanted - freed) *
+                                                             victims / freed) +
+                                             1,
+                                         1, size_t{1} << 16)
+                    : std::min(batch * 2, size_t{1} << 16);
+        if (freed < wanted) std::this_thread::sleep_for(kSnapshotEvictYield);
+    }
+    if (leaves + interior > 0) {
+        std::shared_lock<std::shared_mutex> lock(snapshot_mutex_);
+        LOG(INFO) << "[SNAPSHOT-EVICT] leaves=" << leaves
+                  << " interior=" << interior << " freed_bytes=" << freed
+                  << " wanted=" << wanted << " nodes=" << snapshot_table_.Size()
+                  << " nodes_with_state=" << snapshot_table_.NodesWithState()
+                  << " pending_bytes=" << snapshot_pending_bytes_;
+    }
     return static_cast<uint64_t>(freed);
 }
 

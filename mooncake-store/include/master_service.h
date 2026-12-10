@@ -1652,6 +1652,11 @@ class MasterService {
     uint64_t ApplySnapshotEffectsLocked(
         const SnapshotTable::Effects& effects,
         const std::unordered_set<std::string>& lost = {});
+    // The releases alone. `evicting`: the eviction thread's batch, run
+    // without snapshot_mutex_; skips keys erased since the table update.
+    uint64_t ReleaseSnapshotRefs(
+        const std::vector<std::pair<TenantId, std::string>>& released,
+        const std::unordered_set<std::string>& lost, bool evicting);
     void PersistSnapshotNodesLocked(const std::vector<std::string>& ids);
     void DrainLostSnapshotObjectsLocked();
     bool SnapshotObjectReadable(const TenantId& tenant_id,
@@ -1667,8 +1672,9 @@ class MasterService {
         const ObjectMetadata& metadata,
         std::chrono::system_clock::time_point now) const;
     // Eviction thread: snapshot LRU eviction after ordinary object eviction,
-    // in chunks bounded in time so matches wait at most one chunk.
-    // Returns the bytes it released.
+    // in chunks bounded in time so matches wait at most one chunk; object
+    // releases run after each chunk, outside the lock. Returns the bytes
+    // it released.
     uint64_t SnapshotLruEvict(bool allocation_pressure,
                               uint64_t object_released_bytes);
 
@@ -1685,6 +1691,11 @@ class MasterService {
     // lock.
     std::mutex snapshot_lost_mutex_;
     std::unordered_set<std::string> snapshot_lost_;
+    // Under snapshot_lost_mutex_: keys of the eviction batch whose releases
+    // run outside snapshot_mutex_, and those erased meanwhile.
+    std::unordered_set<std::string> snapshot_releasing_;
+    std::unordered_set<std::string> snapshot_release_void_;
+    std::mutex snapshot_evict_mutex_;  // one eviction batch at a time
 
     // Lease related members
     const uint64_t default_kv_lease_ttl_;     // in milliseconds
