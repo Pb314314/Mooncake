@@ -60,6 +60,7 @@
 #include "ha/oplog/ordered_oplog_writer.h"
 #include "allocator.h"
 #include "metadata_store.h"
+#include "snapshot_table.h"
 
 namespace mooncake {
 
@@ -83,6 +84,7 @@ class PrefetchTaskMasterTest;
 /*
  * @brief MasterService is the main class for the master server.
  * Lock order: To avoid deadlocks, the following lock order should be followed:
+ * 0. snapshot_mutex_
  * 1. client_mutex_
  * 2. the namespace policy's admission token (NamespacePolicy::AdmitWrite;
  *    the tenant quota policy's policy lock)
@@ -242,6 +244,16 @@ class MasterService {
      */
     auto ExistKey(const std::string& key, const TenantId& tenant_id)
         -> tl::expected<bool, ErrorCode>;
+
+    // Snapshot tree (snapshot_table.h). Commit is atomic: every key must be
+    // a readable object of `tenant_id`, else nothing changes. An existing
+    // id is touched if it has state, or gets `state_keys` as its state.
+    tl::expected<void, ErrorCode> SnapshotCommit(SnapshotCommitRequest request,
+                                                 const TenantId& tenant_id);
+    tl::expected<bool, ErrorCode> SnapshotRegister(
+        const SnapshotNamespaceSpec& spec);
+    SnapshotMatchResponse SnapshotMatch(const SnapshotMatchRequest& request);
+    SnapshotTableImage ExportSnapshotTable();
 
     std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
         const std::vector<std::string>& keys, const TenantId& tenant_id);
@@ -1150,7 +1162,8 @@ class MasterService {
     // `evict_ratio_lowerbound`. It consumes the allocation-pressure signal and
     // raises it again when the round could free nothing that was there to
     // free.
-    void BatchEvict(double evict_ratio_target, double evict_ratio_lowerbound);
+    void BatchEvict(double evict_ratio_target, double evict_ratio_lowerbound,
+                    uint64_t* released_bytes = nullptr);
     void NoFBatchEvict(double evict_ratio_target,
                        double evict_ratio_lowerbound);
     using NamespaceEvictionResult = StoreControl::EvictionResult;
@@ -1623,6 +1636,54 @@ class MasterService {
         ObjectMetadata& metadata, route::ObjectState& state,
         const std::vector<ReplicaID>& removed_replica_ids)
         NO_THREAD_SAFETY_ANALYSIS;
+
+    // Snapshot tree. Helpers named *Locked run under snapshot_mutex_.
+    // References `keys` (all or none; readable or, on restore, present).
+    bool AcquireSnapshotRefsLocked(const TenantId& tenant_id,
+                                   const std::vector<std::string>& keys,
+                                   bool require_readable);
+    // Drops the references on the first `count` keys; deletes nothing.
+    void UnrefSnapshotObjectsLocked(const TenantId& tenant_id,
+                                    const std::vector<std::string>& keys,
+                                    size_t count);
+    void RefreshSnapshotKeyPrefixesLocked();
+    // Releases references, deletes objects left unreferenced (skipping keys
+    // in `lost`) and logs the changed nodes; returns the bytes freed.
+    uint64_t ApplySnapshotEffectsLocked(
+        const SnapshotTable::Effects& effects,
+        const std::unordered_set<std::string>& lost = {});
+    void PersistSnapshotNodesLocked(const std::vector<std::string>& ids);
+    void DrainLostSnapshotObjectsLocked();
+    bool SnapshotObjectReadable(const TenantId& tenant_id,
+                                const std::string& key);
+    void RestoreSnapshotTable(const SnapshotTableImage& image);
+    // Under the object's key lock.
+    void NoteSnapshotObjectErased(const TenantId& tenant_id,
+                                  const std::string& key,
+                                  ObjectMetadata& metadata);
+    void MarkSnapshotPending(ObjectMetadata& metadata, const std::string& key);
+    void ClearSnapshotPending(ObjectMetadata& metadata);
+    bool SnapshotPendingProtects(
+        const ObjectMetadata& metadata,
+        std::chrono::system_clock::time_point now) const;
+    // Eviction thread: snapshot LRU eviction after ordinary object eviction,
+    // in chunks bounded in time so matches wait at most one chunk.
+    void SnapshotLruEvict(bool allocation_pressure,
+                          uint64_t object_released_bytes);
+
+    std::shared_mutex snapshot_mutex_;  // shared: match only
+    static size_t SnapshotTombstoneCap();
+    SnapshotTable snapshot_table_{SnapshotTombstoneCap()};  // snapshot_mutex_
+    // Bytes of referenced / pending objects.
+    std::atomic<uint64_t> snapshot_referenced_bytes_{0};
+    std::atomic<uint64_t> snapshot_pending_bytes_{0};
+    // Registered key prefixes; a leaf lock.
+    mutable std::shared_mutex snapshot_prefix_mutex_;
+    std::vector<std::string> snapshot_key_prefixes_;
+    // Tenant-scoped keys of referenced objects erased underneath; a leaf
+    // lock.
+    std::mutex snapshot_lost_mutex_;
+    std::unordered_set<std::string> snapshot_lost_;
 
     // Lease related members
     const uint64_t default_kv_lease_ttl_;     // in milliseconds

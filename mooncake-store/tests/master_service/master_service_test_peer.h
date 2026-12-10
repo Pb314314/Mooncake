@@ -311,6 +311,13 @@ class MasterServiceTestPeer {
         return service.segment_manager_;
     }
 
+    // One snapshot LRU eviction round, as the eviction thread runs it.
+    static void SnapshotLruEvict(MasterService& service,
+                                 bool allocation_pressure,
+                                 uint64_t object_released_bytes) {
+        service.SnapshotLruEvict(allocation_pressure, object_released_bytes);
+    }
+
     static auto& MasterStateMutex(MasterService& service) {
         return service.master_state_mutex_;
     }

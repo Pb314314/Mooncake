@@ -545,6 +545,19 @@ class Client {
      * @param keys Vector of keys to check
      * @return Vector of existence results for each key
      */
+    tl::expected<void, ErrorCode> SnapshotCommit(
+        const SnapshotCommitRequest& request) {
+        return master_client_.SnapshotCommit(request);
+    }
+    tl::expected<bool, ErrorCode> SnapshotRegister(
+        const SnapshotNamespaceSpec& spec) {
+        return master_client_.SnapshotRegister(spec);
+    }
+    tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotMatch(
+        const SnapshotMatchRequest& request) {
+        return master_client_.SnapshotMatch(request);
+    }
+
     std::vector<tl::expected<bool, ErrorCode>> BatchIsExist(
         const std::vector<std::string>& keys);
 

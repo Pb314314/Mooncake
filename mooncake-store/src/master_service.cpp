@@ -177,6 +177,11 @@ struct MasterService::MemoryEviction {
                 return tl::make_unexpected(
                     eviction::SkipReason::kExternalEvict);
             }
+            if (service_.SnapshotPendingProtects(candidate.metadata,
+                                                 candidate.now)) {
+                return tl::make_unexpected(
+                    eviction::SkipReason::kSnapshotPending);
+            }
             if (service_.IsSoftPinActive(candidate.metadata, candidate.now)) {
                 if (!allow_soft_pinned_) {
                     return tl::make_unexpected(
@@ -2204,6 +2209,7 @@ void MasterService::EraseMetadata(
     if (erase_mode == EraseMode::kFull) {
         ns.BeforeTearDown(hold);
     }
+    NoteSnapshotObjectErased(tenant_id, key, metadata);
 
     // Preserve the publisher's state while a size-changing upsert temporarily
     // removes the old metadata. A complete erase emits one remove event per
@@ -3758,6 +3764,14 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyState(
     auto result = RestoreFromStandbyStateCore(
         legacy_objects, metadata_store, initial_oplog_sequence_id, segments,
         chunk_object_count, expected_max_replica_id, legacy_weight_metadata);
+    if (result.has_value()) {
+        RestoreSnapshotTable(
+            metadata_store != nullptr ? metadata_store->SnapshotNodes()
+            : legacy_weight_metadata != nullptr
+                ? legacy_weight_metadata->snapshot_table.value_or(
+                      SnapshotTableImage{})
+                : SnapshotTableImage{});
+    }
 
     lifecycle_state_.store(result.has_value() ? RestoreLifecycleState::kReady
                                               : RestoreLifecycleState::kFailed,
@@ -5630,6 +5644,7 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
     SyncCacheTotalAccounting(metadata);
     // TODO: add inc_nof_cache_nums() (ranhaojia)
     metadata.GrantReadLease(std::chrono::milliseconds::zero());
+    MarkSnapshotPending(metadata, key);
     PublishKvStored(key, metadata, object_id.tenant_id);
 
     if (enable_oplog_ && ordered_oplog_writer_) {
@@ -6030,6 +6045,11 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
             if (accessor.IsPublished()) {
                 auto& metadata = accessor.Get();
                 auto& state = accessor.GetState();
+
+                // A committed snapshot's block is immutable.
+                if (metadata.IsSnapshotReferenced()) {
+                    return tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
+                }
 
                 // Reject if a Copy/Move task is actively reading this key's
                 // replicas.
@@ -7446,6 +7466,10 @@ tl::expected<void, ErrorCode> MasterService::CheckRemovable(
     const ObjectMetadata& metadata, const route::ObjectState& state, bool force,
     std::chrono::system_clock::time_point now) {
     if (!force && !metadata.IsLeaseExpired(now)) {
+        return tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
+    }
+    // A block of a committed snapshot goes only with its last snapshot.
+    if (metadata.IsSnapshotReferenced()) {
         return tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
     }
     /**
@@ -9665,6 +9689,12 @@ void MasterService::EvictionThreadFunc() {
             continue;
         }
 
+        // Ordinary objects go first, then the snapshot LRU.
+        const bool allocation_pressure =
+            need_mem_eviction_.load(std::memory_order_relaxed) &&
+            eviction_ratio_ > 0.0;
+        uint64_t object_released_bytes = 0;
+
         const auto now = std::chrono::system_clock::now();
         double used_ratio = segment_manager_.GetMemoryUsage().used_ratio();
         if (used_ratio > eviction_high_watermark_ratio_ ||
@@ -9679,7 +9709,8 @@ void MasterService::EvictionThreadFunc() {
             double evict_ratio_lowerbound =
                 std::max(evict_ratio_target * 0.5,
                          used_ratio - eviction_high_watermark_ratio_);
-            BatchEvict(evict_ratio_target, evict_ratio_lowerbound);
+            BatchEvict(evict_ratio_target, evict_ratio_lowerbound,
+                       &object_released_bytes);
             LOG(INFO) << "[EVICT-DONE] BatchEvict execution completed.";
             last_discard_time = now;
         } else if (now - last_discard_time > put_start_release_timeout_sec_) {
@@ -9696,6 +9727,7 @@ void MasterService::EvictionThreadFunc() {
             }
             last_discard_time = now;
         }
+        SnapshotLruEvict(allocation_pressure, object_released_bytes);
 
         // The namespace policy's own round, such as a tenant over its OWN
         // watermark while the pool is still under the pool-wide one, so it is
@@ -10017,7 +10049,8 @@ MasterService::NamespaceEvictionResult MasterService::EvictNamespaceMemory(
 }
 
 void MasterService::BatchEvict(double evict_ratio_target,
-                               double evict_ratio_lowerbound) {
+                               double evict_ratio_lowerbound,
+                               uint64_t* released_bytes) {
     // Consume the allocation-pressure signal before this round. A new failure
     // during the round remains visible to the next iteration.
     const bool allocation_pressure =
@@ -10036,6 +10069,7 @@ void MasterService::BatchEvict(double evict_ratio_target,
         eviction::Scope::All(),
         eviction::ObjectGoal{.target_ratio = evict_ratio_target,
                              .min_ratio = evict_ratio_lowerbound});
+    if (released_bytes != nullptr) *released_bytes = report.released_bytes;
     const bool made_progress = report.MadeProgress() || released_discarded > 0;
     if (allocation_pressure && !report.stopped && !made_progress &&
         report.filed > 0) {
@@ -11784,7 +11818,7 @@ std::string MasterService::SerializeMetadataForOpLogFromReplicaDescriptors(
     payload.group_id = metadata.group_id;
     payload.session_id = metadata.session_id;
     payload.data_type = metadata.data_type;
-    payload.hard_pinned = metadata.IsHardPinned();
+    payload.hard_pinned = metadata.hard_pinned;
     payload.object_checksum = metadata.GetPart(0).checksum();
     payload.residency_affinity_id = metadata.residency_affinity_id;
     auto result = struct_pack::serialize(payload);

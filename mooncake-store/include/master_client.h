@@ -21,6 +21,7 @@
 #include "segment.h"
 #include "types.h"
 #include "rpc_types.h"
+#include "snapshot_table.h"
 #include "master_metric_manager.h"
 #include "store_rpc_client_io_context.h"
 #include "task_manager.h"
@@ -148,6 +149,13 @@ class MasterClient {
      * @param object_keys Vector of keys to query
      * @return Vector containing existence status for each key
      */
+    [[nodiscard]] tl::expected<void, ErrorCode> SnapshotCommit(
+        const SnapshotCommitRequest& request);
+    [[nodiscard]] tl::expected<bool, ErrorCode> SnapshotRegister(
+        const SnapshotNamespaceSpec& spec);
+    [[nodiscard]] tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotMatch(
+        const SnapshotMatchRequest& request);
+
     [[nodiscard]] std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
         const std::vector<std::string>& object_keys);
 

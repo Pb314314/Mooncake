@@ -482,6 +482,16 @@ inline int to_py_ret(ErrorCode error_code) {
     return static_cast<int>(error_code);
 }
 
+inline std::string to_hex(const std::string &bytes) {
+    static constexpr char kDigits[] = "0123456789abcdef";
+    std::string out;
+    for (unsigned char c : bytes) {
+        out.push_back(kDigits[c >> 4]);
+        out.push_back(kDigits[c & 0xf]);
+    }
+    return out;
+}
+
 // View a Python buffer as the bytes it covers. `buffer_info::size` counts
 // elements, not bytes, so the byte length is size * itemsize; a span cannot
 // describe a non-contiguous buffer, so those are rejected. Call this before
@@ -2685,6 +2695,103 @@ PYBIND11_MODULE(_store, m) {
             "best-effort SSD-to-DRAM promotion for keys that only have "
             "LOCAL_DISK replicas. Returns list of results: 1 if "
             "exists, 0 if not exists, -1 if error")
+        .def(
+            "snapshot_register",
+            [](MooncakeStorePyWrapper &self, const std::string &model_key,
+               const std::string &ns, uint32_t granularity,
+               uint32_t hash_block_size, uint32_t lookahead,
+               const std::string &resume, const std::string &hash_algo,
+               const py::bytes &none_hash,
+               const std::vector<std::string> &key_prefixes) {
+                const SnapshotNamespaceSpec spec{
+                    .model_key = model_key,
+                    .ns = ns,
+                    .granularity = granularity,
+                    .hash_block_size = hash_block_size,
+                    .hash_algo = hash_algo,
+                    .none_hash = to_hex(std::string(none_hash)),
+                    .lookahead = lookahead,
+                    .resume = resume,
+                    .key_prefixes = key_prefixes};
+                py::gil_scoped_release release;
+                auto result = self.store_->snapshot_register(spec);
+                return result ? 0 : toInt(result.error());
+            },
+            py::arg("model_key"), py::arg("namespace"), py::arg("granularity"),
+            py::arg("hash_block_size"), py::arg("lookahead") = 0,
+            py::arg("resume") = "state", py::kw_only(), py::arg("hash_algo"),
+            py::arg("none_hash"),
+            py::arg("key_prefixes") = std::vector<std::string>{},
+            "Register a snapshot namespace for snapshot_match; idempotent. "
+            "Returns 0 or a negative ErrorCode.")
+        .def(
+            "snapshot_commit",
+            [](MooncakeStorePyWrapper &self, const std::string &id,
+               const std::string &parent, const std::vector<std::string> &keys,
+               const std::vector<std::string> &state_keys,
+               const std::vector<std::string> &aliases, uint64_t position) {
+                const SnapshotCommitRequest request{.id = id,
+                                                    .parent = parent,
+                                                    .keys = keys,
+                                                    .state_keys = state_keys,
+                                                    .aliases = aliases,
+                                                    .position = position};
+                py::gil_scoped_release release;
+                auto result = self.store_->snapshot_commit(request);
+                return result ? 0 : toInt(result.error());
+            },
+            py::arg("id"), py::arg("parent"), py::arg("keys"),
+            py::arg("state_keys"),
+            py::arg("aliases") = std::vector<std::string>{},
+            py::arg("position") = 0,
+            "Commit snapshot node `id` atomically. Returns 0 or a negative "
+            "ErrorCode.")
+        .def(
+            "snapshot_match",
+            [](MooncakeStorePyWrapper &self, const std::string &model_key,
+               const std::vector<py::bytes> &block_hashes, uint64_t num_tokens,
+               const std::string &hash_algo, uint32_t hash_block_size,
+               const py::bytes &none_hash, const std::string &hint_id,
+               uint64_t hash_offset, bool touch) {
+                SnapshotMatchRequest request{
+                    .model_key = model_key,
+                    .hash_algo = hash_algo,
+                    .hash_block_size = hash_block_size,
+                    .none_hash = to_hex(std::string(none_hash)),
+                    .num_tokens = num_tokens,
+                    .hint_id = hint_id,
+                    .hash_offset = hash_offset,
+                    .touch = touch};
+                for (const auto &hash : block_hashes) {
+                    request.block_hashes.push_back(to_hex(std::string(hash)));
+                }
+                tl::expected<SnapshotMatchResponse, ErrorCode> result;
+                {
+                    py::gil_scoped_release release;
+                    result = self.store_->snapshot_match(request);
+                }
+                SnapshotMatchResponse r =
+                    result ? *result : SnapshotMatchResponse{};
+                if (!result) r.error = toInt(result.error());
+                py::dict out;
+                out["error"] = r.error;
+                out["m_tokens"] = r.m_tokens;
+                out["snapshot_id"] = r.snapshot_id;
+                out["namespace"] = r.ns;
+                out["epoch"] = r.epoch;
+                out["hint_used"] = r.hint_used;
+                out["hash_algo"] = r.hash_algo;
+                out["hash_block_size"] = r.hash_block_size;
+                out["none_hash"] = r.none_hash;
+                return out;
+            },
+            py::arg("model_key"), py::arg("block_hashes"),
+            py::arg("num_tokens"), py::kw_only(), py::arg("hash_algo"),
+            py::arg("hash_block_size"), py::arg("none_hash"),
+            py::arg("hint_id") = "", py::arg("hash_offset") = 0,
+            py::arg("touch") = false,
+            "Deepest resume point for a request's block hashes (bytes). "
+            "Returns a dict; `error` is 0 or a negative ErrorCode.")
         .def(
             "probe_key",
             [](MooncakeStorePyWrapper &self, const std::string &key) {

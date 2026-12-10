@@ -898,6 +898,44 @@ async_simple::coro::Lazy<void> MasterAdminServer::HandleExpandDfsShards(
                       HttpDfsShardCountResponse{true, *result});
 }
 
+// POST /snapshot/match: SnapshotMatchRequest as JSON (hex hashes) ->
+// SnapshotMatchResponse; 404 unknown model, 409 hash mismatch, 400 bad input.
+void MasterAdminServer::HandleSnapshotMatch(
+    coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
+    SnapshotMatchRequest request;
+    try {
+        struct_json::from_json(request, req.get_body());
+    } catch (const std::exception& e) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS,
+                           std::string("Invalid JSON body: ") + e.what());
+        return;
+    }
+    auto lower = [](std::string& s) {
+        std::transform(s.begin(), s.end(), s.begin(),
+                       [](unsigned char c) { return std::tolower(c); });
+    };
+    lower(request.none_hash);
+    for (auto& hash : request.block_hashes) lower(hash);
+    WithActiveService(resp, [&](auto service) {
+        auto result = service->SnapshotMatch(request);
+        if (!result) {
+            WriteErrorResponse(resp, ErrorCodeToHttpStatus(result.error()),
+                               result.error());
+            return;
+        }
+        const auto error = static_cast<ErrorCode>(result->error);
+        WriteJsonResponse(resp,
+                          error == ErrorCode::OK ? coro_http::status_type::ok
+                          : error == ErrorCode::SNAPSHOT_MODEL_NOT_REGISTERED
+                              ? coro_http::status_type::not_found
+                          : error == ErrorCode::SNAPSHOT_HASH_MISMATCH
+                              ? coro_http::status_type::conflict
+                              : ErrorCodeToHttpStatus(error),
+                          *result);
+    });
+}
+
 void MasterAdminServer::HandleCreateDrainJob(
     coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
     CreateDrainJobRequest request;
@@ -1432,6 +1470,11 @@ void MasterAdminServer::HandleRemoveAll(coro_http::coro_http_request& req,
 void MasterAdminServer::RegisterHandler() {
     using namespace coro_http;
 
+    http_server_.set_http_handler<POST>(
+        "/snapshot/match",
+        [this](coro_http_request& req, coro_http_response& resp) {
+            HandleSnapshotMatch(req, resp);
+        });
     http_server_.set_http_handler<POST>(
         "/api/v1/soft_pin",
         [this](coro_http_request& req, coro_http_response& resp) {
