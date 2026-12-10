@@ -416,15 +416,15 @@ class RealClient : public PyClient {
         const std::string &id, const std::string &parent,
         const std::vector<std::string> &keys,
         const std::vector<std::string> &state_keys, const std::string &meta,
-        const std::vector<std::string> &aliases) override;
+        const std::vector<std::string> &aliases, uint64_t position) override;
     tl::expected<bool, ErrorCode> snapshot_register(
         const SnapshotNamespaceSpec &spec) override;
     tl::expected<std::vector<SnapshotNamespaceSpec>, ErrorCode>
     snapshot_registry(const std::string &model_key) override;
     tl::expected<SnapshotMatchResponse, ErrorCode> snapshot_match(
         const SnapshotMatchKey &key,
-        const std::vector<std::string> &block_hashes,
-        uint64_t num_tokens) override;
+        const std::vector<std::string> &block_hashes, uint64_t num_tokens,
+        const SnapshotMatchHint &hint) override;
     tl::expected<SnapshotRemovedSinceResponse, ErrorCode>
     snapshot_removed_since(uint64_t cursor) override;
     tl::expected<SnapshotStats, ErrorCode> snapshot_stats() override;

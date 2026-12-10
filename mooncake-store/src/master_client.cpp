@@ -78,6 +78,16 @@ struct RpcNameTraits<&WrappedMasterService::SnapshotMatch> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::SnapshotMatchHinted> {
+    static constexpr const char* value = "SnapshotMatchHinted";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::SnapshotCommitAt> {
+    static constexpr const char* value = "SnapshotCommitAt";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::SnapshotRemove> {
     static constexpr const char* value = "SnapshotRemove";
 };
@@ -708,6 +718,16 @@ tl::expected<void, ErrorCode> MasterClient::SnapshotCommitAliases(
         id, parent, keys, state_keys, meta, aliases, tenant_id_.value());
 }
 
+tl::expected<void, ErrorCode> MasterClient::SnapshotCommitAt(
+    const std::string& id, const std::string& parent,
+    const std::vector<std::string>& keys,
+    const std::vector<std::string>& state_keys, const std::string& meta,
+    const std::vector<std::string>& aliases, uint64_t position) {
+    return invoke_rpc<&WrappedMasterService::SnapshotCommitAt, void>(
+        id, parent, keys, state_keys, meta, aliases, position,
+        tenant_id_.value());
+}
+
 tl::expected<bool, ErrorCode> MasterClient::SnapshotRegister(
     const SnapshotNamespaceSpec& spec) {
     return invoke_rpc<&WrappedMasterService::SnapshotRegister, bool>(spec);
@@ -725,6 +745,16 @@ tl::expected<SnapshotMatchResponse, ErrorCode> MasterClient::SnapshotMatch(
     return invoke_rpc<&WrappedMasterService::SnapshotMatch,
                       SnapshotMatchResponse>(key, block_hashes,
                                              num_tokens);
+}
+
+tl::expected<SnapshotMatchResponse, ErrorCode>
+MasterClient::SnapshotMatchHinted(const SnapshotMatchKey& key,
+                                  const std::vector<std::string>& block_hashes,
+                                  uint64_t num_tokens,
+                                  const SnapshotMatchHint& hint) {
+    return invoke_rpc<&WrappedMasterService::SnapshotMatchHinted,
+                      SnapshotMatchResponse>(key, block_hashes, num_tokens,
+                                             hint);
 }
 
 tl::expected<std::vector<int>, ErrorCode> MasterClient::SnapshotRemove(

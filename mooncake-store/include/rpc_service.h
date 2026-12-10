@@ -87,6 +87,13 @@ class WrappedMasterService {
         const std::vector<std::string>& state_keys, const std::string& meta,
         const std::vector<std::string>& aliases,
         const std::string& tenant_id = "default");
+    // SnapshotCommit with aliases and the node's token position.
+    tl::expected<void, ErrorCode> SnapshotCommitAt(
+        const std::string& id, const std::string& parent,
+        const std::vector<std::string>& keys,
+        const std::vector<std::string>& state_keys, const std::string& meta,
+        const std::vector<std::string>& aliases, uint64_t position,
+        const std::string& tenant_id = "default");
     tl::expected<bool, ErrorCode> SnapshotRegister(
         const SnapshotNamespaceSpec& spec);
     tl::expected<std::vector<SnapshotNamespaceSpec>, ErrorCode>
@@ -95,10 +102,16 @@ class WrappedMasterService {
     tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotMatch(
         const SnapshotMatchKey& key,
         const std::vector<std::string>& block_hashes, uint64_t num_tokens);
+    // SnapshotMatch with a session hint and/or a hash offset.
+    tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotMatchHinted(
+        const SnapshotMatchKey& key,
+        const std::vector<std::string>& block_hashes, uint64_t num_tokens,
+        const SnapshotMatchHint& hint);
     // The same with lowercase hex hashes (HTTP admin server; not an RPC).
     tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotMatchHex(
         const SnapshotMatchKey& key,
-        const std::vector<std::string>& block_hashes_hex, uint64_t num_tokens);
+        const std::vector<std::string>& block_hashes_hex, uint64_t num_tokens,
+        const SnapshotMatchHint& hint = {});
     tl::expected<std::vector<int>, ErrorCode> SnapshotRemove(
         const std::vector<std::string>& ids);
     tl::expected<SnapshotRemovedSinceResponse, ErrorCode> SnapshotRemovedSince(

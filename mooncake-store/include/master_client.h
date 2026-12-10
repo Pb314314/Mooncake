@@ -166,6 +166,11 @@ class MasterClient {
         const std::vector<std::string>& keys,
         const std::vector<std::string>& state_keys, const std::string& meta,
         const std::vector<std::string>& aliases);
+    [[nodiscard]] tl::expected<void, ErrorCode> SnapshotCommitAt(
+        const std::string& id, const std::string& parent,
+        const std::vector<std::string>& keys,
+        const std::vector<std::string>& state_keys, const std::string& meta,
+        const std::vector<std::string>& aliases, uint64_t position);
     [[nodiscard]] tl::expected<bool, ErrorCode> SnapshotRegister(
         const SnapshotNamespaceSpec& spec);
     [[nodiscard]] tl::expected<std::vector<SnapshotNamespaceSpec>, ErrorCode>
@@ -173,6 +178,10 @@ class MasterClient {
     [[nodiscard]] tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotMatch(
         const SnapshotMatchKey& key,
         const std::vector<std::string>& block_hashes, uint64_t num_tokens);
+    [[nodiscard]] tl::expected<SnapshotMatchResponse, ErrorCode>
+    SnapshotMatchHinted(const SnapshotMatchKey& key,
+                        const std::vector<std::string>& block_hashes,
+                        uint64_t num_tokens, const SnapshotMatchHint& hint);
     [[nodiscard]] tl::expected<std::vector<int>, ErrorCode> SnapshotRemove(
         const std::vector<std::string>& ids);
     [[nodiscard]] tl::expected<SnapshotRemovedSinceResponse, ErrorCode>

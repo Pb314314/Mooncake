@@ -29,6 +29,10 @@ DEFINE_uint64(snapshot_pending_timeout_ms, 30000,
               "it, or this long after its PutEnd (then it is an ordinary "
               "unreferenced object). Provisional default: it must stay well "
               "above the engine's put-to-commit time.");
+DEFINE_uint64(snapshot_tombstone_cap, 1000000,
+              "Tombstones (freed snapshot id -> parent id) kept for match "
+              "hint walks; the oldest are dropped past this count; 0: none. "
+              "About 300 bytes each with 70-byte ids.");
 DEFINE_uint64(snapshot_evict_hold_us, 500,
               "Snapshot LRU eviction holds the snapshot lock at most about "
               "this long (plus one node) per chunk; 0: no time bound. With "
@@ -38,6 +42,10 @@ namespace mooncake {
 
 double MasterService::SnapshotLruCapacityRatioFromFlags() {
     return FLAGS_snapshot_lru_capacity_ratio;
+}
+
+size_t MasterService::SnapshotTombstoneCapFromFlags() {
+    return FLAGS_snapshot_tombstone_cap;
 }
 
 bool MasterService::AcquireSnapshotRefsLocked(
@@ -269,7 +277,8 @@ bool MasterService::FitsOpLogRecord(const std::string& id,
                                     const std::vector<std::string>& state_keys,
                                     const std::string& meta,
                                     const TenantId& tenant_id,
-                                    const std::vector<std::string>& aliases) {
+                                    const std::vector<std::string>& aliases,
+                                    uint64_t position) {
     if (id.size() > kMaxOpLogObjectKeySize) {
         return false;
     }
@@ -280,7 +289,8 @@ bool MasterService::FitsOpLogRecord(const std::string& id,
                                     .state_keys = state_keys,
                                     .meta = meta,
                                     .has_state = true,
-                                    .aliases = aliases};
+                                    .aliases = aliases,
+                                    .position = position};
     return struct_pack::serialize(record).size() <= kMaxOpLogPayloadSize;
 }
 
@@ -288,7 +298,8 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommit(
     const std::string& id, const std::string& parent,
     const std::vector<std::string>& keys,
     const std::vector<std::string>& state_keys, const std::string& meta,
-    const TenantId& tenant_id, const std::vector<std::string>& aliases) {
+    const TenantId& tenant_id, const std::vector<std::string>& aliases,
+    uint64_t position) {
     if (id.empty() || id == parent ||
         meta.size() > SnapshotTable::kMaxMetaBytes) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -345,7 +356,7 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommit(
     auto unique_aliases = SnapshotTable::UniqueKeys(aliases);
     std::erase(unique_aliases, id);
     if (!FitsOpLogRecord(id, parent_id, unique_keys, unique_state, meta,
-                         tenant, unique_aliases)) {
+                         tenant, unique_aliases, position)) {
         ++counters.commit_rejects_size;
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -368,7 +379,7 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommit(
     }
     snapshot_table_.Insert(id, tenant, parent_id, std::move(unique_keys),
                            key_sizes, unique_state, state_sizes, meta,
-                           std::move(unique_aliases));
+                           std::move(unique_aliases), position);
     ++counters.commits_ok;
     PersistSnapshotNodesLocked({id});
     return {};
@@ -460,12 +471,23 @@ std::vector<SnapshotNamespaceSpec> MasterService::SnapshotRegistry(
 
 tl::expected<SnapshotMatchResponse, ErrorCode> MasterService::SnapshotMatch(
     const SnapshotMatchKey& key, const std::vector<std::string>& hashes,
-    bool hashes_are_hex, uint64_t num_tokens) {
+    bool hashes_are_hex, uint64_t num_tokens,
+    const SnapshotMatchHint& hint) {
     tl::expected<SnapshotMatchResponse, ErrorCode> result;
     {
         std::shared_lock<std::shared_mutex> lock(snapshot_mutex_);
         result = snapshot_table_.Match(key, hashes, hashes_are_hex,
-                                       num_tokens);
+                                       num_tokens, hint);
+    }
+    if (result && result->hint_used.has_value()) {
+        const std::string& used = *result->hint_used;
+        auto& counter = used == "resolved" ? snapshot_hint_resolved_
+                        : used == "walked" ? snapshot_hint_walked_
+                        : used == "deeper" ? snapshot_hint_deeper_
+                                           : snapshot_hint_fallback_;
+        counter.fetch_add(1, std::memory_order_relaxed);
+        snapshot_hint_walk_steps_.fetch_add(result->walk_steps.value_or(0),
+                                            std::memory_order_relaxed);
     }
     if (result && result->hash_mismatch) {
         snapshot_match_hash_mismatches_.fetch_add(1,
@@ -523,6 +545,13 @@ SnapshotStats MasterService::GetSnapshotStats() {
     ext.pending_skips = snapshot_pending_skips_.load();
     ext.orphan_expired = snapshot_orphan_expired_.load();
     stats.ext = ext;
+    SnapshotStatsHint hint = stats.ext2.value_or(SnapshotStatsHint{});
+    hint.hint_resolved = snapshot_hint_resolved_.load();
+    hint.hint_walked = snapshot_hint_walked_.load();
+    hint.hint_deeper = snapshot_hint_deeper_.load();
+    hint.hint_fallback = snapshot_hint_fallback_.load();
+    hint.hint_walk_steps = snapshot_hint_walk_steps_.load();
+    stats.ext2 = hint;
     return stats;
 }
 

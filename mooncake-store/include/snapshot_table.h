@@ -97,6 +97,26 @@ YLT_REFL(SnapshotStatsExt, matches, match_ids, match_hits,
          evict_max_hold_us, pending_objects, pending_bytes, pending_skips,
          orphan_expired);
 
+// Hinted matches and tombstones (a separate compatible field of
+// SnapshotStats, so that SnapshotStatsExt keeps its layout).
+struct SnapshotStatsHint {
+    // Matches with a hint, by SnapshotMatchResponse::hint_used.
+    uint64_t hint_resolved{0};
+    uint64_t hint_walked{0};
+    uint64_t hint_deeper{0};
+    uint64_t hint_fallback{0};
+    uint64_t hint_walk_steps{0};
+    uint64_t tombstones{0};
+    uint64_t tombstone_bytes{0};
+    uint64_t tombstones_evicted{0};
+
+    friend bool operator==(const SnapshotStatsHint&,
+                           const SnapshotStatsHint&) = default;
+};
+YLT_REFL(SnapshotStatsHint, hint_resolved, hint_walked, hint_deeper,
+         hint_fallback, hint_walk_steps, tombstones, tombstone_bytes,
+         tombstones_evicted);
+
 struct SnapshotStats {
     uint64_t nodes{0};
     uint64_t nodes_with_state{0};
@@ -137,6 +157,7 @@ struct SnapshotStats {
     uint64_t removed_log_epoch{0};
     uint64_t removed_log_truncated{0};
     struct_pack::compatible<SnapshotStatsExt, 20261209> ext;
+    struct_pack::compatible<SnapshotStatsHint, 20261210> ext2;
 };
 YLT_REFL(SnapshotStats, nodes, nodes_with_state, state_objects, state_bytes,
          kv_objects, kv_bytes, referenced_objects, referenced_bytes,
@@ -145,7 +166,7 @@ YLT_REFL(SnapshotStats, nodes, nodes_with_state, state_objects, state_bytes,
          nodes_freed, objects_freed, lost_object_drops, commit_rejects_tenant,
          commit_rejects_size, object_evict_bytes, snapshot_evict_bytes,
          oplog_append_failures, restore_invalidated, removed_log_epoch,
-         removed_log_truncated, ext);
+         removed_log_truncated, ext, ext2);
 
 // A snapshot namespace registered under a model key, with what the master
 // needs to turn a request's prompt block hashes into the ids the engine
@@ -215,9 +236,24 @@ struct SnapshotMatchResponse {
     std::string hash_algo;
     uint32_t hash_block_size{0};
     std::string none_hash;
+    // Requests with a hint (SnapshotTable::Match): how it was used, and the
+    // parent / tombstone steps walked from it. Empty for no hint.
+    struct_pack::compatible<std::string, 20261210> hint_used;
+    struct_pack::compatible<uint32_t, 20261210> walk_steps;
 };
 YLT_REFL(SnapshotMatchResponse, m_tokens, snapshot_id, ns, epoch, checked,
-         hash_mismatch, hash_algo, hash_block_size, none_hash);
+         hash_mismatch, hash_algo, hash_block_size, none_hash, hint_used,
+         walk_steps);
+
+// The optional parts of a snapshot_match request.
+struct SnapshotMatchHint {
+    // A snapshot_id an earlier match of the same session returned.
+    std::string hint_id;
+    // Block index of the first hash sent: a request may send only the
+    // hashes past the ones an earlier match already covered.
+    uint64_t hash_offset{0};
+};
+YLT_REFL(SnapshotMatchHint, hint_id, hash_offset);
 
 // A node as persisted (oplog, standby checkpoint): enough to rebuild the
 // table, refcounts and children counts. Nodes are exported parents first.
@@ -232,12 +268,14 @@ struct SnapshotNodeRecord {
     // kv_prefix nodes: ids of the earlier resume positions the node's delta
     // KV covers. A compatible field: records without it still load.
     struct_pack::compatible<std::vector<std::string>, 20261209> aliases;
+    // The node's token position (0: not given at commit).
+    struct_pack::compatible<uint64_t, 20261210> position;
 
     friend bool operator==(const SnapshotNodeRecord&,
                            const SnapshotNodeRecord&) = default;
 };
 YLT_REFL(SnapshotNodeRecord, id, tenant_id, parent, keys, state_keys, meta,
-         has_state, aliases);
+         has_state, aliases, position);
 
 // The whole table: nodes parents first, plus the ids with state from least
 // to most recently used.
@@ -261,7 +299,7 @@ class SnapshotTable {
     static constexpr size_t kRemovedLogCapacity = 1 << 20;
     static constexpr size_t kRemovedLogMaxBytes = 64 << 20;
 
-    SnapshotTable();
+    explicit SnapshotTable(size_t tombstone_cap = 1000000);
 
     struct Node {
         TenantId tenant_id;
@@ -272,6 +310,9 @@ class SnapshotTable {
         bool has_state{false};
         std::unordered_set<std::string> children;
         std::vector<std::string> aliases;  // distinct, never the node's id
+        // Token position, 0 if the commit did not give it. kv_prefix
+        // aliases are the positions position - (aliases.size() - i) * g.
+        uint64_t position{0};
         // Position in lru_; valid only while has_state.
         std::list<std::string>::iterator lru_it;
     };
@@ -317,7 +358,8 @@ class SnapshotTable {
                 std::vector<std::string> state_keys,
                 const std::vector<uint64_t>& state_sizes,
                 const std::string& meta,
-                std::vector<std::string> aliases = {});
+                std::vector<std::string> aliases = {},
+                uint64_t position = 0);
 
     // Gives the existing state-less node `id` state `state_keys` (distinct).
     void AttachState(const std::string& id, std::vector<std::string> state_keys,
@@ -394,9 +436,31 @@ class SnapshotTable {
     // the model key has no namespace; INVALID_PARAMS for an incomplete key
     // or a hash whose length is not the none_hash's; a response with
     // `hash_mismatch` if the key's hash identity is not the registered one.
+    //
+    // `hint.hint_id` (a snapshot_id an earlier match returned for the same
+    // session; trusted to be a prefix of this request) is resolved first:
+    // a resume point there answers; otherwise its parent chain is walked
+    // (through tombstones of freed nodes) to the nearest resume point no
+    // deeper than this request allows, at most kMaxHintWalk steps. The
+    // request's candidates deeper than that answer are still probed. A
+    // hint that does not resolve (unknown, another model's namespace, no
+    // position, walk bound) falls back to the candidates. `hashes[i]` is
+    // block hash `hint.hash_offset + i`; `num_tokens` counts the whole
+    // request.
+    static constexpr uint32_t kMaxHintWalk = 256;
     tl::expected<SnapshotMatchResponse, ErrorCode> Match(
         const SnapshotMatchKey& key, const std::vector<std::string>& hashes,
-        bool hashes_are_hex, uint64_t num_tokens) const;
+        bool hashes_are_hex, uint64_t num_tokens,
+        const SnapshotMatchHint& hint = {}) const;
+
+    // Tombstones: a freed node's (or a kv_prefix alias whose last node was
+    // freed) id -> its parent id, for hint walks. Soft state: not exported.
+    // At most `cap` (0: none); the oldest go first; recommitting an id
+    // removes its tombstone.
+    void SetTombstoneCap(size_t cap);
+    size_t Tombstones() const { return tombstones_.size(); }
+    // Approximate heap bytes of the tombstones.
+    uint64_t TombstoneBytes() const { return tombstone_bytes_; }
     // vLLM's snapshot_matcher.max_snapshot_position: the last
     // max(1, lookahead) tokens are recomputed and only hashed tokens match.
     static uint64_t MaxResumePosition(uint64_t num_tokens,
@@ -441,6 +505,33 @@ class SnapshotTable {
     void EraseNode(const std::string& id, Effects* effects);
 
     void DropAliases(const std::string& id, const Node& node);
+    // Match's hint walk: the resume position the hint leads to (0 if none),
+    // its namespace in `spec_out`, and the response's hint fields and
+    // snapshot_id.
+    uint64_t ResolveHint(const std::string& hint_id,
+                         const std::vector<size_t>& namespaces,
+                         uint64_t num_tokens, uint64_t num_hashes,
+                         const SnapshotNamespaceSpec** spec_out,
+                         SnapshotMatchResponse* response) const;
+    void AddTombstone(const std::string& id, const std::string& parent);
+    void EraseTombstone(const std::string& id);
+    // The token position `id` names: the node `node_id` itself or one of
+    // its kv_prefix aliases at granularity `g`; 0 if unknown.
+    static uint64_t PositionOf(const std::string& id,
+                               const std::string& node_id, const Node& node,
+                               uint64_t g);
+
+    struct Tombstone {
+        std::string parent;
+        int64_t freed_ms{0};
+        std::list<std::string>::iterator fifo_it;
+    };
+    std::unordered_map<std::string, Tombstone> tombstones_;
+    // Oldest first.
+    std::list<std::string> tombstone_fifo_;
+    size_t tombstone_cap_{1000000};
+    uint64_t tombstone_bytes_{0};
+    uint64_t tombstones_evicted_{0};
 
     std::unordered_map<std::string, Node> nodes_;
     std::unordered_map<std::string, Object> objects_;

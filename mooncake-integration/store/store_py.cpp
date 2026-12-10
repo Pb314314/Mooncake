@@ -2703,21 +2703,23 @@ PYBIND11_MODULE(_store, m) {
                const std::string &parent, const std::vector<std::string> &keys,
                const std::vector<std::string> &state_keys,
                const std::string &meta,
-               const std::vector<std::string> &aliases) {
+               const std::vector<std::string> &aliases, uint64_t position) {
                 py::gil_scoped_release release;
-                // Without aliases, the original RPC (older masters lack the
-                // aliases one).
+                // Without aliases or position, the original RPC (older
+                // masters lack the newer ones).
                 auto result =
-                    aliases.empty()
+                    aliases.empty() && position == 0
                         ? self.store_->snapshot_commit(id, parent, keys,
                                                        state_keys, meta)
                         : self.store_->snapshot_commit_aliases(
-                              id, parent, keys, state_keys, meta, aliases);
+                              id, parent, keys, state_keys, meta, aliases,
+                              position);
                 return result ? 0 : toInt(result.error());
             },
             py::arg("id"), py::arg("parent"), py::arg("keys"),
             py::arg("state_keys"), py::arg("meta") = std::string(),
             py::arg("aliases") = std::vector<std::string>(),
+            py::arg("position") = 0,
             "Commit snapshot tree node `id` under `parent` (\"\" for a root) "
             "with its delta KV object `keys` and its `state_keys`. Atomic. "
             "Returns 0 on success; SNAPSHOT_PARENT_NOT_FOUND (-1800) if the "
@@ -2733,7 +2735,9 @@ PYBIND11_MODULE(_store, m) {
             "`aliases` (kv_prefix namespaces): ids of the earlier resume "
             "positions the node's delta KV covers; each resolves to the node "
             "in snapshot_lookup / snapshot_match while it lives, and may be "
-            "named as a later commit's parent.")
+            "named as a later commit's parent. `position`: the node's token "
+            "position (snapshot_match answers a hint only for nodes committed "
+            "with one).")
         .def(
             "snapshot_register",
             [](MooncakeStorePyWrapper &self, const std::string &model_key,
@@ -2817,17 +2821,20 @@ PYBIND11_MODULE(_store, m) {
             [](MooncakeStorePyWrapper &self, const std::string &model_key,
                const std::vector<std::string> &block_hashes,
                uint64_t num_tokens, const std::string &hash_algo,
-               uint32_t hash_block_size, const py::bytes &none_hash) {
+               uint32_t hash_block_size, const py::bytes &none_hash,
+               const std::string &hint_id, uint64_t hash_offset) {
                 const SnapshotMatchKey key{
                     .model_key = model_key,
                     .hash_algo = hash_algo,
                     .hash_block_size = hash_block_size,
                     .none_hash = lower_hex(std::string(none_hash))};
+                const SnapshotMatchHint hint{.hint_id = hint_id,
+                                             .hash_offset = hash_offset};
                 tl::expected<SnapshotMatchResponse, ErrorCode> result;
                 {
                     py::gil_scoped_release release;
                     result = self.store_->snapshot_match(key, block_hashes,
-                                                         num_tokens);
+                                                         num_tokens, hint);
                 }
                 py::dict out;
                 out["error"] =
@@ -2845,11 +2852,14 @@ PYBIND11_MODULE(_store, m) {
                 out["hash_algo"] = r.hash_algo;
                 out["hash_block_size"] = r.hash_block_size;
                 out["none_hash"] = r.none_hash;
+                out["hint_used"] = r.hint_used.value_or("");
+                out["walk_steps"] = r.walk_steps.value_or(0);
                 return out;
             },
             py::arg("model_key"), py::arg("block_hashes"),
             py::arg("num_tokens"), py::kw_only(), py::arg("hash_algo"),
             py::arg("hash_block_size"), py::arg("none_hash"),
+            py::arg("hint_id") = std::string(), py::arg("hash_offset") = 0,
             "Deepest reusable snapshot position for a request: one read-only "
             "RPC (no LRU touch). `block_hashes` are the raw prompt block "
             "hashes (bytes) in prefix order, `num_tokens` the prompt length. "
@@ -2863,7 +2873,14 @@ PYBIND11_MODULE(_store, m) {
             "none_hash, SNAPSHOT_MODEL_NOT_REGISTERED (-1801) for an unknown "
             "model key, "
             "other negative values for RPC errors; epoch changes when a "
-            "master starts or is promoted.")
+            "master starts or is promoted. `hint_id`: the snapshot_id an "
+            "earlier match of the same session returned (trusted to be a "
+            "prefix of this request); the master answers from it, walking "
+            "parents and tombstones of freed nodes to the nearest resume "
+            "point, unless a deeper candidate hits. `hash_offset`: block "
+            "index of block_hashes[0] (send only the new hashes). Adds "
+            "hint_used (\"resolved\", \"walked\", \"deeper\", \"fallback\"; "
+            "\"\" without a hint) and walk_steps.")
         .def(
             "snapshot_get",
             [](MooncakeStorePyWrapper &self,
@@ -3003,6 +3020,16 @@ PYBIND11_MODULE(_store, m) {
                 stats["pending_bytes"] = ext.pending_bytes;
                 stats["pending_skips"] = ext.pending_skips;
                 stats["orphan_expired"] = ext.orphan_expired;
+                const SnapshotStatsHint hint =
+                    s.ext2.value_or(SnapshotStatsHint{});
+                stats["hint_resolved"] = hint.hint_resolved;
+                stats["hint_walked"] = hint.hint_walked;
+                stats["hint_deeper"] = hint.hint_deeper;
+                stats["hint_fallback"] = hint.hint_fallback;
+                stats["hint_walk_steps"] = hint.hint_walk_steps;
+                stats["tombstones"] = hint.tombstones;
+                stats["tombstone_bytes"] = hint.tombstone_bytes;
+                stats["tombstones_evicted"] = hint.tombstones_evicted;
                 return stats;
             },
             "Snapshot tree counters.")

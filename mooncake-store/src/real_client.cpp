@@ -3183,10 +3183,15 @@ tl::expected<void, ErrorCode> RealClient::snapshot_commit_aliases(
     const std::string &id, const std::string &parent,
     const std::vector<std::string> &keys,
     const std::vector<std::string> &state_keys, const std::string &meta,
-    const std::vector<std::string> &aliases) {
+    const std::vector<std::string> &aliases, uint64_t position) {
     if (!client_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    return client_->SnapshotCommitAliases(id, parent, keys, state_keys, meta,
-                                          aliases);
+    // Without a position, the older RPC (older masters lack the new one).
+    if (position == 0) {
+        return client_->SnapshotCommitAliases(id, parent, keys, state_keys,
+                                              meta, aliases);
+    }
+    return client_->SnapshotCommitAt(id, parent, keys, state_keys, meta,
+                                     aliases, position);
 }
 
 tl::expected<bool, ErrorCode> RealClient::snapshot_register(
@@ -3203,9 +3208,13 @@ RealClient::snapshot_registry(const std::string &model_key) {
 
 tl::expected<SnapshotMatchResponse, ErrorCode> RealClient::snapshot_match(
     const SnapshotMatchKey &key, const std::vector<std::string> &block_hashes,
-    uint64_t num_tokens) {
+    uint64_t num_tokens, const SnapshotMatchHint &hint) {
     if (!client_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    return client_->SnapshotMatch(key, block_hashes, num_tokens);
+    // Without a hint, the older RPC (older masters lack the new one).
+    if (hint.hint_id.empty() && hint.hash_offset == 0) {
+        return client_->SnapshotMatch(key, block_hashes, num_tokens);
+    }
+    return client_->SnapshotMatchHinted(key, block_hashes, num_tokens, hint);
 }
 
 tl::expected<std::vector<int>, ErrorCode> RealClient::snapshot_remove(

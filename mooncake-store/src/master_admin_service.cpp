@@ -1436,9 +1436,11 @@ struct HttpSnapshotMatchRequest {
     std::string none_hash;  // hex
     uint64_t num_tokens{0};
     std::vector<std::string> block_hashes;  // hex
+    std::optional<std::string> hint_id;
+    std::optional<uint64_t> hash_offset;
 };
 YLT_REFL(HttpSnapshotMatchRequest, model_key, hash_algo, hash_block_size,
-         none_hash, num_tokens, block_hashes);
+         none_hash, num_tokens, block_hashes, hint_id, hash_offset);
 
 namespace {
 
@@ -1481,8 +1483,10 @@ bool NormalizeHex(std::string& s) {
 
 }  // namespace
 
-// POST /snapshot/match {"model_key", "num_tokens", "block_hashes": [hex]}
-// -> {"m_tokens", "snapshot_id", "namespace", "epoch", "checked", "status"}
+// POST /snapshot/match {"model_key", "num_tokens", "block_hashes": [hex],
+// optional "hint_id", "hash_offset"} -> {"m_tokens", "snapshot_id",
+// "namespace", "epoch", "checked", "status", and with a hint "hint_used",
+// "walk_steps"}
 // (status 2 on a hit, 0 on a miss). Unknown model key: 404 with
 // error_code SNAPSHOT_MODEL_NOT_REGISTERED (-1801). Read-only.
 void MasterAdminServer::HandleSnapshotMatch(
@@ -1526,8 +1530,11 @@ void MasterAdminServer::HandleSnapshotMatch(
                                    .hash_algo = request.hash_algo,
                                    .hash_block_size = request.hash_block_size,
                                    .none_hash = request.none_hash};
+        const SnapshotMatchHint hint{
+            .hint_id = request.hint_id.value_or(""),
+            .hash_offset = request.hash_offset.value_or(0)};
         auto result = service->SnapshotMatchHex(key, request.block_hashes,
-                                                request.num_tokens);
+                                                request.num_tokens, hint);
         if (!result) {
             WriteErrorResponse(
                 resp,
@@ -1581,6 +1588,12 @@ void MasterAdminServer::HandleSnapshotMatch(
         json += std::to_string(result->checked);
         json += ",\"status\":";
         json += result->m_tokens > 0 ? "2" : "0";
+        if (result->hint_used.has_value()) {
+            json += ",\"hint_used\":";
+            AppendJsonString(json, *result->hint_used);
+            json += ",\"walk_steps\":";
+            json += std::to_string(result->walk_steps.value_or(0));
+        }
         json += ",";
         append_identity(json);
         json += "}";

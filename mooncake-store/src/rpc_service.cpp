@@ -257,6 +257,29 @@ tl::expected<void, ErrorCode> WrappedMasterService::SnapshotCommitAliases(
     return result;
 }
 
+tl::expected<void, ErrorCode> WrappedMasterService::SnapshotCommitAt(
+    const std::string& id, const std::string& parent,
+    const std::vector<std::string>& keys,
+    const std::vector<std::string>& state_keys, const std::string& meta,
+    const std::vector<std::string>& aliases, uint64_t position,
+    const std::string& tenant_id) {
+    ScopedVLogTimer timer(1, "SnapshotCommitAt");
+    timer.LogRequest("id=", id, ", keys_count=", keys.size(),
+                     ", state_keys_count=", state_keys.size(),
+                     ", aliases_count=", aliases.size(),
+                     ", position=", position);
+    auto result = WithRequestTenant(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        [&](const TenantId& resolved_tenant_id) {
+            return master_service_.SnapshotCommit(
+                id, parent, keys, state_keys, meta, resolved_tenant_id,
+                aliases, position);
+        });
+    timer.LogResponseExpected(result);
+    return result;
+}
+
 tl::expected<bool, ErrorCode> WrappedMasterService::SnapshotRegister(
     const SnapshotNamespaceSpec& spec) {
     return master_service_.SnapshotRegister(spec);
@@ -276,11 +299,22 @@ WrappedMasterService::SnapshotMatch(
 }
 
 tl::expected<SnapshotMatchResponse, ErrorCode>
+WrappedMasterService::SnapshotMatchHinted(
+    const SnapshotMatchKey& key, const std::vector<std::string>& block_hashes,
+    uint64_t num_tokens, const SnapshotMatchHint& hint) {
+    return master_service_.SnapshotMatch(key, block_hashes,
+                                         /*hashes_are_hex=*/false, num_tokens,
+                                         hint);
+}
+
+tl::expected<SnapshotMatchResponse, ErrorCode>
 WrappedMasterService::SnapshotMatchHex(
     const SnapshotMatchKey& key,
-    const std::vector<std::string>& block_hashes_hex, uint64_t num_tokens) {
+    const std::vector<std::string>& block_hashes_hex, uint64_t num_tokens,
+    const SnapshotMatchHint& hint) {
     return master_service_.SnapshotMatch(key, block_hashes_hex,
-                                         /*hashes_are_hex=*/true, num_tokens);
+                                         /*hashes_are_hex=*/true, num_tokens,
+                                         hint);
 }
 
 tl::expected<std::vector<int>, ErrorCode> WrappedMasterService::SnapshotRemove(
@@ -2203,6 +2237,8 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::SnapshotRegister,
         &WrappedMasterService::SnapshotRegistry,
         &WrappedMasterService::SnapshotMatch,
+        &WrappedMasterService::SnapshotMatchHinted,
+        &WrappedMasterService::SnapshotCommitAt,
         &WrappedMasterService::SnapshotRemove,
         &WrappedMasterService::SnapshotRemovedSince,
         &WrappedMasterService::GetSnapshotStats,

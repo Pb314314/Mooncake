@@ -52,6 +52,8 @@ void SnapshotTable::DropAliases(const std::string& id, const Node& node) {
         owners.erase(std::find(owners.begin(), owners.end(), id));
         if (owners.empty()) {
             aliases_.erase(it);
+            // The KV below the alias' position stays in the parent's chain.
+            AddTombstone(alias, node.parent);
         }
         --alias_entries_;
     }
@@ -179,7 +181,8 @@ std::vector<SnapshotNamespaceSpec> SnapshotTable::Registry(
 
 tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotTable::Match(
     const SnapshotMatchKey& key, const std::vector<std::string>& hashes,
-    bool hashes_are_hex, uint64_t num_tokens) const {
+    bool hashes_are_hex, uint64_t num_tokens,
+    const SnapshotMatchHint& hint) const {
     auto it = registry_by_model_.find(key.model_key);
     if (it == registry_by_model_.end()) {
         return tl::make_unexpected(ErrorCode::SNAPSHOT_MODEL_NOT_REGISTERED);
@@ -209,21 +212,29 @@ tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotTable::Match(
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
     }
+    const uint64_t offset = hint.hash_offset;
+    const uint64_t num_hashes = offset + hashes.size();
     std::string id;
     uint64_t best = 0;
     const SnapshotNamespaceSpec* best_spec = nullptr;
+    if (!hint.hint_id.empty()) {
+        best = ResolveHint(hint.hint_id, it->second, num_tokens, num_hashes,
+                           &best_spec, &response);
+    }
     for (size_t index : it->second) {
         const SnapshotNamespaceSpec& spec = registry_[index];
         const uint64_t g = spec.granularity;
         const uint64_t top = MaxResumePosition(
-            num_tokens, hashes.size() * spec.hash_block_size, g,
-            spec.lookahead);
+            num_tokens, num_hashes * spec.hash_block_size, g, spec.lookahead);
         if (top <= best) {
             continue;
         }
         // id(k * g); positions are multiples of g, so of hash_block_size.
+        // Hashes before `offset` were not sent: only k with
+        // k * g / hash_block_size > offset can be probed.
         auto probe = [&](uint64_t k) {
-            const std::string& hash = hashes[k * g / spec.hash_block_size - 1];
+            const std::string& hash =
+                hashes[k * g / spec.hash_block_size - 1 - offset];
             id.assign(spec.ns);
             id.push_back('/');
             if (hashes_are_hex) {
@@ -243,7 +254,9 @@ tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotTable::Match(
             const Node* node = Find(id);
             return node != nullptr && node->has_state;
         };
-        const uint64_t lo_k = best / g;
+        const uint64_t first_k =
+            (offset * spec.hash_block_size + g) / g;  // smallest probeable
+        const uint64_t lo_k = std::max(best / g, first_k - 1);
         uint64_t hit_k = 0;
         if (spec.resume == kResumeKvPrefix) {
             // Resume positions along one prefix are downward closed (a
@@ -275,6 +288,9 @@ tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotTable::Match(
             probe(hit_k);
             --response.checked;
             response.snapshot_id = id;
+            if (!hint.hint_id.empty() && response.hint_used != "fallback") {
+                response.hint_used = "deeper";
+            }
         }
     }
     response.m_tokens = best;
@@ -282,6 +298,73 @@ tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotTable::Match(
         response.ns = best_spec->ns;
     }
     return response;
+}
+
+uint64_t SnapshotTable::ResolveHint(const std::string& hint_id,
+                                    const std::vector<size_t>& namespaces,
+                                    uint64_t num_tokens, uint64_t num_hashes,
+                                    const SnapshotNamespaceSpec** spec_out,
+                                    SnapshotMatchResponse* response) const {
+    response->hint_used = "fallback";
+    response->walk_steps = 0;
+    // The hint must be an id of one of the model key's namespaces.
+    const SnapshotNamespaceSpec* spec = nullptr;
+    for (size_t index : namespaces) {
+        const auto& candidate = registry_[index];
+        if (hint_id.size() > candidate.ns.size() &&
+            hint_id.compare(0, candidate.ns.size(), candidate.ns) == 0 &&
+            hint_id[candidate.ns.size()] == '/') {
+            spec = &candidate;
+            break;
+        }
+    }
+    if (spec == nullptr) {
+        return 0;
+    }
+    const bool kv_prefix = spec->resume == kResumeKvPrefix;
+    const uint64_t g = spec->granularity;
+    const uint64_t top = MaxResumePosition(
+        num_tokens, num_hashes * spec->hash_block_size, g, spec->lookahead);
+    // Walk from the hint to the nearest resume point at most `top` deep:
+    // live nodes by parent, freed ones (and dead aliases) by tombstone.
+    const std::string* cur = &hint_id;
+    uint32_t steps = 0;
+    while (!cur->empty() && steps <= kMaxHintWalk) {
+        const std::string* node_id = nullptr;
+        const Node* node =
+            kv_prefix ? Resolve(*cur, &node_id) : Find(*cur);
+        if (node != nullptr) {
+            if (node_id == nullptr) {
+                node_id = cur;
+            }
+            // kv_prefix: every live node's chain holds its KV; state: only
+            // a node with state. A position the commit did not give cannot
+            // be answered.
+            if (kv_prefix || node->has_state) {
+                const uint64_t position = PositionOf(*cur, *node_id, *node, g);
+                if (position == 0) {
+                    return 0;
+                }
+                if (position <= top) {
+                    response->hint_used = steps == 0 ? "resolved" : "walked";
+                    response->walk_steps = steps;
+                    response->snapshot_id = *cur;
+                    *spec_out = spec;
+                    return position;
+                }
+            }
+            cur = &node->parent;
+        } else {
+            auto tomb = tombstones_.find(*cur);
+            if (tomb == tombstones_.end()) {
+                break;
+            }
+            cur = &tomb->second.parent;
+        }
+        ++steps;
+    }
+    response->walk_steps = steps;
+    return 0;
 }
 
 std::optional<SnapshotNodeRecord> SnapshotTable::RecordOf(
@@ -303,6 +386,9 @@ std::optional<SnapshotNodeRecord> SnapshotTable::RecordOf(
                        ? std::nullopt
                        : std::optional<std::vector<std::string>>(
                              node.aliases),
+        .position = node.position == 0
+                        ? std::nullopt
+                        : std::optional<uint64_t>(node.position),
     };
 }
 
@@ -315,7 +401,8 @@ bool SnapshotTable::Touch(const std::string& id) {
     return true;
 }
 
-SnapshotTable::SnapshotTable() {
+SnapshotTable::SnapshotTable(size_t tombstone_cap)
+    : tombstone_cap_(tombstone_cap) {
     // Distinct per master instance: nanoseconds since the epoch.
     counters_.removed_log_epoch = static_cast<uint64_t>(
         std::chrono::system_clock::now().time_since_epoch().count());
@@ -390,7 +477,9 @@ void SnapshotTable::Insert(const std::string& id, const TenantId& tenant_id,
                            std::vector<std::string> state_keys,
                            const std::vector<uint64_t>& state_sizes,
                            const std::string& meta,
-                           std::vector<std::string> aliases) {
+                           std::vector<std::string> aliases,
+                           uint64_t position) {
+    EraseTombstone(id);
     for (size_t i = 0; i < keys.size(); ++i) {
         AddRef(id, tenant_id, keys[i], key_sizes[i], /*state=*/false);
     }
@@ -407,12 +496,14 @@ void SnapshotTable::Insert(const std::string& id, const TenantId& tenant_id,
     node.state_keys = std::move(state_keys);
     node.meta = meta;
     node.has_state = true;
+    node.position = position;
     lru_.push_front(id);
     node.lru_it = lru_.begin();
     std::erase(aliases, id);
     node.aliases = UniqueKeys(aliases);
     for (const auto& alias : node.aliases) {
         aliases_[alias].push_back(id);
+        EraseTombstone(alias);
     }
     alias_entries_ += node.aliases.size();
 }
@@ -458,9 +549,75 @@ void SnapshotTable::EraseNode(const std::string& id, Effects* effects) {
         }
     }
     DropAliases(id, node);
+    AddTombstone(id, node.parent);
     effects->freed.push_back(id);
     ++counters_.nodes_freed;
     nodes_.erase(it);
+}
+
+void SnapshotTable::SetTombstoneCap(size_t cap) {
+    tombstone_cap_ = cap;
+    while (tombstones_.size() > tombstone_cap_) {
+        EraseTombstone(tombstone_fifo_.front());
+        ++tombstones_evicted_;
+    }
+}
+
+namespace {
+// Heap bytes of one tombstone beyond its strings: map node (key, parent,
+// time, iterator, hash link), bucket, list node (key copy, links).
+constexpr uint64_t kTombstoneOverheadBytes = 160;
+
+uint64_t HeapBytes(const std::string& s) {
+    // Short strings live inline (SSO).
+    return s.size() > 15 ? s.capacity() + 1 : 0;
+}
+}  // namespace
+
+void SnapshotTable::AddTombstone(const std::string& id,
+                                 const std::string& parent) {
+    if (tombstone_cap_ == 0) {
+        return;
+    }
+    EraseTombstone(id);
+    while (tombstones_.size() >= tombstone_cap_) {
+        EraseTombstone(tombstone_fifo_.front());
+        ++tombstones_evicted_;
+    }
+    tombstone_fifo_.push_back(id);
+    auto& tomb = tombstones_[id];
+    tomb.parent = parent;
+    tomb.freed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count();
+    tomb.fifo_it = std::prev(tombstone_fifo_.end());
+    tombstone_bytes_ += kTombstoneOverheadBytes + 2 * HeapBytes(id) +
+                        HeapBytes(tomb.parent);
+}
+
+void SnapshotTable::EraseTombstone(const std::string& id) {
+    auto it = tombstones_.find(id);
+    if (it == tombstones_.end()) {
+        return;
+    }
+    tombstone_bytes_ -= kTombstoneOverheadBytes + 2 * HeapBytes(it->first) +
+                        HeapBytes(it->second.parent);
+    tombstone_fifo_.erase(it->second.fifo_it);
+    tombstones_.erase(it);
+}
+
+uint64_t SnapshotTable::PositionOf(const std::string& id,
+                                   const std::string& node_id,
+                                   const Node& node, uint64_t g) {
+    if (node.position == 0 || id == node_id) {
+        return node.position;
+    }
+    auto it = std::find(node.aliases.begin(), node.aliases.end(), id);
+    const uint64_t below = (node.aliases.end() - it) * g;
+    if (it == node.aliases.end() || below >= node.position) {
+        return 0;
+    }
+    return node.position - below;
 }
 
 void SnapshotTable::FreeCascade(std::string id, Effects* effects) {
@@ -647,6 +804,9 @@ size_t SnapshotTable::Import(
     nodes_.clear();
     objects_.clear();
     lru_.clear();
+    tombstones_.clear();
+    tombstone_fifo_.clear();
+    tombstone_bytes_ = 0;
     aliases_.clear();
     alias_entries_ = 0;
     registry_.clear();
@@ -698,7 +858,8 @@ size_t SnapshotTable::Import(
         }
         Insert(record.id, tenant, record.parent, keys, key_sizes,
                std::move(state_keys), state_sizes, record.meta,
-               record.aliases.value_or(std::vector<std::string>{}));
+               record.aliases.value_or(std::vector<std::string>{}),
+               record.position.value_or(0));
         if (!has_state) {
             Node& node = nodes_.at(record.id);
             node.has_state = false;
@@ -735,6 +896,11 @@ SnapshotStats SnapshotTable::Stats() const {
     ext.registered_namespaces = registry_.size();
     ext.aliases = alias_entries_;
     stats.ext = ext;
+    SnapshotStatsHint hint;
+    hint.tombstones = tombstones_.size();
+    hint.tombstone_bytes = tombstone_bytes_;
+    hint.tombstones_evicted = tombstones_evicted_;
+    stats.ext2 = hint;
     return stats;
 }
 

@@ -20,6 +20,7 @@ DECLARE_double(snapshot_lru_capacity_ratio);
 DECLARE_uint64(snapshot_evict_chunk);
 DECLARE_uint64(snapshot_evict_hold_us);
 DECLARE_uint64(snapshot_pending_timeout_ms);
+DECLARE_uint64(snapshot_tombstone_cap);
 
 namespace mooncake::test {
 
@@ -34,6 +35,7 @@ class MasterServiceSnapshotTest : public MasterServiceTest {
         FLAGS_snapshot_evict_chunk = 32;
         FLAGS_snapshot_evict_hold_us = 500;
         FLAGS_snapshot_pending_timeout_ms = 30000;
+        FLAGS_snapshot_tombstone_cap = 1000000;
         MasterServiceTest::TearDown();
     }
 
@@ -1318,6 +1320,266 @@ TEST_F(MasterServiceSnapshotTest, UnchunkedEvictionRoundBlocksMatches) {
     // Control: one lock hold for the whole round makes a match wait it out.
     auto [round_ms, max_wait] = EvictionRoundWaits(/*chunk=*/0, 0);
     EXPECT_GT(max_wait, round_ms / 2) << "round_ms=" << round_ms;
+}
+
+// ---------------------------------------------------------------------------
+// Session hints (SnapshotMatchHint) and tombstones.
+
+namespace {
+
+tl::expected<void, ErrorCode> CommitAt(
+    MasterService& service, const std::string& id, const std::string& parent,
+    const std::vector<std::string>& keys,
+    const std::vector<std::string>& state_keys, uint64_t position,
+    const std::vector<std::string>& aliases = {}) {
+    return service.SnapshotCommit(id, parent, keys, state_keys, "",
+                                  TenantId::Default(), aliases, position);
+}
+
+SnapshotMatchHint Hint(const std::string& id, uint64_t offset = 0) {
+    return SnapshotMatchHint{.hint_id = id, .hash_offset = offset};
+}
+
+// Only the hashes from block `offset` on (a session's new turn).
+std::vector<std::string> Tail(const std::vector<std::string>& h,
+                              size_t offset) {
+    return {h.begin() + offset, h.end()};
+}
+
+}  // namespace
+
+TEST_F(MasterServiceSnapshotTest, HintAnswersAndDeeperCandidatesWin) {
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "ns", 16, 16)));
+    const auto h = Hashes(8);  // 128 tokens
+    auto id = [&](uint64_t pos) { return SnapId("ns", h, pos, 16); };
+    PutAll(*service, {"k16", "k48", "k80", "s16", "s48", "s80"}, kSmall);
+    ASSERT_TRUE(CommitAt(*service, id(16), "", {"k16"}, {"s16"}, 16));
+    ASSERT_TRUE(CommitAt(*service, id(48), id(16), {"k48"}, {"s48"}, 48));
+    const auto lru_before = service->ExportSnapshotTable().lru;
+
+    // The previous turn's answer, and only this turn's new hashes.
+    auto r = service->SnapshotMatch(Key("m"), Tail(h, 3), false, 129,
+                                    Hint(id(48), 3));
+    ASSERT_TRUE(r);
+    EXPECT_EQ(r->m_tokens, 48u);
+    EXPECT_EQ(r->snapshot_id, id(48));
+    EXPECT_EQ(r->ns, "ns");
+    EXPECT_EQ(*r->hint_used, "resolved");
+    EXPECT_EQ(*r->walk_steps, 0u);
+    EXPECT_EQ(r->checked, 5u);  // 128 .. 64: only deeper than the hint
+    // The whole hash list with the hint gives the same.
+    r = service->SnapshotMatch(Key("m"), h, false, 129, Hint(id(48)));
+    EXPECT_EQ(r->m_tokens, 48u);
+    EXPECT_EQ(r->checked, 5u);
+    // A deeper candidate wins over the hint.
+    ASSERT_TRUE(CommitAt(*service, id(80), id(48), {"k80"}, {"s80"}, 80));
+    r = service->SnapshotMatch(Key("m"), Tail(h, 3), false, 129,
+                               Hint(id(48), 3));
+    EXPECT_EQ(r->m_tokens, 80u);
+    EXPECT_EQ(r->snapshot_id, id(80));
+    EXPECT_EQ(*r->hint_used, "deeper");
+    // No hint: no hint fields.
+    r = service->SnapshotMatch(Key("m"), h, false, 129);
+    EXPECT_EQ(r->m_tokens, 80u);
+    EXPECT_FALSE(r->hint_used.has_value());
+    // Read-only: hinted matches leave the LRU order alone.
+    auto lru = service->ExportSnapshotTable().lru;
+    EXPECT_EQ(std::vector<std::string>(lru.begin(), lru.begin() + 2),
+              lru_before);
+    // The position is part of the persisted record (HA).
+    for (const auto& record : service->ExportSnapshotTable().nodes) {
+        EXPECT_EQ(record.position.value_or(0),
+                  record.id == id(16) ? 16u : record.id == id(48) ? 48u : 80u);
+    }
+    const auto stats = service->GetSnapshotStats();
+    EXPECT_EQ(stats.ext2->hint_resolved, 2u);
+    EXPECT_EQ(stats.ext2->hint_deeper, 1u);
+}
+
+TEST_F(MasterServiceSnapshotTest, HintWalksToAncestorWithState) {
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "ns", 16, 16)));
+    const auto h = Hashes(8);
+    auto id = [&](uint64_t pos) { return SnapId("ns", h, pos, 16); };
+    PutAll(*service, {"k16", "k32", "k48", "s16", "s32", "s48"}, kSmall);
+    ASSERT_TRUE(CommitAt(*service, id(16), "", {"k16"}, {"s16"}, 16));
+    ASSERT_TRUE(CommitAt(*service, id(32), id(16), {"k32"}, {"s32"}, 32));
+    ASSERT_TRUE(CommitAt(*service, id(48), id(32), {"k48"}, {"s48"}, 48));
+    // Interior state dropped: the live node without state is passed by.
+    ASSERT_EQ(service->SnapshotRemove({id(32)}), std::vector<int>({0}));
+    auto r = service->SnapshotMatch(Key("m"), {}, false, 129, Hint(id(32), 8));
+    EXPECT_EQ(r->m_tokens, 16u);
+    EXPECT_EQ(r->snapshot_id, id(16));
+    EXPECT_EQ(*r->hint_used, "walked");
+    EXPECT_EQ(*r->walk_steps, 1u);
+    EXPECT_EQ(r->checked, 0u);
+    // The leaf freed: it cascades to the state-less 32; both leave
+    // tombstones and the walk goes through them.
+    ASSERT_EQ(service->SnapshotRemove({id(48)}), std::vector<int>({0}));
+    EXPECT_EQ(service->SnapshotGet(id(32)).error(),
+              ErrorCode::OBJECT_NOT_FOUND);
+    r = service->SnapshotMatch(Key("m"), {}, false, 129, Hint(id(48), 8));
+    EXPECT_EQ(r->m_tokens, 16u);
+    EXPECT_EQ(r->snapshot_id, id(16));
+    EXPECT_EQ(*r->hint_used, "walked");
+    EXPECT_EQ(*r->walk_steps, 2u);
+    EXPECT_EQ(service->GetSnapshotStats().ext2->tombstones, 2u);
+    // A request too short for the hint's node: the walk goes up to the
+    // deepest resume point it allows (the last token is recomputed).
+    PutAll(*service, {"k32b", "s32b"}, kSmall);
+    ASSERT_TRUE(CommitAt(*service, id(32), id(16), {"k32b"}, {"s32b"}, 32));
+    EXPECT_EQ(service->GetSnapshotStats().ext2->tombstones, 1u);
+    r = service->SnapshotMatch(Key("m"), {}, false, 32, Hint(id(32), 2));
+    EXPECT_EQ(r->m_tokens, 16u);
+    EXPECT_EQ(*r->hint_used, "walked");
+    // Every node gone: nothing to walk to, no candidates: a miss.
+    ASSERT_EQ(service->SnapshotRemove({id(32), id(16)}),
+              std::vector<int>({0, 0}));
+    r = service->SnapshotMatch(Key("m"), {}, false, 129, Hint(id(48), 8));
+    EXPECT_EQ(r->m_tokens, 0u);
+    EXPECT_EQ(*r->hint_used, "fallback");
+    EXPECT_EQ(*r->walk_steps, 3u);  // 48 -> 32 -> 16 -> root
+}
+
+TEST_F(MasterServiceSnapshotTest, HintFallsBackToCandidates) {
+    FLAGS_snapshot_tombstone_cap = 2;
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "ns", 16, 16)));
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m2", "ns2", 16, 16)));
+    const auto a = Hashes(4, 'a', 1, 'x');  // share block 0 (the root)
+    const auto b = Hashes(4, 'a', 1, 'y');
+    const auto c = Hashes(4, 'a', 1, 'z');
+    const std::string root = SnapId("ns", a, 16, 16);
+    PutAll(*service, {"k", "ka", "kb", "kc", "s", "sa", "sb", "sc"}, kSmall);
+    ASSERT_TRUE(CommitAt(*service, root, "", {"k"}, {"s"}, 16));
+    const std::string la = SnapId("ns", a, 32, 16);
+    const std::string lb = SnapId("ns", b, 32, 16);
+    const std::string lc = SnapId("ns", c, 32, 16);
+    ASSERT_TRUE(CommitAt(*service, la, root, {"ka"}, {"sa"}, 32));
+    ASSERT_TRUE(CommitAt(*service, lb, root, {"kb"}, {"sb"}, 32));
+    ASSERT_TRUE(CommitAt(*service, lc, root, {"kc"}, {"sc"}, 32));
+    ASSERT_EQ(service->SnapshotRemove({la, lb, lc}),
+              std::vector<int>({0, 0, 0}));
+    // Cap 2: the oldest tombstone (la) is gone.
+    auto stats = service->GetSnapshotStats();
+    EXPECT_EQ(stats.ext2->tombstones, 2u);
+    EXPECT_EQ(stats.ext2->tombstones_evicted, 1u);
+    EXPECT_GT(stats.ext2->tombstone_bytes, 0u);
+    auto r = service->SnapshotMatch(Key("m"), a, false, 65, Hint(la));
+    EXPECT_EQ(*r->hint_used, "fallback");
+    EXPECT_EQ(r->m_tokens, 16u);  // from the candidates
+    EXPECT_EQ(r->snapshot_id, root);
+    EXPECT_GT(r->checked, 0u);
+    r = service->SnapshotMatch(Key("m"), {}, false, 65, Hint(lb, 4));
+    EXPECT_EQ(*r->hint_used, "walked");
+    EXPECT_EQ(r->m_tokens, 16u);
+    // Recommitting an id removes its tombstone.
+    PutAll(*service, {"kb2", "sb2"}, kSmall);
+    ASSERT_TRUE(CommitAt(*service, lb, root, {"kb2"}, {"sb2"}, 32));
+    EXPECT_EQ(service->GetSnapshotStats().ext2->tombstones, 1u);
+    r = service->SnapshotMatch(Key("m"), {}, false, 65, Hint(lb, 4));
+    EXPECT_EQ(*r->hint_used, "resolved");
+    EXPECT_EQ(r->m_tokens, 32u);
+    // An id of another model key's namespace, or an unknown one.
+    for (const auto& bad : {std::string("ns2/") + Hex(b[1]),
+                            std::string("ns/ffff"), std::string("lb")}) {
+        r = service->SnapshotMatch(Key("m"), {}, false, 65, Hint(bad, 4));
+        EXPECT_EQ(*r->hint_used, "fallback") << bad;
+        EXPECT_EQ(r->m_tokens, 0u) << bad;
+    }
+    // A node committed without a position cannot answer a hint.
+    PutAll(*service, {"kd", "sd"}, kSmall);
+    const std::string ld = SnapId("ns", Hashes(4, 'd'), 16, 16);
+    ASSERT_TRUE(Commit(*service, ld, "", {"kd"}, {"sd"}));
+    r = service->SnapshotMatch(Key("m"), {}, false, 65, Hint(ld, 4));
+    EXPECT_EQ(*r->hint_used, "fallback");
+    EXPECT_EQ(r->m_tokens, 0u);
+    stats = service->GetSnapshotStats();
+    EXPECT_EQ(stats.ext2->hint_fallback, 5u);
+    EXPECT_EQ(stats.ext2->hint_walked, 1u);
+    EXPECT_EQ(stats.ext2->hint_resolved, 1u);
+}
+
+TEST_F(MasterServiceSnapshotTest, HintWalkIsBounded) {
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "ns", 16, 16)));
+    constexpr int kDepth = 300;
+    auto id = [](int i) { return "ns/n" + std::to_string(i); };
+    for (int i = 1; i <= kDepth; ++i) {
+        const std::string k = "k" + std::to_string(i);
+        const std::string st = "s" + std::to_string(i);
+        PutAll(*service, {k, st}, kSmall);
+        ASSERT_TRUE(CommitAt(*service, id(i), i == 1 ? "" : id(i - 1), {k},
+                             {st}, 16 * i));
+    }
+    // State only at the root, then the leaf goes: the whole state-less
+    // chain above the root is freed into tombstones.
+    std::vector<std::string> interior;
+    for (int i = 2; i <= kDepth; ++i) interior.push_back(id(i));
+    service->SnapshotRemove(interior);
+    EXPECT_EQ(service->GetSnapshotStats().nodes, 1u);
+    EXPECT_EQ(service->GetSnapshotStats().ext2->tombstones, kDepth - 1u);
+    auto r = service->SnapshotMatch(Key("m"), {}, false, 100000,
+                                    Hint(id(257), 1000));
+    EXPECT_EQ(*r->hint_used, "walked");
+    EXPECT_EQ(*r->walk_steps, SnapshotTable::kMaxHintWalk);
+    EXPECT_EQ(r->m_tokens, 16u);
+    r = service->SnapshotMatch(Key("m"), {}, false, 100000,
+                               Hint(id(258), 1000));
+    EXPECT_EQ(*r->hint_used, "fallback");
+    EXPECT_EQ(r->m_tokens, 0u);
+}
+
+TEST_F(MasterServiceSnapshotTest, KvPrefixHintLandsOnLiveChains) {
+    auto service = MakeService();
+    ASSERT_TRUE(
+        service->SnapshotRegister(Spec("m", "kv", 16, 16, 0, "kv_prefix")));
+    const auto h = Hashes(10);
+    auto id = [&](uint64_t pos) { return SnapId("kv", h, pos, 16); };
+    PutAll(*service, {"k16", "k32", "k48", "k64", "k80", "k96"}, kSmall);
+    // A covers [0, 64) (aliases 16, 32, 48); B extends it to 96 (alias 80).
+    ASSERT_TRUE(CommitAt(*service, id(64), "", {"k16", "k32", "k48", "k64"},
+                         {}, 64, {id(16), id(32), id(48)}));
+    ASSERT_TRUE(CommitAt(*service, id(96), id(64), {"k80", "k96"}, {}, 96,
+                         {id(80)}));
+    // An alias hint answers at the alias' position.
+    auto r = service->SnapshotMatch(Key("m"), {}, false, 1000, Hint(id(80), 10));
+    EXPECT_EQ(*r->hint_used, "resolved");
+    EXPECT_EQ(r->m_tokens, 80u);
+    EXPECT_EQ(r->snapshot_id, id(80));
+    r = service->SnapshotMatch(Key("m"), {}, false, 1000, Hint(id(32), 10));
+    EXPECT_EQ(r->m_tokens, 32u);
+    // A state-less interior node is a resume point under kv_prefix.
+    ASSERT_EQ(service->SnapshotRemove({id(64)}), std::vector<int>({0}));
+    r = service->SnapshotMatch(Key("m"), {}, false, 1000, Hint(id(64), 10));
+    EXPECT_EQ(*r->hint_used, "resolved");
+    EXPECT_EQ(r->m_tokens, 64u);
+    // Too short for the hint's position: up to the live parent.
+    r = service->SnapshotMatch(Key("m"), {}, false, 70, Hint(id(96), 10));
+    EXPECT_EQ(*r->hint_used, "walked");
+    EXPECT_EQ(r->m_tokens, 64u);
+    // B freed (cascading to A, which has no state): its id and dead alias
+    // walk to... nothing live: a miss rather than a broken chain.
+    ASSERT_EQ(service->SnapshotRemove({id(96)}), std::vector<int>({0}));
+    EXPECT_EQ(service->GetSnapshotStats().nodes, 0u);
+    for (uint64_t pos : {16, 48, 64, 80, 96}) {
+        r = service->SnapshotMatch(Key("m"), {}, false, 1000,
+                                   Hint(id(pos), 10));
+        EXPECT_EQ(r->m_tokens, 0u) << pos;
+        EXPECT_EQ(*r->hint_used, "fallback") << pos;
+    }
+    // Recommit A only: B's dead alias 80 and id 96 walk to A.
+    PutAll(*service, {"j16", "j32", "j48", "j64"}, kSmall);
+    ASSERT_TRUE(CommitAt(*service, id(64), "", {"j16", "j32", "j48", "j64"},
+                         {}, 64, {id(16), id(32), id(48)}));
+    for (uint64_t pos : {80, 96}) {
+        r = service->SnapshotMatch(Key("m"), {}, false, 1000,
+                                   Hint(id(pos), 10));
+        EXPECT_EQ(*r->hint_used, "walked") << pos;
+        EXPECT_EQ(r->m_tokens, 64u) << pos;
+        EXPECT_EQ(r->snapshot_id, id(64)) << pos;
+    }
 }
 
 }  // namespace mooncake::test

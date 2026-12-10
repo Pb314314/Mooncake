@@ -576,6 +576,14 @@ class Client {
         return master_client_.SnapshotCommitAliases(id, parent, keys,
                                                     state_keys, meta, aliases);
     }
+    tl::expected<void, ErrorCode> SnapshotCommitAt(
+        const std::string& id, const std::string& parent,
+        const std::vector<std::string>& keys,
+        const std::vector<std::string>& state_keys, const std::string& meta,
+        const std::vector<std::string>& aliases, uint64_t position) {
+        return master_client_.SnapshotCommitAt(id, parent, keys, state_keys,
+                                               meta, aliases, position);
+    }
     tl::expected<bool, ErrorCode> SnapshotRegister(
         const SnapshotNamespaceSpec& spec) {
         return master_client_.SnapshotRegister(spec);
@@ -589,6 +597,13 @@ class Client {
         const std::vector<std::string>& block_hashes, uint64_t num_tokens) {
         return master_client_.SnapshotMatch(key, block_hashes,
                                             num_tokens);
+    }
+    tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotMatchHinted(
+        const SnapshotMatchKey& key,
+        const std::vector<std::string>& block_hashes, uint64_t num_tokens,
+        const SnapshotMatchHint& hint) {
+        return master_client_.SnapshotMatchHinted(key, block_hashes,
+                                                  num_tokens, hint);
     }
     tl::expected<SnapshotRemovedSinceResponse, ErrorCode> SnapshotRemovedSince(
         uint64_t cursor) {

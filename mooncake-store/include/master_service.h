@@ -267,7 +267,7 @@ class MasterService {
         const std::vector<std::string>& keys,
         const std::vector<std::string>& state_keys, const std::string& meta,
         const TenantId& tenant_id,
-        const std::vector<std::string>& aliases = {});
+        const std::vector<std::string>& aliases = {}, uint64_t position = 0);
     // `id`'s record; marks it recently used if it has state.
     tl::expected<SnapshotGetResponse, ErrorCode> SnapshotGet(
         const std::string& id);
@@ -279,14 +279,16 @@ class MasterService {
     // logged to the OpLog and carried by the checkpoint. Match is read-only
     // (no LRU touch, no lost-object drain: objects lost since the last
     // eviction-thread round, at most kEvictionThreadSleepMs ago, are not yet
-    // reflected) and takes the snapshot lock shared.
+    // reflected) and takes the snapshot lock shared. `position` (commit):
+    // the node's token position, needed to answer a match hint with it.
     tl::expected<bool, ErrorCode> SnapshotRegister(
         const SnapshotNamespaceSpec& spec);
     std::vector<SnapshotNamespaceSpec> SnapshotRegistry(
         const std::string& model_key);
     tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotMatch(
         const SnapshotMatchKey& key, const std::vector<std::string>& hashes,
-        bool hashes_are_hex, uint64_t num_tokens);
+        bool hashes_are_hex, uint64_t num_tokens,
+        const SnapshotMatchHint& hint = {});
     // Per id: drops its state and frees it if it has no children (cascading);
     // 0, or OBJECT_NOT_FOUND if absent.
     std::vector<int> SnapshotRemove(const std::vector<std::string>& ids);
@@ -1733,7 +1735,8 @@ class MasterService {
                                 const std::vector<std::string>& state_keys,
                                 const std::string& meta,
                                 const TenantId& tenant_id,
-                                const std::vector<std::string>& aliases);
+                                const std::vector<std::string>& aliases,
+                                uint64_t position = 0);
     // Retries the frees that had to wait. Eviction thread only.
     void RetrySnapshotBlockFrees();
     // Snapshot LRU eviction over nodes with state: a leaf loses its state and
@@ -1759,11 +1762,19 @@ class MasterService {
     // Exclusive for every mutation (and the LRU touch of lookup / get),
     // shared for SnapshotMatch / SnapshotRegistry.
     std::shared_mutex snapshot_mutex_;
-    SnapshotTable snapshot_table_;  // guarded by snapshot_mutex_
+    static size_t SnapshotTombstoneCapFromFlags();
+    // guarded by snapshot_mutex_
+    SnapshotTable snapshot_table_{SnapshotTombstoneCapFromFlags()};
     std::atomic<uint64_t> snapshot_matches_{0};
     std::atomic<uint64_t> snapshot_match_ids_{0};
     std::atomic<uint64_t> snapshot_match_hits_{0};
     std::atomic<uint64_t> snapshot_match_hash_mismatches_{0};
+    // Hinted matches by hint_used, and their walk steps.
+    std::atomic<uint64_t> snapshot_hint_resolved_{0};
+    std::atomic<uint64_t> snapshot_hint_walked_{0};
+    std::atomic<uint64_t> snapshot_hint_deeper_{0};
+    std::atomic<uint64_t> snapshot_hint_fallback_{0};
+    std::atomic<uint64_t> snapshot_hint_walk_steps_{0};
     // Registered snapshot key prefixes, for PutEnd. A leaf lock: nothing is
     // taken while holding it.
     mutable std::shared_mutex snapshot_key_prefix_mutex_;
