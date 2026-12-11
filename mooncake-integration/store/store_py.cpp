@@ -2796,9 +2796,6 @@ PYBIND11_MODULE(_store, m) {
                 out["namespace"] = r.ns;
                 out["epoch"] = r.epoch;
                 out["hint_used"] = r.hint_used;
-                out["hash_algo"] = r.hash_algo;
-                out["hash_block_size"] = r.hash_block_size;
-                out["none_hash"] = r.none_hash;
                 return out;
             },
             py::arg("model_key"), py::arg("block_hashes"),

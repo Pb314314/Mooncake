@@ -461,9 +461,8 @@ TEST_F(MasterServiceSnapshotTest, MatchErrorsAreExplicit) {
               toInt(ErrorCode::SNAPSHOT_MODEL_NOT_REGISTERED));
     request = MatchRequest("m", 4, 65);
     request.hash_algo = "sha256";
-    auto response = service->SnapshotMatch(request);
-    EXPECT_EQ(response.error, toInt(ErrorCode::SNAPSHOT_HASH_MISMATCH));
-    EXPECT_EQ(response.hash_algo, "sha256_cbor");  // the registered one
+    EXPECT_EQ(service->SnapshotMatch(request).error,
+              toInt(ErrorCode::SNAPSHOT_HASH_MISMATCH));
     request = MatchRequest("m", 4, 65);
     request.block_hashes.pop_back();  // not a multiple of 32 bytes
     EXPECT_EQ(service->SnapshotMatch(request).error,

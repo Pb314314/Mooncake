@@ -547,9 +547,6 @@ SnapshotMatchResponse SnapshotTable::Match(const SnapshotMatchRequest& request,
         return response;
     }
     const SnapshotNamespaceSpec& registered = *specs.front();
-    response.hash_algo = registered.hash_algo;
-    response.hash_block_size = registered.hash_block_size;
-    response.none_hash = registered.none_hash;
     if (request.hash_algo != registered.hash_algo ||
         request.hash_block_size != registered.hash_block_size ||
         request.none_hash != registered.none_hash) {

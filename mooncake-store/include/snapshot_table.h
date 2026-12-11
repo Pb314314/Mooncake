@@ -86,20 +86,17 @@ YLT_REFL(SnapshotMatchRequest, model_key, hash_algo, hash_block_size, none_hash,
          block_hashes, num_tokens, hash_offset, hint_position, touch);
 
 struct SnapshotMatchResponse {
-    // 0, SNAPSHOT_MODEL_NOT_REGISTERED, SNAPSHOT_HASH_MISMATCH (the
-    // registered identity below) or INVALID_PARAMS.
+    // 0, SNAPSHOT_MODEL_NOT_REGISTERED, SNAPSHOT_HASH_MISMATCH or
+    // INVALID_PARAMS.
     int32_t error{0};
     uint64_t m_tokens{0};  // 0: no resume point
     std::string snapshot_id;
     std::string ns;
     uint64_t epoch{0};      // changes when a master starts or is promoted
     std::string hint_used;  // resolved | walked | deeper | fallback | ""
-    std::string hash_algo;
-    uint32_t hash_block_size{0};
-    std::string none_hash;
 };
 YLT_REFL(SnapshotMatchResponse, error, m_tokens, snapshot_id, ns, epoch,
-         hint_used, hash_algo, hash_block_size, none_hash);
+         hint_used);
 
 struct SnapshotNodeRecord {
     std::string id;
