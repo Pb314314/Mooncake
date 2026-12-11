@@ -56,9 +56,7 @@ uint64_t PositionOf(const std::string& id, const std::string& node_id,
 
 SnapshotTable::SnapshotTable(size_t tombstone_cap)
     : tombstone_cap_(tombstone_cap),
-      epoch_(std::chrono::system_clock::now().time_since_epoch().count()) {
-    tombstones_.reserve(tombstone_cap_);  // no rehash under the lock
-}
+      epoch_(std::chrono::system_clock::now().time_since_epoch().count()) {}
 
 const SnapshotTable::Node* SnapshotTable::Find(const std::string& id) const {
     auto it = nodes_.find(id);
@@ -253,11 +251,8 @@ void SnapshotTable::EvictState(const std::string& id, Effects* effects) {
 }
 
 bool SnapshotTable::IsKvPrefix(const std::string& id) const {
-    const std::string_view ns(id.data(), std::min(id.find('/'), id.size()));
-    return ns.size() < id.size() &&
-           std::any_of(registry_.begin(), registry_.end(), [&](const auto& s) {
-               return s.ns == ns && s.resume == kResumeKvPrefix;
-           });
+    const SnapshotNamespaceSpec* spec = NamespaceOf(id);
+    return spec != nullptr && spec->resume == kResumeKvPrefix;
 }
 
 bool SnapshotTable::FreeSome(size_t budget, Effects* effects) {
@@ -399,7 +394,8 @@ std::vector<std::string> SnapshotTable::Import(
         const SnapshotNodeRecord& record = *entry;
         if (record.id.empty() || nodes_.count(record.id) > 0) continue;
         const TenantId tenant(record.tenant_id);
-        if ((!record.parent.empty() && nodes_.count(record.parent) == 0) ||
+        if (NamespaceOf(record.id) == nullptr ||
+            (!record.parent.empty() && nodes_.count(record.parent) == 0) ||
             !acquire(tenant, record.keys)) {
             dropped.push_back(record.id);
             continue;
@@ -478,6 +474,9 @@ tl::expected<bool, ErrorCode> SnapshotTable::Register(
     if (registry_.size() >= kMaxNamespaces) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
+    // Sized at first use, so a master without snapshots does not pay for
+    // it, and never rehashed under the lock.
+    if (registry_.empty()) tombstones_.reserve(tombstone_cap_);
     registry_.push_back(spec);
     return true;
 }
@@ -486,6 +485,17 @@ const SnapshotNamespaceSpec* SnapshotTable::Registered(
     const std::string& model_key, const std::string& ns) const {
     for (const auto& spec : registry_) {
         if (spec.model_key == model_key && spec.ns == ns) return &spec;
+    }
+    return nullptr;
+}
+
+const SnapshotNamespaceSpec* SnapshotTable::NamespaceOf(
+    const std::string& id) const {
+    const size_t slash = id.find('/');
+    if (slash == std::string::npos) return nullptr;
+    const std::string_view ns(id.data(), slash);
+    for (const auto& spec : registry_) {
+        if (spec.ns == ns) return &spec;
     }
     return nullptr;
 }

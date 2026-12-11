@@ -200,9 +200,9 @@ class SnapshotTable {
 
     SnapshotTableImage Export() const;
     // Replaces the table with `image`. `acquire` references a node's
-    // objects all or none; a node whose parent or KV is missing is dropped,
-    // one whose state is missing loses it. Restored nodes answer matches
-    // only once their objects are readable. Returns the ids dropped or
+    // objects all or none; a node whose namespace, parent or KV is missing
+    // is dropped, one whose state is missing loses it. Restored nodes answer
+    // matches only once their objects are readable. Returns the ids dropped or
     // demoted.
     std::vector<std::string> Import(
         const SnapshotTableImage& image,
@@ -216,6 +216,8 @@ class SnapshotTable {
     tl::expected<bool, ErrorCode> Register(const SnapshotNamespaceSpec& spec);
     const SnapshotNamespaceSpec* Registered(const std::string& model_key,
                                             const std::string& ns) const;
+    // The registration of `id`'s namespace (`ns` + "/" + ...), or null.
+    const SnapshotNamespaceSpec* NamespaceOf(const std::string& id) const;
     const std::vector<SnapshotNamespaceSpec>& Registry() const {
         return registry_;
     }

@@ -231,6 +231,9 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommitLocked(
     if (id.empty() || id == request.parent) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
+    if (snapshot_table_.NamespaceOf(id) == nullptr) {
+        return tl::make_unexpected(ErrorCode::SNAPSHOT_MODEL_NOT_REGISTERED);
+    }
     request.keys = Unique(std::move(request.keys));
     request.state_keys = Unique(std::move(request.state_keys));
     request.aliases = Unique(std::move(request.aliases));
@@ -307,6 +310,7 @@ tl::expected<bool, ErrorCode> MasterService::SnapshotRegister(
     LOG(INFO) << "[SNAPSHOT] registered model_key=" << spec.model_key
               << " ns=" << spec.ns << " granularity=" << spec.granularity
               << " resume=" << spec.resume;
+    snapshot_registered_.store(true, std::memory_order_relaxed);
     RefreshSnapshotKeyPrefixesLocked();
     if (enable_oplog_ && ordered_oplog_writer_) {
         std::string payload;
@@ -356,6 +360,10 @@ SnapshotTableImage MasterService::ExportSnapshotTable() {
 
 void MasterService::RestoreSnapshotTable(const SnapshotTableImage& image) {
     std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
+    if (image.nodes.empty() && image.registry.empty() &&
+        !snapshot_registered_.load(std::memory_order_relaxed)) {
+        return;
+    }
     {
         std::lock_guard<std::mutex> lost_lock(snapshot_lost_mutex_);
         snapshot_lost_.clear();
@@ -372,6 +380,8 @@ void MasterService::RestoreSnapshotTable(const SnapshotTableImage& image) {
         &effects);
     ApplySnapshotEffectsLocked(effects);
     PersistSnapshotNodesLocked(dropped);  // so this master's standbys agree
+    snapshot_registered_.store(!snapshot_table_.Registry().empty(),
+                               std::memory_order_relaxed);
     RefreshSnapshotKeyPrefixesLocked();
     LOG(INFO) << "[SNAPSHOT] restored nodes=" << snapshot_table_.Size()
               << " from_image=" << image.nodes.size()
@@ -391,7 +401,10 @@ void MasterService::RefreshSnapshotKeyPrefixesLocked() {
 
 void MasterService::MarkSnapshotPending(ObjectMetadata& metadata,
                                         const std::string& key) {
-    if (metadata.snapshot_refs > 0) return;
+    if (!snapshot_registered_.load(std::memory_order_relaxed) ||
+        metadata.snapshot_refs > 0) {
+        return;
+    }
     {
         std::shared_lock<std::shared_mutex> lock(snapshot_prefix_mutex_);
         if (std::none_of(snapshot_key_prefixes_.begin(),
@@ -429,6 +442,7 @@ bool MasterService::SnapshotPendingProtects(
 
 uint64_t MasterService::SnapshotLruEvict(bool allocation_pressure,
                                          uint64_t object_released_bytes) {
+    if (!snapshot_registered_.load(std::memory_order_relaxed)) return 0;
     const StorageUsage usage = segment_manager_.GetMemoryUsage();
     const double capacity = static_cast<double>(usage.capacity_bytes);
     const double referenced = static_cast<double>(snapshot_referenced_bytes_);

@@ -89,6 +89,12 @@ class MasterServiceSnapshotTest : public MasterServiceTest {
         client_id_ = PrepareSimpleSegment(*service, "snap", kDefaultSegmentBase,
                                           segment_size)
                          .client_id;
+        if (register_test_ns_) {
+            // Namespace "t" for ids no match derives; no key prefixes.
+            auto spec = Spec("t", "t", 16, "state");
+            spec.key_prefixes.clear();
+            EXPECT_TRUE(service->SnapshotRegister(spec));
+        }
         return service;
     }
 
@@ -172,6 +178,7 @@ class MasterServiceSnapshotTest : public MasterServiceTest {
     }
 
     UUID client_id_;
+    bool register_test_ns_{true};
 };
 
 TEST_F(MasterServiceSnapshotTest, CommitIsAtomicAndPins) {
@@ -179,33 +186,65 @@ TEST_F(MasterServiceSnapshotTest, CommitIsAtomicAndPins) {
     for (const char* key : {"a", "b", "s", "t"})
         ASSERT_TRUE(Put(*service, key));
 
-    EXPECT_EQ(Commit(*service, "n", "nope", {"a"}).error(),
+    EXPECT_EQ(Commit(*service, "t/n", "nope", {"a"}).error(),
               ErrorCode::SNAPSHOT_PARENT_NOT_FOUND);
-    EXPECT_EQ(Commit(*service, "n", "", {"a", "missing"}).error(),
+    EXPECT_EQ(Commit(*service, "t/n", "", {"a", "missing"}).error(),
               ErrorCode::OBJECT_NOT_FOUND);
     // KV present, a state key missing: the KV references are rolled back.
-    EXPECT_EQ(Commit(*service, "n", "", {"a", "b"}, {"s", "missing"}).error(),
+    EXPECT_EQ(Commit(*service, "t/n", "", {"a", "b"}, {"s", "missing"}).error(),
               ErrorCode::OBJECT_NOT_FOUND);
     EXPECT_EQ(Commit(*service, "", "", {"a"}).error(),
               ErrorCode::INVALID_PARAMS);
-    EXPECT_EQ(Commit(*service, "x", "x", {"a"}).error(),
+    EXPECT_EQ(Commit(*service, "t/x", "t/x", {"a"}).error(),
               ErrorCode::INVALID_PARAMS);
-    EXPECT_EQ(Commit(*service, std::string(5000, 'x'), "", {"a"}).error(),
-              ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(
+        Commit(*service, "t/" + std::string(5000, 'x'), "", {"a"}).error(),
+        ErrorCode::INVALID_PARAMS);
     EXPECT_TRUE(Nodes(*service).empty());
     ASSERT_TRUE(service->Remove("b", TenantId::Default()).has_value());
 
-    ASSERT_TRUE(Commit(*service, "n", "", {"a", "a"}, {"s"}));
+    ASSERT_TRUE(Commit(*service, "t/n", "", {"a", "a"}, {"s"}));
     // Referenced objects refuse removal, even forced.
     EXPECT_EQ(service->Remove("a", TenantId::Default(), true).error(),
               ErrorCode::OBJECT_HAS_LEASE);
     EXPECT_EQ(service->Remove("s", TenantId::Default()).error(),
               ErrorCode::OBJECT_HAS_LEASE);
     // An existing id with state is only touched; its keys never change.
-    ASSERT_TRUE(Commit(*service, "n", "", {"t"}, {"t"}));
+    ASSERT_TRUE(Commit(*service, "t/n", "", {"t"}, {"t"}));
     EXPECT_TRUE(service->Remove("t", TenantId::Default()).has_value());
     EXPECT_EQ(service->ExportSnapshotTable().nodes[0].keys,
               std::vector<std::string>({"a"}));
+}
+
+TEST_F(MasterServiceSnapshotTest, CommitNeedsARegisteredNamespace) {
+    register_test_ns_ = false;
+    auto service = MakeService();
+    ASSERT_TRUE(Put(*service, "a"));
+    EXPECT_EQ(Commit(*service, "t/n", "", {"a"}).error(),
+              ErrorCode::SNAPSHOT_MODEL_NOT_REGISTERED);
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 32, "state")));
+    for (const char* id : {"t/n", "n", "st"}) {
+        EXPECT_EQ(Commit(*service, id, "", {"a"}).error(),
+                  ErrorCode::SNAPSHOT_MODEL_NOT_REGISTERED)
+            << id;
+    }
+    EXPECT_TRUE(Nodes(*service).empty());
+    EXPECT_TRUE(Commit(*service, "st/n", "", {"a"}));
+}
+
+TEST_F(MasterServiceSnapshotTest, NoNamespaceLeavesPutsToEviction) {
+    // Unregistered, keys under what would be snapshot key prefixes are
+    // ordinary objects: memory eviction takes them as without snapshots.
+    register_test_ns_ = false;
+    auto service = MakeService(/*high_watermark=*/0.5, /*eviction_ratio=*/0.1);
+    for (int i = 0; i < 10; ++i) {
+        ASSERT_TRUE(Put(*service, "eng@" + std::to_string(i)));
+    }
+    EXPECT_TRUE(WaitFor([&] {
+        return MasterServiceTestPeer::SegmentManager(*service)
+                   .GetMemoryUsage()
+                   .used_ratio() <= 0.5;
+    }));
 }
 
 TEST_F(MasterServiceSnapshotTest, EvictionDropsInteriorStateThenFreesLeaves) {
@@ -213,13 +252,13 @@ TEST_F(MasterServiceSnapshotTest, EvictionDropsInteriorStateThenFreesLeaves) {
     for (const char* key : {"k0", "s0", "k1", "s1"}) {
         ASSERT_TRUE(Put(*service, key));
     }
-    ASSERT_TRUE(Commit(*service, "n0", "", {"k0"}, {"s0"}));
-    ASSERT_TRUE(Commit(*service, "n1", "n0", {"k1"}, {"s1"}));
+    ASSERT_TRUE(Commit(*service, "t/n0", "", {"k0"}, {"s0"}));
+    ASSERT_TRUE(Commit(*service, "t/n1", "t/n0", {"k1"}, {"s1"}));
 
     // LRU victim n0 is interior: it loses only its state.
     Evict(*service);
     EXPECT_EQ(Nodes(*service),
-              (std::map<std::string, bool>{{"n0", false}, {"n1", true}}));
+              (std::map<std::string, bool>{{"t/n0", false}, {"t/n1", true}}));
     EXPECT_FALSE(Exists(*service, "s0"));
     EXPECT_TRUE(Exists(*service, "k0"));
     ExpectInvariant(*service);
@@ -237,14 +276,14 @@ TEST_F(MasterServiceSnapshotTest, KvOnlyNodeGetsStateBackByCommit) {
     for (const char* key : {"k0", "s0", "k1", "s1"}) {
         ASSERT_TRUE(Put(*service, key));
     }
-    ASSERT_TRUE(Commit(*service, "n0", "", {"k0"}, {"s0"}));
-    ASSERT_TRUE(Commit(*service, "n1", "n0", {"k1"}, {"s1"}));
+    ASSERT_TRUE(Commit(*service, "t/n0", "", {"k0"}, {"s0"}));
+    ASSERT_TRUE(Commit(*service, "t/n1", "t/n0", {"k1"}, {"s1"}));
     Evict(*service);  // n0 -> KV only
     ASSERT_TRUE(Put(*service, "s0"));
-    ASSERT_TRUE(Commit(*service, "n0", "", {}, {"s0"}));
-    EXPECT_EQ(Nodes(*service)["n0"], true);
+    ASSERT_TRUE(Commit(*service, "t/n0", "", {}, {"s0"}));
+    EXPECT_EQ(Nodes(*service)["t/n0"], true);
     Evict(*service);  // n1, now the oldest leaf; n0 keeps its state
-    EXPECT_EQ(Nodes(*service), (std::map<std::string, bool>{{"n0", true}}));
+    EXPECT_EQ(Nodes(*service), (std::map<std::string, bool>{{"t/n0", true}}));
     ExpectInvariant(*service);
 }
 
@@ -256,8 +295,8 @@ TEST_F(MasterServiceSnapshotTest, LostObjectsDropDependents) {
         ASSERT_TRUE(Put(*service, key, kBlock, "snap"));
     }
     ASSERT_TRUE(Put(*service, "k1", kBlock, "lost"));
-    ASSERT_TRUE(Commit(*service, "n0", "", {"k0"}, {"s0"}));
-    ASSERT_TRUE(Commit(*service, "n1", "n0", {"k1"}, {"s1"}));
+    ASSERT_TRUE(Commit(*service, "t/n0", "", {"k0"}, {"s0"}));
+    ASSERT_TRUE(Commit(*service, "t/n1", "t/n0", {"k1"}, {"s1"}));
     ASSERT_TRUE(service->UnmountSegment(lost.segment_id, lost.client_id));
     EXPECT_TRUE(WaitFor([&] { return Nodes(*service).size() == 1; }));
     EXPECT_FALSE(Exists(*service, "s1"));
@@ -269,7 +308,7 @@ TEST_F(MasterServiceSnapshotTest, ReputOfLostKeyWaitsForTheLossToDrain) {
     auto lost = PrepareSimpleSegment(
         *service, "lost", kDefaultSegmentBase + 64 * kBlock, 16 * kBlock);
     ASSERT_TRUE(Put(*service, "K", kBlock, "lost"));
-    ASSERT_TRUE(Commit(*service, "n0", "", {"K"}));
+    ASSERT_TRUE(Commit(*service, "t/n0", "", {"K"}));
     {
         // A commit between its drain and its acquire: K is lost and put
         // again; the new K must not be referenced while the loss is pending.
@@ -279,7 +318,7 @@ TEST_F(MasterServiceSnapshotTest, ReputOfLostKeyWaitsForTheLossToDrain) {
         EXPECT_FALSE(MasterServiceTestPeer::AcquireSnapshotRefs(*service, "K"));
     }
     ASSERT_TRUE(WaitFor([&] { return Nodes(*service).empty(); }));
-    ASSERT_TRUE(Commit(*service, "n1", "", {"K"}));
+    ASSERT_TRUE(Commit(*service, "t/n1", "", {"K"}));
     Evict(*service);  // the last reference goes: the new K is deleted
     EXPECT_TRUE(Nodes(*service).empty());
     EXPECT_FALSE(Exists(*service, "K"));
@@ -294,7 +333,7 @@ TEST_F(MasterServiceSnapshotTest, TouchedMatchIsNotEvictedFirst) {
             ASSERT_TRUE(Put(*service, key));
         }
         ASSERT_TRUE(Commit(*service, a, "", {"a"}, {"sa"}, 32));
-        ASSERT_TRUE(Commit(*service, "b", "", {"b"}));  // a is the LRU tail
+        ASSERT_TRUE(Commit(*service, "t/b", "", {"b"}));  // a is the LRU tail
         auto request = MatchRequest("m", 2, 65);
         request.touch = true;
         SnapshotMatchResponse response;
@@ -350,7 +389,7 @@ TEST_F(MasterServiceSnapshotTest, PutFailureEvictsOneRoundNotTheTable) {
         const std::string key = "k" + std::to_string(committed);
         if (!Put(*service, key)) break;
         ASSERT_TRUE(
-            Commit(*service, "n" + std::to_string(committed), "", {key}));
+            Commit(*service, "t/n" + std::to_string(committed), "", {key}));
     }
     ASSERT_GT(committed, 8);
     ASSERT_LT(committed, 32);
@@ -376,7 +415,7 @@ TEST_F(MasterServiceSnapshotTest, UnremovableReleasesAreNotEvictedAgain) {
         ASSERT_TRUE(service->ExistKey(key, TenantId::Default()).value_or(false));
     }
     for (int i = 0; i < kNodes; ++i) {
-        ASSERT_TRUE(Commit(*service, "n" + std::to_string(i), "",
+        ASSERT_TRUE(Commit(*service, "t/n" + std::to_string(i), "",
                            {"eng@" + std::to_string(i)}));
     }
     // 12 of 16 MiB against a 0.4 target: about 6 nodes, then nothing until
@@ -392,7 +431,7 @@ TEST_F(MasterServiceSnapshotTest, MatchDoesNotWaitForEvictionReleases) {
     ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 32, "state")));
     for (const char* key : {"k1", "s1", "k2"}) ASSERT_TRUE(Put(*service, key));
     ASSERT_TRUE(Commit(*service, "st/" + H(1), "", {"k1"}, {"s1"}, 32));
-    ASSERT_TRUE(Commit(*service, "x", "", {"k2"}));
+    ASSERT_TRUE(Commit(*service, "t/x", "", {"k2"}));
     // Object releases need the metadata locks: hold them.
     std::unique_lock state(MasterServiceTestPeer::MasterStateMutex(*service));
     std::thread evict([&] { Evict(*service); });
@@ -425,7 +464,7 @@ TEST_F(MasterServiceSnapshotTest, PendingPutsSurviveObjectEvictionUntilCommit) {
     EXPECT_TRUE(WaitFor([&] { return !Exists(*service, "other"); }));
 
     // Committed, the snapshot LRU reclaims the space.
-    ASSERT_TRUE(Commit(*service, "n", "", keys));
+    ASSERT_TRUE(Commit(*service, "t/n", "", keys));
     EXPECT_TRUE(WaitFor([&] { return Nodes(*service).empty(); }));
 
     // Never committed: ordinary objects once the timeout passes.
@@ -562,8 +601,8 @@ TEST_F(MasterServiceSnapshotTest, BatchCommitStopsBelowAFailure) {
     for (const char* key : {"u0", "u1", "u3"}) ASSERT_TRUE(Put(*service, key));
     std::vector<SnapshotCommitRequest> chain;
     for (int i = 0; i < 4; ++i) {
-        chain.push_back({.id = "n" + std::to_string(i),
-                         .parent = i == 0 ? "" : "n" + std::to_string(i - 1),
+        chain.push_back({.id = "t/n" + std::to_string(i),
+                         .parent = i == 0 ? "" : "t/n" + std::to_string(i - 1),
                          .keys = {"u" + std::to_string(i)}});
     }
     EXPECT_EQ(service->SnapshotCommitBatch(chain, TenantId::Default()),
@@ -571,7 +610,7 @@ TEST_F(MasterServiceSnapshotTest, BatchCommitStopsBelowAFailure) {
                                       ErrorCode::OBJECT_NOT_FOUND,
                                       ErrorCode::SNAPSHOT_PARENT_NOT_FOUND}));
     EXPECT_EQ(Nodes(*service),
-              (std::map<std::string, bool>{{"n0", true}, {"n1", true}}));
+              (std::map<std::string, bool>{{"t/n0", true}, {"t/n1", true}}));
     EXPECT_TRUE(service->Remove("u3", TenantId::Default()).has_value());
     ExpectInvariant(*service);
 }
@@ -689,7 +728,7 @@ TEST_F(MasterServiceSnapshotTest, EvictionChunksDoNotBlockMatches) {
     for (int i = 0; i < 20000; ++i) {
         const std::string key = "s" + std::to_string(i);
         ASSERT_TRUE(Put(*service, key, 4096));
-        ASSERT_TRUE(Commit(*service, "n" + std::to_string(i), "", {}, {key}));
+        ASSERT_TRUE(Commit(*service, "t/n" + std::to_string(i), "", {}, {key}));
     }
     std::atomic<bool> done{false};
     std::chrono::steady_clock::duration max_wait{0};

@@ -152,7 +152,7 @@ class MasterServiceSnapshotHATest : public MasterServiceTest {
         commit("st/" + H(1), "", "a", "s0", 32);
         commit("st/" + H(3), "st/" + H(1), "b", "s1", 64);
         commit("st/" + H(5), "st/" + H(3), "c", "s2", 96);
-        commit("sib", "st/" + H(3), "d", "s3", 0);
+        commit("st/sib", "st/" + H(3), "d", "s3", 0);
         commit("st/" + H(1), "", "a", "s0", 32);  // touch: mid is the oldest
         MasterServiceTestPeer::SnapshotLruEvict(service, true, 0);
     }
@@ -350,7 +350,7 @@ TEST_F(MasterServiceSnapshotHATest, EvictionWaitsForDurableRemoves) {
     }
     backend_->hold = true;
     for (int i = 0; i < kNodes; ++i) {
-        ASSERT_EQ(Commit(*primary, {.id = "n" + std::to_string(i),
+        ASSERT_EQ(Commit(*primary, {.id = "st/n" + std::to_string(i),
                                     .keys = {"eng@" + std::to_string(i)}}),
                   ErrorCode::OK);
     }

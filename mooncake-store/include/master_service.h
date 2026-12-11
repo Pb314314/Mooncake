@@ -249,8 +249,9 @@ class MasterService {
     // snapshot lock between commits after --snapshot_evict_hold_us. Each is
     // atomic: every key must be a readable object of `tenant_id`, else
     // nothing changes, and a failure fails only the requests below it
-    // (their parent is missing). An existing id is touched if it has state,
-    // or gets `state_keys` as its state.
+    // (their parent is missing). An id outside the registered namespaces
+    // gets SNAPSHOT_MODEL_NOT_REGISTERED. An existing id is touched if it
+    // has state, or gets `state_keys` as its state.
     std::vector<ErrorCode> SnapshotCommitBatch(
         std::vector<SnapshotCommitRequest> requests, const TenantId& tenant_id);
     tl::expected<bool, ErrorCode> SnapshotRegister(
@@ -1685,6 +1686,9 @@ class MasterService {
                               uint64_t object_released_bytes);
 
     std::shared_mutex snapshot_mutex_;  // shared: match only
+    // Some namespace is registered. Until then the snapshot code stays off
+    // the put and eviction paths.
+    std::atomic<bool> snapshot_registered_{false};
     static size_t SnapshotTombstoneCap();
     SnapshotTable snapshot_table_{SnapshotTombstoneCap()};  // snapshot_mutex_
     // Bytes of referenced / pending objects.
