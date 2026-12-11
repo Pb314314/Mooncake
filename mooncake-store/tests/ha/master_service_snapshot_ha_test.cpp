@@ -87,6 +87,12 @@ const std::string kNoneHash(64, '0');
 
 std::string H(int i) { return std::string(63, 'a') + char('0' + i); }
 
+ErrorCode Commit(MasterService& service, SnapshotCommitRequest request) {
+    return service
+        .SnapshotCommitBatch({std::move(request)}, TenantId::Default())
+        .front();
+}
+
 }  // namespace
 
 class MasterServiceSnapshotHATest : public MasterServiceTest {
@@ -136,12 +142,12 @@ class MasterServiceSnapshotHATest : public MasterServiceTest {
         auto commit = [&](const std::string& id, const std::string& parent,
                           const std::string& key, const std::string& state,
                           uint64_t position) {
-            ASSERT_TRUE(service.SnapshotCommit({.id = id,
-                                                .parent = parent,
-                                                .keys = {key},
-                                                .state_keys = {state},
-                                                .position = position},
-                                               TenantId::Default()));
+            ASSERT_EQ(Commit(service, {.id = id,
+                                       .parent = parent,
+                                       .keys = {key},
+                                       .state_keys = {state},
+                                       .position = position}),
+                      ErrorCode::OK);
         };
         commit("st/" + H(1), "", "a", "s0", 32);
         commit("st/" + H(3), "st/" + H(1), "b", "s1", 64);
@@ -344,9 +350,9 @@ TEST_F(MasterServiceSnapshotHATest, EvictionWaitsForDurableRemoves) {
     }
     backend_->hold = true;
     for (int i = 0; i < kNodes; ++i) {
-        ASSERT_TRUE(primary->SnapshotCommit(
-            {.id = "n" + std::to_string(i), .keys = {"eng@" + std::to_string(i)}},
-            TenantId::Default()));
+        ASSERT_EQ(Commit(*primary, {.id = "n" + std::to_string(i),
+                                    .keys = {"eng@" + std::to_string(i)}}),
+                  ErrorCode::OK);
     }
     // 12 of 16 against a 0.4 target: about 6 nodes.
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -374,8 +380,7 @@ TEST_F(MasterServiceSnapshotHATest, ReputWhileRemoveIsInFlight) {
                    : ErrorCode::INTERNAL_ERROR;
     };
     ASSERT_EQ(put("k"), ErrorCode::OK);
-    ASSERT_TRUE(primary->SnapshotCommit({.id = "n", .keys = {"k"}},
-                                        TenantId::Default()));
+    ASSERT_EQ(Commit(*primary, {.id = "n", .keys = {"k"}}), ErrorCode::OK);
     backend_->hold = true;
     MasterServiceTestPeer::SnapshotLruEvict(*primary, true, 0);
     ASSERT_TRUE(primary->ExportSnapshotTable().nodes.empty());
@@ -386,8 +391,7 @@ TEST_F(MasterServiceSnapshotHATest, ReputWhileRemoveIsInFlight) {
     EXPECT_FALSE(primary->ProbeKey("k", TenantId::Default()).value_or(true));
     // Once the REMOVE is durable the put takes and the commit holds.
     EXPECT_EQ(put("k"), ErrorCode::OK);
-    EXPECT_TRUE(primary->SnapshotCommit({.id = "n2", .keys = {"k"}},
-                                        TenantId::Default()));
+    EXPECT_EQ(Commit(*primary, {.id = "n2", .keys = {"k"}}), ErrorCode::OK);
 }
 
 }  // namespace mooncake::test

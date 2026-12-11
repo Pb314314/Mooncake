@@ -615,10 +615,6 @@ class PyClient {
     }
 
     // Snapshot tree on the master (snapshot_table.h).
-    virtual tl::expected<void, ErrorCode> snapshot_commit(
-        const SnapshotCommitRequest &) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
     virtual tl::expected<std::vector<ErrorCode>, ErrorCode>
     snapshot_commit_batch(const std::vector<SnapshotCommitRequest> &) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);

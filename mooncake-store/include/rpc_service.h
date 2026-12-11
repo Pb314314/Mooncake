@@ -60,9 +60,6 @@ class WrappedMasterService {
     tl::expected<MasterMetricManager::CacheHitStatDict, ErrorCode>
     CalcCacheStats();
 
-    tl::expected<void, ErrorCode> SnapshotCommit(
-        const SnapshotCommitRequest& request,
-        const std::string& tenant_id = "default");
     tl::expected<std::vector<ErrorCode>, ErrorCode> SnapshotCommitBatch(
         const std::vector<SnapshotCommitRequest>& requests,
         const std::string& tenant_id = "default");

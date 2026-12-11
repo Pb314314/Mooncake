@@ -33,11 +33,6 @@ struct RpcNameTraits<&WrappedMasterService::ProbeKey> {
 };
 
 template <>
-struct RpcNameTraits<&WrappedMasterService::SnapshotCommit> {
-    static constexpr const char* value = "SnapshotCommit";
-};
-
-template <>
 struct RpcNameTraits<&WrappedMasterService::SnapshotCommitBatch> {
     static constexpr const char* value = "SnapshotCommitBatch";
 };
@@ -636,12 +631,6 @@ tl::expected<bool, ErrorCode> MasterClient::ExistKey(
         object_key, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
-}
-
-tl::expected<void, ErrorCode> MasterClient::SnapshotCommit(
-    const SnapshotCommitRequest& request) {
-    return invoke_rpc<&WrappedMasterService::SnapshotCommit, void>(
-        request, tenant_id_.value());
 }
 
 tl::expected<std::vector<ErrorCode>, ErrorCode>

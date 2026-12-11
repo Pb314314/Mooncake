@@ -245,14 +245,12 @@ class MasterService {
     auto ExistKey(const std::string& key, const TenantId& tenant_id)
         -> tl::expected<bool, ErrorCode>;
 
-    // Snapshot tree (snapshot_table.h). Commit is atomic: every key must be
-    // a readable object of `tenant_id`, else nothing changes. An existing
-    // id is touched if it has state, or gets `state_keys` as its state.
-    tl::expected<void, ErrorCode> SnapshotCommit(SnapshotCommitRequest request,
-                                                 const TenantId& tenant_id);
-    // Commits in order, releasing the snapshot lock between commits after
-    // --snapshot_evict_hold_us. Each is atomic on its own: a failure fails
-    // only the requests below it (their parent is missing).
+    // Snapshot tree (snapshot_table.h). Commits in order, releasing the
+    // snapshot lock between commits after --snapshot_evict_hold_us. Each is
+    // atomic: every key must be a readable object of `tenant_id`, else
+    // nothing changes, and a failure fails only the requests below it
+    // (their parent is missing). An existing id is touched if it has state,
+    // or gets `state_keys` as its state.
     std::vector<ErrorCode> SnapshotCommitBatch(
         std::vector<SnapshotCommitRequest> requests, const TenantId& tenant_id);
     tl::expected<bool, ErrorCode> SnapshotRegister(

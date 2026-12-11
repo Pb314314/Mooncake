@@ -3159,12 +3159,6 @@ std::vector<int> RealClient::batchProbeKey(const std::vector<std::string> &keys,
     return results;
 }
 
-tl::expected<void, ErrorCode> RealClient::snapshot_commit(
-    const SnapshotCommitRequest &request) {
-    if (!client_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    return client_->SnapshotCommit(request);
-}
-
 tl::expected<std::vector<ErrorCode>, ErrorCode>
 RealClient::snapshot_commit_batch(
     const std::vector<SnapshotCommitRequest> &requests) {

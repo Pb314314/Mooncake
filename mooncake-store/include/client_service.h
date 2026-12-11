@@ -545,10 +545,6 @@ class Client {
      * @param keys Vector of keys to check
      * @return Vector of existence results for each key
      */
-    tl::expected<void, ErrorCode> SnapshotCommit(
-        const SnapshotCommitRequest& request) {
-        return master_client_.SnapshotCommit(request);
-    }
     tl::expected<std::vector<ErrorCode>, ErrorCode> SnapshotCommitBatch(
         const std::vector<SnapshotCommitRequest>& requests) {
         return master_client_.SnapshotCommitBatch(requests);

@@ -149,8 +149,6 @@ class MasterClient {
      * @param object_keys Vector of keys to query
      * @return Vector containing existence status for each key
      */
-    [[nodiscard]] tl::expected<void, ErrorCode> SnapshotCommit(
-        const SnapshotCommitRequest& request);
     [[nodiscard]] tl::expected<std::vector<ErrorCode>, ErrorCode>
     SnapshotCommitBatch(const std::vector<SnapshotCommitRequest>& requests);
     [[nodiscard]] tl::expected<bool, ErrorCode> SnapshotRegister(

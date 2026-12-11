@@ -2725,28 +2725,6 @@ PYBIND11_MODULE(_store, m) {
             "Register a snapshot namespace for snapshot_match; idempotent. "
             "Returns 0 or a negative ErrorCode.")
         .def(
-            "snapshot_commit",
-            [](MooncakeStorePyWrapper &self, const std::string &id,
-               const std::string &parent, const std::vector<std::string> &keys,
-               const std::vector<std::string> &state_keys,
-               const std::vector<std::string> &aliases, uint64_t position) {
-                const SnapshotCommitRequest request{.id = id,
-                                                    .parent = parent,
-                                                    .keys = keys,
-                                                    .state_keys = state_keys,
-                                                    .aliases = aliases,
-                                                    .position = position};
-                py::gil_scoped_release release;
-                auto result = self.store_->snapshot_commit(request);
-                return result ? 0 : toInt(result.error());
-            },
-            py::arg("id"), py::arg("parent"), py::arg("keys"),
-            py::arg("state_keys"),
-            py::arg("aliases") = std::vector<std::string>{},
-            py::arg("position") = 0,
-            "Commit snapshot node `id` atomically. Returns 0 or a negative "
-            "ErrorCode.")
-        .def(
             "snapshot_commit_batch",
             [](MooncakeStorePyWrapper &self, const py::list &commits) {
                 std::vector<SnapshotCommitRequest> requests;
@@ -2776,9 +2754,10 @@ PYBIND11_MODULE(_store, m) {
                 return codes;
             },
             py::arg("commits"),
-            "Commit dicts with snapshot_commit's arguments, in order, in one "
-            "RPC; a commit may name the previous one as its parent. Returns "
-            "0 or a negative ErrorCode per commit.")
+            "Commit snapshot nodes, dicts with id, parent, keys, state_keys, "
+            "aliases and position, in order, in one RPC; each is atomic and "
+            "may name the previous one as its parent. Returns 0 or a "
+            "negative ErrorCode per commit.")
         .def(
             "snapshot_match",
             [](MooncakeStorePyWrapper &self, const std::string &model_key,

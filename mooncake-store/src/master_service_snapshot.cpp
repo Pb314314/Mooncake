@@ -203,14 +203,6 @@ bool MasterService::SnapshotObjectReadable(const TenantId& tenant_id,
     return accessor.Exists() && HasReadableReplica(accessor.Get());
 }
 
-tl::expected<void, ErrorCode> MasterService::SnapshotCommit(
-    SnapshotCommitRequest request, const TenantId& tenant_id) {
-    std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
-    DrainLostSnapshotObjectsLocked();
-    return SnapshotCommitLocked(std::move(request),
-                                ResolveRequestTenantId(tenant_id));
-}
-
 std::vector<ErrorCode> MasterService::SnapshotCommitBatch(
     std::vector<SnapshotCommitRequest> requests, const TenantId& tenant_id) {
     const TenantId& tenant = ResolveRequestTenantId(tenant_id);

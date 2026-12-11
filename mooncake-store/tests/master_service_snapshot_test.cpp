@@ -116,13 +116,18 @@ class MasterServiceSnapshotTest : public MasterServiceTest {
         const std::string& parent, std::vector<std::string> keys,
         std::vector<std::string> state_keys = {}, uint64_t position = 0,
         std::vector<std::string> aliases = {}) {
-        return service.SnapshotCommit({.id = id,
+        const ErrorCode rc =
+            service
+                .SnapshotCommitBatch({{.id = id,
                                        .parent = parent,
                                        .keys = std::move(keys),
                                        .state_keys = std::move(state_keys),
                                        .aliases = std::move(aliases),
-                                       .position = position},
-                                      TenantId::Default());
+                                       .position = position}},
+                                     TenantId::Default())
+                .front();
+        if (rc != ErrorCode::OK) return tl::make_unexpected(rc);
+        return {};
     }
 
     // One eviction round under allocation pressure: eviction_ratio of

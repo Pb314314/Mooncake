@@ -401,8 +401,6 @@ class RealClient : public PyClient {
      */
     std::vector<int> batchIsExist(const std::vector<std::string> &keys);
 
-    tl::expected<void, ErrorCode> snapshot_commit(
-        const SnapshotCommitRequest &request) override;
     tl::expected<std::vector<ErrorCode>, ErrorCode> snapshot_commit_batch(
         const std::vector<SnapshotCommitRequest> &requests) override;
     tl::expected<bool, ErrorCode> snapshot_register(

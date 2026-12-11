@@ -169,16 +169,6 @@ tl::expected<bool, ErrorCode> WrappedMasterService::ExistKey(
         [] { MasterMetricManager::instance().inc_exist_key_failures(); });
 }
 
-tl::expected<void, ErrorCode> WrappedMasterService::SnapshotCommit(
-    const SnapshotCommitRequest& request, const std::string& tenant_id) {
-    return WithRequestTenant(
-        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
-                                               : TenantId::kDefaultValue,
-        [&](const TenantId& resolved_tenant_id) {
-            return master_service_.SnapshotCommit(request, resolved_tenant_id);
-        });
-}
-
 tl::expected<std::vector<ErrorCode>, ErrorCode>
 WrappedMasterService::SnapshotCommitBatch(
     const std::vector<SnapshotCommitRequest>& requests,
@@ -2139,7 +2129,6 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::GetStorageConfig,
         &WrappedMasterService::BatchExistKey,
         &WrappedMasterService::BatchProbeKey,
-        &WrappedMasterService::SnapshotCommit,
         &WrappedMasterService::SnapshotCommitBatch,
         &WrappedMasterService::SnapshotRegister,
         &WrappedMasterService::SnapshotMatch,
