@@ -362,36 +362,4 @@ TEST_F(MasterServiceSnapshotHATest, EvictionWaitsForDurableRemoves) {
     EXPECT_LT(left, size_t{kNodes});
 }
 
-TEST_F(MasterServiceSnapshotHATest, ReputWhileRemoveIsInFlight) {
-    // An HA release marks the object removed until its REMOVE is durable.
-    // A put of the key meanwhile must not be told it already exists: the
-    // object vanishes when the REMOVE lands and a commit of it fails.
-    const std::string cluster = "snap_ha_reput";
-    auto primary = MakePrimary(cluster);
-    ReplicateConfig config;
-    config.replica_num = 1;
-    auto put = [&](const std::string& key) {
-        auto start = primary->PutStart(client_id_, key, TenantId::Default(),
-                                       kSmall, config);
-        if (!start) return start.error();
-        return primary->PutEnd(client_id_, key, TenantId::Default(),
-                               ReplicaType::MEMORY)
-                   ? ErrorCode::OK
-                   : ErrorCode::INTERNAL_ERROR;
-    };
-    ASSERT_EQ(put("k"), ErrorCode::OK);
-    ASSERT_EQ(Commit(*primary, {.id = "n", .keys = {"k"}}), ErrorCode::OK);
-    backend_->hold = true;
-    MasterServiceTestPeer::SnapshotLruEvict(*primary, true, 0);
-    ASSERT_TRUE(primary->ExportSnapshotTable().nodes.empty());
-    // Refused, not "already exists": the caller retries.
-    EXPECT_EQ(put("k"), ErrorCode::OBJECT_REPLICA_BUSY);
-    backend_->hold = false;
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    EXPECT_FALSE(primary->ProbeKey("k", TenantId::Default()).value_or(true));
-    // Once the REMOVE is durable the put takes and the commit holds.
-    EXPECT_EQ(put("k"), ErrorCode::OK);
-    EXPECT_EQ(Commit(*primary, {.id = "n2", .keys = {"k"}}), ErrorCode::OK);
-}
-
 }  // namespace mooncake::test

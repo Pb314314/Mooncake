@@ -5434,16 +5434,6 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         }
         if (accessor.IsPublished()) {
             auto& metadata = accessor.Get();
-            // HA: a removed object stays until its REMOVE is durable, then
-            // goes. It does not exist for a writer, nor can it be replaced
-            // before then: the writer retries.
-            if (!metadata.GetAllReplicas().empty() &&
-                std::ranges::all_of(
-                    metadata.GetAllReplicas(), [](const Replica& replica) {
-                        return replica.status() == ReplicaStatus::REMOVED;
-                    })) {
-                return tl::make_unexpected(ErrorCode::OBJECT_REPLICA_BUSY);
-            }
             if (metadata.HasReplica(&Replica::fn_is_completed) ||
                 metadata.put_start_time + put_start_discard_timeout_sec_ >=
                     now) {
