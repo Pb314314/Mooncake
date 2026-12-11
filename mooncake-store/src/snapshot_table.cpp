@@ -502,19 +502,23 @@ bool SnapshotTable::Ready(const Node& node, const Readable& readable) const {
 uint64_t SnapshotTable::ResolveHint(const std::string& anchor,
                                     const SnapshotNamespaceSpec& spec,
                                     uint64_t top, const Readable& readable,
-                                    SnapshotMatchResponse* response) const {
+                                    SnapshotMatchResponse* response,
+                                    bool* missed) const {
     const bool kv_prefix = spec.resume == kResumeKvPrefix;
     const std::string* cur = &anchor;
     for (uint32_t steps = 0; !cur->empty() && steps <= kMaxHintWalk; ++steps) {
         const std::string* node_id = cur;
         const Node* node = kv_prefix ? Resolve(*cur, &node_id) : Find(*cur);
+        const bool usable = node != nullptr && (kv_prefix || node->has_state) &&
+                            Ready(*node, readable);
+        if (steps == 0) *missed = !usable;
         if (node == nullptr) {
             auto tomb = tombstones_.find(*cur);
             if (tomb == tombstones_.end()) break;
             cur = &tomb->second.first;
             continue;
         }
-        if ((kv_prefix || node->has_state) && Ready(*node, readable)) {
+        if (usable) {
             const uint64_t position =
                 PositionOf(*cur, *node_id, *node, spec.granularity);
             if (position == 0) break;
@@ -562,24 +566,32 @@ SnapshotMatchResponse SnapshotTable::Match(const SnapshotMatchRequest& request,
     const SnapshotNamespaceSpec* best_spec = nullptr;
     const uint64_t hint_block =
         request.hint_position / registered.hash_block_size;
+    // kv_prefix: resumable positions are downward closed, so a hint that
+    // is not itself a resume point caps the search below it.
+    std::vector<uint64_t> cap_k(specs.size(), UINT64_MAX);
     if (request.hint_position > 0) {
         response.hint_used = "fallback";
         // Usable only if its hash was sent: hash_offset < hint_block.
         if (request.hint_position % registered.hash_block_size == 0 &&
             hint_block > offset && hint_block <= hashed_blocks) {
-            for (const auto* spec : specs) {
+            for (size_t i = 0; i < specs.size(); ++i) {
+                const auto* spec = specs[i];
                 if (request.hint_position % spec->granularity != 0) continue;
                 std::string anchor = spec->ns + "/";
                 AppendHex(anchor,
                           hashes.substr((hint_block - 1 - offset) * hash_size,
                                         hash_size));
                 SnapshotMatchResponse hit;
+                bool missed = false;
                 const uint64_t position = ResolveHint(
                     anchor, *spec,
                     MaxResumePosition(request.num_tokens,
                                       hashed_blocks * spec->hash_block_size,
                                       *spec),
-                    readable, &hit);
+                    readable, &hit, &missed);
+                if (missed && spec->resume == kResumeKvPrefix) {
+                    cap_k[i] = request.hint_position / spec->granularity;
+                }
                 if (position > best) {
                     best = position;
                     best_spec = spec;
@@ -590,7 +602,8 @@ SnapshotMatchResponse SnapshotTable::Match(const SnapshotMatchRequest& request,
         }
     }
     std::string id;
-    for (const auto* spec : specs) {
+    for (size_t i = 0; i < specs.size(); ++i) {
+        const auto* spec = specs[i];
         const uint64_t g = spec->granularity;
         const uint64_t blocks_per_g = g / spec->hash_block_size;
         const uint64_t top = MaxResumePosition(
@@ -612,7 +625,7 @@ SnapshotMatchResponse SnapshotTable::Match(const SnapshotMatchRequest& request,
         uint64_t hit_k = 0;
         if (spec->resume == kResumeKvPrefix) {
             // Positions along one prefix are downward closed: binary search.
-            uint64_t lo = lo_k, hi = top / g;
+            uint64_t lo = lo_k, hi = std::min(top / g, cap_k[i] - 1);
             while (lo < hi) {
                 const uint64_t mid = lo + (hi - lo + 1) / 2;
                 if (probe(mid)) {

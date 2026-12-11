@@ -675,6 +675,63 @@ TEST_F(MasterServiceSnapshotTest, HintWalksThroughTombstones) {
     EXPECT_EQ(response.hint_used, "deeper");
 }
 
+// kv_prefix positions are downward closed, so a hint that misses is an
+// upper bound: the search runs below it, not up to the top.
+TEST_F(MasterServiceSnapshotTest, KvPrefixMissedHintCapsTheSearch) {
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "kv", 16, "kv_prefix")));
+    for (const char* key : {"a", "b"}) ASSERT_TRUE(Put(*service, key));
+    // A node at 64 committed without aliases: 16..48 do not resume, so the
+    // hint at 32 misses and 64 is above the cap.
+    ASSERT_TRUE(Commit(*service, "kv/" + H(3), "", {"a"}, {}, 64));
+    auto request = MatchRequest("m", 8, 129);
+    EXPECT_EQ(service->SnapshotMatch(request).m_tokens, 64u);
+    request.hint_position = 32;
+    auto response = service->SnapshotMatch(request);
+    EXPECT_EQ(response.hint_used, "fallback");
+    EXPECT_EQ(response.m_tokens, 0u);
+
+    // A hint naming a node of unknown position (0) is not a miss.
+    ASSERT_TRUE(
+        Commit(*service, "kv/" + H(101), "", {"b"}, {}, 0, {"kv/" + H(100)}));
+    request.block_hashes = Packed(100, 8);
+    response = service->SnapshotMatch(request);
+    EXPECT_EQ(response.hint_used, "fallback");
+    EXPECT_EQ(response.m_tokens, 32u);
+}
+
+// A missed kv_prefix hint walks back to P, then searches (P, hint): nodes
+// committed there since are found. A broken chain searches (0, hint).
+TEST_F(MasterServiceSnapshotTest, KvPrefixMissedHintSearchesBelowIt) {
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "kv", 16, "kv_prefix")));
+    for (const char* key : {"a", "b", "c", "d"}) {
+        ASSERT_TRUE(Put(*service, key));
+    }
+    ASSERT_TRUE(
+        Commit(*service, "kv/" + H(1), "", {"a"}, {}, 32, {"kv/" + H(0)}));
+    ASSERT_TRUE(Commit(*service, "kv/" + H(3), "kv/" + H(1), {"b"}, {}, 64,
+                       {"kv/" + H(2)}));
+    ASSERT_TRUE(Commit(*service, "kv/" + H(5), "kv/" + H(3), {"c"}, {}, 96,
+                       {"kv/" + H(4)}));
+    Evict(*service);  // 96: tombstones 80, 96 -> 64
+    Evict(*service);  // 64: tombstones 48, 64 -> 32
+    ASSERT_EQ(Nodes(*service).size(), 1u);
+    ASSERT_TRUE(Commit(*service, "kv/" + H(2), "kv/" + H(1), {"d"}, {}, 48));
+
+    auto request = MatchRequest("m", 8, 129);
+    request.hint_position = 96;
+    auto response = service->SnapshotMatch(request);
+    EXPECT_EQ(response.hint_used, "deeper");
+    EXPECT_EQ(response.m_tokens, 48u);
+    EXPECT_EQ(response.snapshot_id, "kv/" + H(2));
+
+    request.hint_position = 112;  // never committed: no tombstone
+    response = service->SnapshotMatch(request);
+    EXPECT_EQ(response.hint_used, "fallback");
+    EXPECT_EQ(response.m_tokens, 48u);
+}
+
 TEST_F(MasterServiceSnapshotTest, ConcurrentCommitMatchEvictKeepInvariant) {
     auto service = MakeService(0.95, 0.05);
     ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 16, "state")));

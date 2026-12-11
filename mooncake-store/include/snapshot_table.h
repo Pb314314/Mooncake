@@ -241,10 +241,11 @@ class SnapshotTable {
 
    private:
     bool Ready(const Node& node, const Readable& readable) const;
+    // `*missed`: the anchor itself is not a resume point.
     uint64_t ResolveHint(const std::string& anchor,
                          const SnapshotNamespaceSpec& spec, uint64_t top,
                          const Readable& readable,
-                         SnapshotMatchResponse* response) const;
+                         SnapshotMatchResponse* response, bool* missed) const;
     void FreeCascade(std::string id, Effects* effects);
     void FreeSubtree(const std::string& id, Effects* effects);
     void DropStateOnly(const std::string& id, Node& node, Effects* effects);
