@@ -163,6 +163,7 @@ jobs:
           MC_STORE_HCA_AFFINITY="$affinity" \
             python -m pytest -q mooncake-wheel/tests/test_session_kv_events.py
         done
+        python -m pytest -q mooncake-wheel/tests/test_snapshot_api.py
       shell: bash
 
     - name: Run all PG CPU tests with installed PyTorch
