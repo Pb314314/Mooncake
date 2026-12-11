@@ -4982,6 +4982,56 @@ TEST_F(MasterServiceBatchRecordE2ETest,
     EXPECT_EQ(key, batch.entries[0].object_key);
 }
 
+TEST_F(MasterServiceBatchRecordE2ETest, PutStartRetriesWhileRemoveNotDurable) {
+    // A put of a key whose REMOVE is not durable yet must not be told the
+    // object exists: the durable REMOVE then erases it under the writer.
+    const std::string cluster_id = "test_batch_record_e2e_reput_removed";
+    auto backend = std::make_shared<BlockingBatchHaKvBackend>();
+    auto service_config = MasterServiceConfig::builder()
+                              .set_default_kv_lease_ttl(50)
+                              .set_enable_ha(true)
+                              .set_enable_oplog(true)
+                              .set_cluster_id(cluster_id)
+                              .set_oplog_batch_max_entries(1)
+                              .build();
+    MasterService service(service_config);
+    ASSERT_EQ(
+        ErrorCode::OK,
+        MasterServiceTestPeer(service).SetBatchOpLogBackendForTesting(backend));
+
+    auto mounted = PrepareSimpleSegment(service, "batch_e2e_reput_segment");
+    OpLogBatchStorage storage(cluster_id, *backend);
+    OpLogBatchRecord batch;
+    ReadBatchEventually(storage, 1, batch);
+
+    const std::string key = "batch_e2e_reput_key";
+    PutObjectOnSegment(service, mounted.client_id, key,
+                       "batch_e2e_reput_segment");
+    ReadBatchEventually(storage, 2, batch);
+
+    backend->BlockTxn();
+    ASSERT_TRUE(
+        service.Remove(key, kDefaultTenant, /*force=*/true).has_value());
+    ReplicateConfig config;
+    config.replica_num = 1;
+    auto reput =
+        service.PutStart(mounted.client_id, key, kDefaultTenant, 1024, config);
+    ASSERT_FALSE(reput.has_value());
+    EXPECT_EQ(ErrorCode::OBJECT_REPLICA_BUSY, reput.error());
+
+    backend->AllowTxn();
+    ReadBatchEventually(storage, 3, batch);
+    bool put = false;
+    for (int i = 0; i < 50 && !put; ++i) {
+        put =
+            service
+                .PutStart(mounted.client_id, key, kDefaultTenant, 1024, config)
+                .has_value();
+        if (!put) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    EXPECT_TRUE(put);
+}
+
 TEST_F(MasterServiceBatchRecordE2ETest, RemoveByRegexWritesBatchRecordOpLog) {
     const std::string cluster_id = "test_batch_record_remove_regex";
     auto backend = std::make_shared<FakeBatchHaKvBackend>();
