@@ -354,17 +354,27 @@ SnapshotMatchResponse MasterService::SnapshotMatch(
         return SnapshotObjectReadable(tenant_id, key);
     };
     SnapshotMatchResponse response;
-    if (!request.touch) {
+    {
         std::shared_lock<std::shared_mutex> lock(snapshot_mutex_);
         response = snapshot_table_.Match(request, readable);
-    } else {
+    }
+    if (request.touch && response.m_tokens > 0) {
         // Engine path: the hit is leased for the load like a key found by
-        // batch_is_exist; its ancestors' KV is pinned by refcounts.
+        // batch_is_exist; its ancestors' KV is pinned by refcounts. The
+        // search above ran under the shared lock, so engine matches run
+        // concurrently; a hit evicted since then is searched again here.
         std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
-        response = snapshot_table_.Match(request, readable);
+        auto resume_point = [this](const std::string& id,
+                                   const std::string** node_id) {
+            const auto* node = snapshot_table_.Resolve(id, node_id);
+            return node != nullptr && (node->kv_prefix || node->has_state);
+        };
         const std::string* node_id = nullptr;
+        if (!resume_point(response.snapshot_id, &node_id)) {
+            response = snapshot_table_.Match(request, readable);
+        }
         if (response.m_tokens > 0 &&
-            snapshot_table_.Resolve(response.snapshot_id, &node_id)) {
+            resume_point(response.snapshot_id, &node_id)) {
             snapshot_table_.Lease(*node_id, SteadyMs() + default_kv_lease_ttl_);
         }
     }

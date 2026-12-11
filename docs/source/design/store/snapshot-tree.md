@@ -102,7 +102,9 @@ hint_used}`:
 - `epoch`: changes when a master starts or is promoted.
 - `touch=True` (engines) touches the hit in the LRU and leases it for
   `--default_kv_lease_ttl`, so eviction skips it while it is loaded.
-  `touch=False` (routers) is read-only under a shared lock.
+  `touch=False` (routers) is read-only. Both search under a shared lock;
+  the lease takes the exclusive one, and searches again if the hit was
+  evicted in between.
 
 Search: `state` namespaces scan candidates from `top` down and stop at the
 first hit; `kv_prefix` namespaces binary search, since their positions are
