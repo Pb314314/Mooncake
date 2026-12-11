@@ -69,7 +69,7 @@ SnapshotMatchRequest MatchRequest(const std::string& model, int num_hashes,
 class MasterServiceSnapshotTest : public MasterServiceTest {
    protected:
     void TearDown() override {
-        FLAGS_snapshot_pending_timeout_ms = 30000;
+        FLAGS_snapshot_pending_timeout_ms = 10000;
         FLAGS_snapshot_evict_hold_us = 500;
         MasterServiceTest::TearDown();
     }

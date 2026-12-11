@@ -9,7 +9,7 @@
 #include "common/scoped_vlog_timer.h"
 #include "master_service.h"
 
-DEFINE_uint64(snapshot_pending_timeout_ms, 30000,
+DEFINE_uint64(snapshot_pending_timeout_ms, 10000,
               "An object put under a registered snapshot key prefix is kept "
               "from memory eviction until a snapshot commit references it, "
               "or this long after its PutEnd. Must stay well above the "
