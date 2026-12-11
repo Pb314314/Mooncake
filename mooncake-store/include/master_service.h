@@ -256,6 +256,9 @@ class MasterService {
         std::vector<SnapshotCommitRequest> requests, const TenantId& tenant_id);
     tl::expected<bool, ErrorCode> SnapshotRegister(
         const SnapshotNamespaceSpec& spec);
+    // A hit's objects can be lost after the match (a segment or client
+    // goes; the table drops dependents at its next mutation), so a failed
+    // load of a hit is a miss.
     SnapshotMatchResponse SnapshotMatch(const SnapshotMatchRequest& request);
     SnapshotTableImage ExportSnapshotTable();
 
