@@ -282,9 +282,12 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommitLocked(
         return {};
     }
     if (!request.parent.empty()) {
-        // A kv_prefix parent may be named by an alias of its node.
+        // A kv_prefix parent may be named by an alias of its node. Another
+        // tenant's node is not visible as a parent.
         const std::string* parent_id = nullptr;
-        if (snapshot_table_.Resolve(request.parent, &parent_id) == nullptr) {
+        const auto* parent =
+            snapshot_table_.Resolve(request.parent, &parent_id);
+        if (parent == nullptr || parent->tenant_id != tenant) {
             return tl::make_unexpected(ErrorCode::SNAPSHOT_PARENT_NOT_FOUND);
         }
         request.parent = *parent_id;

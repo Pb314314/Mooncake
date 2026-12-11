@@ -3,8 +3,12 @@
 #include <gflags/gflags.h>
 #include <gtest/gtest.h>
 
+#include <unistd.h>
+
 #include <atomic>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <map>
 #include <set>
@@ -12,6 +16,7 @@
 
 #include "master_service.h"
 #include "master_service_test_fixture.h"
+#include "tenant/quota_policy_store.h"
 
 DECLARE_uint64(snapshot_pending_timeout_ms);
 DECLARE_uint64(snapshot_evict_hold_us);
@@ -71,6 +76,7 @@ class MasterServiceSnapshotTest : public MasterServiceTest {
     void TearDown() override {
         FLAGS_snapshot_pending_timeout_ms = 10000;
         FLAGS_snapshot_evict_hold_us = 500;
+        if (!tenant_policy_.empty()) std::filesystem::remove(tenant_policy_);
         MasterServiceTest::TearDown();
     }
 
@@ -79,13 +85,17 @@ class MasterServiceSnapshotTest : public MasterServiceTest {
                                                size_t segment_size = 16 *
                                                                      kBlock,
                                                uint64_t lease_ttl_ms = 0) {
-        auto service = std::make_unique<MasterService>(
-            MasterServiceConfig::builder()
-                .set_default_kv_lease_ttl(lease_ttl_ms)
-                .set_eviction_high_watermark_ratio(high_watermark)
-                .set_eviction_ratio(eviction_ratio)
-                .set_client_live_ttl_sec(3600)
-                .build());
+        auto builder = MasterServiceConfig::builder();
+        builder.set_default_kv_lease_ttl(lease_ttl_ms)
+            .set_eviction_high_watermark_ratio(high_watermark)
+            .set_eviction_ratio(eviction_ratio)
+            .set_client_live_ttl_sec(3600);
+        if (!tenant_policy_.empty()) {
+            builder.set_enable_multi_tenants(true)
+                .set_tenant_quota_connector_type("file")
+                .set_tenant_quota_connector_uri(tenant_policy_.string());
+        }
+        auto service = std::make_unique<MasterService>(builder.build());
         client_id_ = PrepareSimpleSegment(*service, "snap", kDefaultSegmentBase,
                                           segment_size)
                          .client_id;
@@ -179,6 +189,7 @@ class MasterServiceSnapshotTest : public MasterServiceTest {
 
     UUID client_id_;
     bool register_test_ns_{true};
+    std::filesystem::path tenant_policy_;  // multi-tenant if set
 };
 
 TEST_F(MasterServiceSnapshotTest, CommitIsAtomicAndPins) {
@@ -214,6 +225,34 @@ TEST_F(MasterServiceSnapshotTest, CommitIsAtomicAndPins) {
     EXPECT_TRUE(service->Remove("t", TenantId::Default()).has_value());
     EXPECT_EQ(service->ExportSnapshotTable().nodes[0].keys,
               std::vector<std::string>({"a"}));
+}
+
+TEST_F(MasterServiceSnapshotTest, CommitParentIsTheTenantsOwn) {
+    const TenantId other("other");
+    TenantQuotaPolicySnapshot quotas;
+    for (const auto* tenant : {&TenantId::Default(), &other}) {
+        quotas.tenant_quotas.emplace(tenant->value(), 1ULL << 30);
+    }
+    tenant_policy_ = std::filesystem::temp_directory_path() /
+                     ("mooncake_snapshot_test_" + std::to_string(::getpid()) +
+                      ".yaml");
+    std::ofstream(tenant_policy_) << FormatTenantQuotaPolicyYaml(quotas);
+    auto service = MakeService();
+    ASSERT_TRUE(Put(*service, "a"));
+    ReplicateConfig config;
+    config.replica_num = 1;
+    ASSERT_TRUE(service->PutStart(client_id_, "b", other, kBlock, config));
+    ASSERT_TRUE(service->PutEnd(client_id_, "b", other, ReplicaType::MEMORY));
+    ASSERT_TRUE(Commit(*service, "t/n", "", {"a"}));
+    auto commit = [&](const std::string& id, const std::string& parent) {
+        return service
+            ->SnapshotCommitBatch({{.id = id, .parent = parent, .keys = {"b"}}},
+                                  other)
+            .front();
+    };
+    EXPECT_EQ(commit("t/m", "t/n"), ErrorCode::SNAPSHOT_PARENT_NOT_FOUND);
+    EXPECT_EQ(commit("t/m", ""), ErrorCode::OK);
+    EXPECT_EQ(Nodes(*service).size(), 2u);
 }
 
 TEST_F(MasterServiceSnapshotTest, CommitNeedsARegisteredNamespace) {
@@ -514,6 +553,15 @@ TEST_F(MasterServiceSnapshotTest, RegisterIsIdempotentAndRejectsConflicts) {
               ErrorCode::SNAPSHOT_REGISTRY_CONFLICT);
     EXPECT_EQ(service->SnapshotRegister(Spec("m", "st3", 24, "state")).error(),
               ErrorCode::INVALID_PARAMS);  // not a multiple of the block
+    // The stored spec must fit one OpLog entry.
+    EXPECT_EQ(service->SnapshotRegister(Spec("m", std::string(5000, 'n'), 32,
+                                             "state"))
+                  .error(),
+              ErrorCode::INVALID_PARAMS);
+    auto long_prefix = Spec("m", "st", 32, "state");
+    long_prefix.key_prefixes = {std::string(5000, 'p')};
+    EXPECT_EQ(service->SnapshotRegister(long_prefix).error(),
+              ErrorCode::INVALID_PARAMS);
 }
 
 TEST_F(MasterServiceSnapshotTest, MatchErrorsAreExplicit) {
@@ -621,6 +669,25 @@ TEST_F(MasterServiceSnapshotTest, KvPrefixEvictionTrimsLeavesOneUnitAtATime) {
     Evict(*service);
     EXPECT_TRUE(Nodes(*service).empty());
     EXPECT_FALSE(Exists(*service, "p"));
+}
+
+TEST_F(MasterServiceSnapshotTest, KvPrefixLeafFreesItsStateLessParent) {
+    // A kv_prefix leaf under a `state` namespace node: freeing the leaf
+    // frees the parent once it has lost its state.
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "kv", 16, "kv_prefix")));
+    for (const char* key : {"k0", "s0", "k1"}) ASSERT_TRUE(Put(*service, key));
+    ASSERT_TRUE(Commit(*service, "t/n0", "", {"k0"}, {"s0"}, 16));
+    ASSERT_TRUE(Commit(*service, "kv/" + H(1), "t/n0", {"k1"}, {}, 32));
+    Evict(*service);  // n0 is interior: only its state goes
+    EXPECT_EQ(Nodes(*service),
+              (std::map<std::string, bool>{{"t/n0", false},
+                                           {"kv/" + H(1), true}}));
+    Evict(*service);
+    EXPECT_TRUE(Nodes(*service).empty());
+    for (const char* key : {"k0", "k1"}) {
+        EXPECT_FALSE(Exists(*service, key)) << key;
+    }
 }
 
 TEST_F(MasterServiceSnapshotTest, BatchCommitStopsBelowAFailure) {

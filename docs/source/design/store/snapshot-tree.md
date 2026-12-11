@@ -28,7 +28,9 @@ feature: puts, eviction and removal take no snapshot path.
 - **Resume modes.**
   - `state`: only nodes with state are resume points. Eviction first drops an
     interior node's state (the node stays for its children's KV); a node with
-    neither state nor children is freed, cascading up.
+    neither state nor children is freed, cascading up. A commit with empty
+    `state_keys` is still a resume point: a client whose resume needs state
+    must always send it.
   - `kv_prefix` (full attention): every covered position resumes. Eviction
     frees leaves only, so the resumable positions of a prefix are always one
     run from 0.
@@ -52,7 +54,8 @@ Idempotent; `key_prefixes` accumulate (at most 64). Returns 0,
 `SNAPSHOT_REGISTRY_CONFLICT` if the namespace exists with another granularity,
 lookahead, resume mode or hash identity, or if the model key has another hash
 identity, or `INVALID_PARAMS` (empty names, `granularity` not a multiple of
-`hash_block_size`, unknown `resume`, more than 4096 namespaces).
+`hash_block_size`, unknown `resume`, a name, hash field or key prefix over
+4096 bytes, more than 4096 namespaces).
 
 ```python
 snapshot_commit_batch(commits: list[dict]) -> list[int]
@@ -67,7 +70,7 @@ One code per commit:
 | Code | Meaning |
 |------|---------|
 | 0 | committed; an existing id with state is touched, a KV-only one gets `state_keys` as its state |
-| `SNAPSHOT_PARENT_NOT_FOUND` | parent unknown (or it failed earlier in the batch) |
+| `SNAPSHOT_PARENT_NOT_FOUND` | parent unknown, another tenant's, or failed earlier in the batch |
 | `SNAPSHOT_MODEL_NOT_REGISTERED` | the id's namespace is not registered |
 | `OBJECT_NOT_FOUND` | a key is missing or not readable |
 | `OBJECT_ALREADY_EXISTS` | the id belongs to another tenant |

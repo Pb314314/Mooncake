@@ -8,7 +8,7 @@
 // and has state (is a resume point) only while its state keys are referenced
 // too. A node with neither state nor children is freed, cascading upwards.
 // A kv_prefix node always resumes: LRU eviction frees its leaves only, one
-// at a time, and never cascades into the parent.
+// at a time, and never cascades into a kv_prefix parent.
 // MasterService keeps the per-object refcounts (ObjectMetadata) and
 // serializes mutations; const methods may run under a shared lock.
 

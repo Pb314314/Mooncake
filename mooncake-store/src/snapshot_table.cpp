@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <chrono>
 
+#include "ha/oplog/oplog_types.h"
+
 namespace mooncake {
 
 namespace {
@@ -229,7 +231,13 @@ void SnapshotTable::EvictState(const std::string& id, Effects* effects) {
     if (it == nodes_.end()) return;
     DropStateOnly(id, it->second, effects);
     if (it->second.kv_prefix) {
-        EraseNode(id, effects);  // a leaf (LruVictim)
+        // A leaf (LruVictim). A parent from a `state` namespace may be left
+        // with neither state nor children.
+        std::string parent = it->second.parent;
+        EraseNode(id, effects);
+        if (const Node* p = Find(parent); p != nullptr && !p->kv_prefix) {
+            to_free_.push_back(std::move(parent));
+        }
     } else if (it->second.children.empty()) {
         to_free_.push_back(id);
     }
@@ -424,6 +432,17 @@ tl::expected<bool, ErrorCode> SnapshotTable::Register(
         spec.key_prefixes.size() > kMaxKeyPrefixes ||
         std::any_of(spec.key_prefixes.begin(), spec.key_prefixes.end(),
                     [](const auto& p) { return p.empty(); })) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    // The stored spec must fit one OpLog entry to be replicable: bounded
+    // strings keep it far below the payload limit.
+    auto too_long = [](const std::string& s) {
+        return s.size() > kMaxOpLogObjectKeySize;
+    };
+    if (too_long(spec.model_key) || too_long(spec.ns) ||
+        too_long(spec.hash_algo) || too_long(spec.none_hash) ||
+        std::any_of(spec.key_prefixes.begin(), spec.key_prefixes.end(),
+                    too_long)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     for (auto& existing : registry_) {
