@@ -10,7 +10,6 @@
 #include <deque>
 #include <functional>
 #include <list>
-#include <map>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -1649,14 +1648,10 @@ class MasterService {
     // Snapshot tree. Helpers named *Locked run under snapshot_mutex_.
     tl::expected<void, ErrorCode> SnapshotCommitLocked(
         SnapshotCommitRequest request, const TenantId& tenant);
-    // References `keys` (all or none; readable or, on restore, present),
-    // adding their sizes to `bytes`.
+    // References `keys` (all or none; readable or, on restore, present).
     bool AcquireSnapshotRefsLocked(const TenantId& tenant_id,
                                    const std::vector<std::string>& keys,
-                                   bool require_readable,
-                                   uint64_t* bytes = nullptr);
-    // A [SNAPSHOT-STATS] line every 10 s (eviction thread).
-    void MaybeLogSnapshotStats();
+                                   bool require_readable);
     // Drops the references on the first `count` keys; deletes nothing.
     void UnrefSnapshotObjectsLocked(const TenantId& tenant_id,
                                     const std::vector<std::string>& keys,
@@ -1682,9 +1677,7 @@ class MasterService {
                                   const std::string& key,
                                   ObjectMetadata& metadata);
     void MarkSnapshotPending(ObjectMetadata& metadata, const std::string& key);
-    // `committed`: a commit references it now (else it is erased); counts
-    // its pending age and whether its protection had expired.
-    void ClearSnapshotPending(ObjectMetadata& metadata, bool committed = false);
+    void ClearSnapshotPending(ObjectMetadata& metadata);
     void ClearSnapshotReleased(ObjectMetadata& metadata);
     bool SnapshotPendingProtects(
         const ObjectMetadata& metadata,
@@ -1716,20 +1709,6 @@ class MasterService {
     std::unordered_set<std::string> snapshot_releasing_;
     std::unordered_set<std::string> snapshot_release_void_;
     std::mutex snapshot_evict_mutex_;  // one eviction batch at a time
-    // Under snapshot_mutex_.
-    uint64_t snapshot_commit_rpcs_{0};
-    uint64_t snapshot_nodes_committed_{0};
-    std::atomic<int64_t> snapshot_stats_logged_ms_{0};
-    // ErrorCode -> commits rejected with it. Under snapshot_mutex_.
-    std::map<int32_t, uint64_t> snapshot_commit_rejects_;
-    // PutEnd -> first commit reference, ms: since start, and since the last
-    // [SNAPSHOT-STATS] line.
-    LogHistogram snapshot_pending_age_ms_, snapshot_pending_age_ms_window_;
-    // Pending marks cleared after the timeout: at a commit (late commits)
-    // or at erase.
-    std::atomic<uint64_t> snapshot_pending_expired_objects_{0};
-    std::atomic<uint64_t> snapshot_pending_expired_bytes_{0};
-    std::atomic<uint64_t> snapshot_late_commits_{0};
 
     // Lease related members
     const uint64_t default_kv_lease_ttl_;     // in milliseconds

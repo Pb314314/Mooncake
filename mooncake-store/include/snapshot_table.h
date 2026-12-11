@@ -12,7 +12,6 @@
 // MasterService keeps the per-object refcounts (ObjectMetadata) and
 // serializes mutations; const methods may run under a shared lock.
 
-#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -158,56 +157,6 @@ struct SnapshotTableImage {
 };
 YLT_REFL(SnapshotTableImage, nodes, lru, registry);
 
-// Counts of non-negative values in fixed log buckets (4 per power of two,
-// so a quantile is within 25%). Thread-safe; O(1) per value.
-class LogHistogram {
-   public:
-    void Add(uint64_t v) {
-        counts_[Bucket(v)].fetch_add(1, std::memory_order_relaxed);
-        uint64_t max = max_.load(std::memory_order_relaxed);
-        while (v > max && !max_.compare_exchange_weak(max, v)) {
-        }
-    }
-    // The upper bound of the bucket holding quantile `q` (at most Max()).
-    uint64_t Quantile(double q) const {
-        uint64_t total = 0;
-        for (const auto& c : counts_) total += c.load();
-        if (total == 0) return 0;
-        const auto rank = static_cast<uint64_t>(q * (total - 1));
-        uint64_t seen = 0;
-        for (size_t b = 0; b < kBuckets; ++b) {
-            seen += counts_[b].load();
-            if (seen > rank) return std::min(Upper(b), Max());
-        }
-        return Max();
-    }
-    uint64_t Count() const {
-        uint64_t total = 0;
-        for (const auto& c : counts_) total += c.load();
-        return total;
-    }
-    uint64_t Max() const { return max_.load(); }
-    void Reset() {
-        for (auto& c : counts_) c.store(0);
-        max_.store(0);
-    }
-
-   private:
-    static constexpr size_t kBuckets = 4 * 63;
-    static size_t Bucket(uint64_t v) {
-        if (v < 4) return v;
-        const int e = 63 - __builtin_clzll(v);
-        return 4 * (e - 1) + ((v >> (e - 2)) & 3);
-    }
-    static uint64_t Upper(size_t b) {
-        if (b < 4) return b;
-        const size_t e = b / 4 + 1;
-        return ((uint64_t{5} + b % 4) << (e - 2)) - 1;
-    }
-    std::array<std::atomic<uint64_t>, kBuckets> counts_{};
-    std::atomic<uint64_t> max_{0};
-};
-
 class SnapshotTable {
    public:
     static constexpr size_t kMaxNamespaces = 4096;
@@ -234,19 +183,6 @@ class SnapshotTable {
         // steady_clock ms until which LRU eviction skips it (an engine's
         // match leased it for the load). Not persisted.
         int64_t lease_until_ms{0};
-        // Cost accounting of the state (not persisted).
-        uint64_t state_bytes{0};
-        int64_t state_since_ms{0};
-        bool state_read{false};  // leased by an engine match
-    };
-
-    // States dropped so far (evicted, lost, or freed with their node).
-    struct StateStats {
-        uint64_t dropped{0};
-        uint64_t dropped_never_read{0};
-        uint64_t bytes_dropped{0};
-        double byte_seconds{0};
-        double byte_seconds_never_read{0};
     };
 
     // What a mutation did: object references to release, and the ids whose
@@ -269,10 +205,9 @@ class SnapshotTable {
     std::optional<SnapshotNodeRecord> RecordOf(const std::string& id) const;
     void Touch(const std::string& id);
     // `request` keys are distinct and referenced; the parent exists.
-    void Insert(const SnapshotCommitRequest& request, const TenantId& tenant,
-                uint64_t state_bytes = 0);
-    void AttachState(const std::string& id, std::vector<std::string> state_keys,
-                     uint64_t state_bytes = 0);
+    void Insert(const SnapshotCommitRequest& request, const TenantId& tenant);
+    void AttachState(const std::string& id,
+                     std::vector<std::string> state_keys);
     // Drops `id`'s state, then frees it if it has no children (cascading).
     void DropState(const std::string& id, Effects* effects);
     // DropState for LRU eviction: the freeing is left to FreeSome, so a long
@@ -294,7 +229,6 @@ class SnapshotTable {
     size_t Size() const { return nodes_.size(); }
     size_t NodesWithState() const { return lru_.size(); }
     size_t Tombstones() const { return tombstones_.size(); }
-    const StateStats& Stats() const { return stats_; }
 
     SnapshotTableImage Export() const;
     // Replaces the table with `image`. `acquire` references a node's
@@ -343,7 +277,6 @@ class SnapshotTable {
     std::list<std::string> lru_;  // front: most recently used
     std::map<uint64_t, std::string> kv_leaves_;  // by last_used
     uint64_t clock_{0};
-    StateStats stats_;
     // alias -> live nodes listing it, in insertion order.
     std::unordered_map<std::string, std::vector<std::string>> aliases_;
     // Freed id -> parent id, for hint walks. Soft state, oldest first out.

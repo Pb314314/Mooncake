@@ -318,24 +318,6 @@ class MasterServiceTestPeer {
         service.SnapshotLruEvict(allocation_pressure, object_released_bytes);
     }
 
-    static SnapshotTable::StateStats SnapshotStats(MasterService& service) {
-        std::shared_lock<std::shared_mutex> lock(service.snapshot_mutex_);
-        return service.snapshot_table_.Stats();
-    }
-
-    struct SnapshotPendingCounters {
-        uint64_t aged{0}, expired{0}, expired_bytes{0}, late{0};
-        std::map<int32_t, uint64_t> rejects;
-    };
-    static SnapshotPendingCounters PendingCounters(MasterService& service) {
-        std::shared_lock<std::shared_mutex> lock(service.snapshot_mutex_);
-        return {service.snapshot_pending_age_ms_.Count(),
-                service.snapshot_pending_expired_objects_,
-                service.snapshot_pending_expired_bytes_,
-                service.snapshot_late_commits_,
-                service.snapshot_commit_rejects_};
-    }
-
     static auto& SnapshotMutex(MasterService& service) {
         return service.snapshot_mutex_;
     }

@@ -10,12 +10,6 @@ namespace {
 constexpr std::string_view kResumeState = "state";
 constexpr std::string_view kResumeKvPrefix = "kv_prefix";
 
-int64_t NowMs() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-}
-
 bool IsLowerHex(const std::string& s) {
     return !s.empty() && s.size() % 2 == 0 &&
            std::all_of(s.begin(), s.end(), [](char c) {
@@ -132,7 +126,6 @@ const std::string* SnapshotTable::LruVictim(int64_t now_ms) const {
 
 bool SnapshotTable::Lease(const std::string& id, int64_t until_ms) {
     Node& node = nodes_.at(id);
-    node.state_read = true;
     node.lease_until_ms = std::max(node.lease_until_ms, until_ms);
     if (node.has_state) {
         Touch(id);
@@ -143,7 +136,7 @@ bool SnapshotTable::Lease(const std::string& id, int64_t until_ms) {
 }
 
 void SnapshotTable::Insert(const SnapshotCommitRequest& request,
-                           const TenantId& tenant, uint64_t state_bytes) {
+                           const TenantId& tenant) {
     const std::string& id = request.id;
     EraseTombstone(id);
     if (!request.parent.empty()) {
@@ -161,8 +154,6 @@ void SnapshotTable::Insert(const SnapshotCommitRequest& request,
     node.has_state = true;
     node.position = request.position;
     node.aliases = request.aliases;
-    node.state_bytes = state_bytes;
-    node.state_since_ms = NowMs();
     node.kv_prefix = IsKvPrefix(id);
     node.last_used = ++clock_;
     if (node.kv_prefix) {
@@ -178,14 +169,10 @@ void SnapshotTable::Insert(const SnapshotCommitRequest& request,
 }
 
 void SnapshotTable::AttachState(const std::string& id,
-                                std::vector<std::string> state_keys,
-                                uint64_t state_bytes) {
+                                std::vector<std::string> state_keys) {
     Node& node = nodes_.at(id);
     node.state_keys = std::move(state_keys);
     node.has_state = true;
-    node.state_bytes = state_bytes;
-    node.state_since_ms = NowMs();
-    node.state_read = false;
     node.last_used = ++clock_;
     lru_.push_front(id);
     node.lru_it = lru_.begin();
@@ -199,19 +186,7 @@ void SnapshotTable::DropStateOnly(const std::string& id, Node& node,
     for (const auto& key : node.state_keys) {
         effects->released.emplace_back(node.tenant_id, key);
     }
-    if (!node.state_keys.empty()) {
-        const double byte_seconds = static_cast<double>(node.state_bytes) *
-                                    (NowMs() - node.state_since_ms) / 1000.0;
-        ++stats_.dropped;
-        stats_.bytes_dropped += node.state_bytes;
-        stats_.byte_seconds += byte_seconds;
-        if (!node.state_read) {
-            ++stats_.dropped_never_read;
-            stats_.byte_seconds_never_read += byte_seconds;
-        }
-    }
     node.state_keys.clear();
-    node.state_bytes = 0;
     effects->changed.push_back(id);
     if (node.kv_prefix) return;  // resumes without state
     node.has_state = false;
