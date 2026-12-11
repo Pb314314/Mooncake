@@ -10,6 +10,7 @@
 #include <deque>
 #include <functional>
 #include <list>
+#include <map>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -1681,7 +1682,9 @@ class MasterService {
                                   const std::string& key,
                                   ObjectMetadata& metadata);
     void MarkSnapshotPending(ObjectMetadata& metadata, const std::string& key);
-    void ClearSnapshotPending(ObjectMetadata& metadata);
+    // `committed`: a commit references it now (else it is erased); counts
+    // its pending age and whether its protection had expired.
+    void ClearSnapshotPending(ObjectMetadata& metadata, bool committed = false);
     void ClearSnapshotReleased(ObjectMetadata& metadata);
     bool SnapshotPendingProtects(
         const ObjectMetadata& metadata,
@@ -1717,6 +1720,16 @@ class MasterService {
     uint64_t snapshot_commit_rpcs_{0};
     uint64_t snapshot_nodes_committed_{0};
     std::atomic<int64_t> snapshot_stats_logged_ms_{0};
+    // ErrorCode -> commits rejected with it. Under snapshot_mutex_.
+    std::map<int32_t, uint64_t> snapshot_commit_rejects_;
+    // PutEnd -> first commit reference, ms: since start, and since the last
+    // [SNAPSHOT-STATS] line.
+    LogHistogram snapshot_pending_age_ms_, snapshot_pending_age_ms_window_;
+    // Pending marks cleared after the timeout: at a commit (late commits)
+    // or at erase.
+    std::atomic<uint64_t> snapshot_pending_expired_objects_{0};
+    std::atomic<uint64_t> snapshot_pending_expired_bytes_{0};
+    std::atomic<uint64_t> snapshot_late_commits_{0};
 
     // Lease related members
     const uint64_t default_kv_lease_ttl_;     // in milliseconds

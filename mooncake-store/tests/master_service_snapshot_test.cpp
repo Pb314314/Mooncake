@@ -357,6 +357,57 @@ TEST_F(MasterServiceSnapshotTest, DroppedStatesAreAccounted) {
     EXPECT_LT(stats.byte_seconds_never_read, stats.byte_seconds);
 }
 
+TEST(LogHistogramTest, QuantilesWithinABucket) {
+    LogHistogram h;
+    EXPECT_EQ(h.Quantile(0.5), 0u);
+    for (uint64_t v = 1; v <= 1000; ++v) h.Add(v);
+    EXPECT_EQ(h.Count(), 1000u);
+    EXPECT_EQ(h.Max(), 1000u);
+    for (double q : {0.5, 0.99, 0.999}) {
+        const double exact = 1 + q * 999;
+        EXPECT_GE(h.Quantile(q), exact) << q;
+        EXPECT_LE(h.Quantile(q), exact * 1.25) << q;
+    }
+    EXPECT_EQ(h.Quantile(1.0), 1000u);
+    LogHistogram small;
+    for (uint64_t v : {0, 1, 2, 3}) small.Add(v);
+    EXPECT_EQ(small.Quantile(0.0), 0u);
+    EXPECT_EQ(small.Quantile(1.0), 3u);
+    h.Reset();
+    EXPECT_EQ(h.Count(), 0u);
+    EXPECT_EQ(h.Max(), 0u);
+}
+
+TEST_F(MasterServiceSnapshotTest, PendingAgesExpiriesAndRejectsAreCounted) {
+    FLAGS_snapshot_pending_timeout_ms = 200;
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 16, "state")));
+    for (const char* key : {"eng@a", "eng@b", "eng@c", "other"}) {
+        ASSERT_TRUE(Put(*service, key));
+    }
+    ASSERT_TRUE(Commit(*service, "a", "", {"eng@a", "other"}));  // in time
+    auto counters = MasterServiceTestPeer::PendingCounters(*service);
+    EXPECT_EQ(counters.aged, 1u);  // "other" was never pending
+    EXPECT_EQ(counters.expired, 0u);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    ASSERT_TRUE(Commit(*service, "b", "", {"eng@b"}));  // late
+    ASSERT_TRUE(service->Remove("eng@c", TenantId::Default()));  // expired
+    EXPECT_EQ(Commit(*service, "x", "", {"missing"}).error(),
+              ErrorCode::OBJECT_NOT_FOUND);
+    EXPECT_EQ(Commit(*service, "y", "nope", {"eng@a"}).error(),
+              ErrorCode::SNAPSHOT_PARENT_NOT_FOUND);
+    counters = MasterServiceTestPeer::PendingCounters(*service);
+    EXPECT_EQ(counters.aged, 2u);
+    EXPECT_EQ(counters.expired, 2u);
+    EXPECT_EQ(counters.expired_bytes, 2 * kBlock);
+    EXPECT_EQ(counters.late, 1u);
+    EXPECT_EQ(counters.rejects,
+              (std::map<int32_t, uint64_t>{
+                  {toInt(ErrorCode::OBJECT_NOT_FOUND), 1},
+                  {toInt(ErrorCode::SNAPSHOT_PARENT_NOT_FOUND), 1}}));
+}
+
 TEST_F(MasterServiceSnapshotTest, PutFailureEvictsOneRoundNotTheTable) {
     auto service = MakeService();
     ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 32, "state")));

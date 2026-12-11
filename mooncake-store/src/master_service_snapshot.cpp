@@ -46,6 +46,23 @@ int64_t SteadyMs() {
         .count();
 }
 
+// n/p50/p99/p999/max
+std::string PendingAgeSummary(const LogHistogram& h) {
+    return std::to_string(h.Count()) + "/" + std::to_string(h.Quantile(0.5)) +
+           "/" + std::to_string(h.Quantile(0.99)) + "/" +
+           std::to_string(h.Quantile(0.999)) + "/" + std::to_string(h.Max());
+}
+
+// code:count,...
+std::string RejectSummary(const std::map<int32_t, uint64_t>& rejects) {
+    std::string out;
+    for (const auto& [code, n] : rejects) {
+        if (!out.empty()) out += ",";
+        out += std::to_string(code) + ":" + std::to_string(n);
+    }
+    return out.empty() ? "none" : out;
+}
+
 int64_t ToMs(std::chrono::system_clock::time_point t) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                t.time_since_epoch())
@@ -83,7 +100,7 @@ bool MasterService::AcquireSnapshotRefsLocked(
         if (metadata.snapshot_refs++ == 0) {
             snapshot_referenced_bytes_ += metadata.TotalLength();
         }
-        ClearSnapshotPending(metadata);
+        ClearSnapshotPending(metadata, require_readable);
         ClearSnapshotReleased(metadata);
     }
     if (taken == keys.size()) return true;
@@ -213,8 +230,10 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommit(
     std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
     DrainLostSnapshotObjectsLocked();
     ++snapshot_commit_rpcs_;
-    return SnapshotCommitLocked(std::move(request),
-                                ResolveRequestTenantId(tenant_id));
+    auto result = SnapshotCommitLocked(std::move(request),
+                                       ResolveRequestTenantId(tenant_id));
+    if (!result) ++snapshot_commit_rejects_[toInt(result.error())];
+    return result;
 }
 
 std::vector<ErrorCode> MasterService::SnapshotCommitBatch(
@@ -235,6 +254,7 @@ std::vector<ErrorCode> MasterService::SnapshotCommitBatch(
             start = std::chrono::steady_clock::now();
         }
         auto result = SnapshotCommitLocked(std::move(request), tenant);
+        if (!result) ++snapshot_commit_rejects_[toInt(result.error())];
         results.push_back(result ? ErrorCode::OK : result.error());
     }
     return results;
@@ -498,8 +518,21 @@ void MasterService::MarkSnapshotPending(ObjectMetadata& metadata,
         std::max<int64_t>(1, ToMs(std::chrono::system_clock::now()));
 }
 
-void MasterService::ClearSnapshotPending(ObjectMetadata& metadata) {
+void MasterService::ClearSnapshotPending(ObjectMetadata& metadata,
+                                         bool committed) {
     if (metadata.snapshot_pending_since_ms == 0) return;
+    const uint64_t age = std::max<int64_t>(
+        0, ToMs(std::chrono::system_clock::now()) -
+               metadata.snapshot_pending_since_ms);
+    if (committed) {
+        snapshot_pending_age_ms_.Add(age);
+        snapshot_pending_age_ms_window_.Add(age);
+    }
+    if (age >= FLAGS_snapshot_pending_timeout_ms) {
+        ++snapshot_pending_expired_objects_;
+        snapshot_pending_expired_bytes_ += metadata.TotalLength();
+        if (committed) ++snapshot_late_commits_;
+    }
     metadata.snapshot_pending_since_ms = 0;
     snapshot_pending_bytes_ -= metadata.TotalLength();
 }
@@ -540,7 +573,17 @@ void MasterService::MaybeLogSnapshotStats() {
               << " waste_ratio="
               << (s.byte_seconds > 0
                       ? s.byte_seconds_never_read / s.byte_seconds
-                      : 0.0);
+                      : 0.0)
+              << " pending_age_ms_10s="
+              << PendingAgeSummary(snapshot_pending_age_ms_window_)
+              << " pending_age_ms_all="
+              << PendingAgeSummary(snapshot_pending_age_ms_)
+              << " pending_expired_objects="
+              << snapshot_pending_expired_objects_
+              << " pending_expired_bytes=" << snapshot_pending_expired_bytes_
+              << " late_commits=" << snapshot_late_commits_
+              << " commit_rejects=" << RejectSummary(snapshot_commit_rejects_);
+    snapshot_pending_age_ms_window_.Reset();
 }
 
 uint64_t MasterService::SnapshotLruEvict(bool allocation_pressure,
