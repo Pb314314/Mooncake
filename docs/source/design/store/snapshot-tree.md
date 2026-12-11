@@ -116,6 +116,9 @@ hash was sent (`hash_offset < hint_position / hash_block_size`).
 - `resolved`: the anchor is a resume point; the search continues above it.
 - `walked`: the anchor is gone; the master followed parents and tombstones
   (up to 256 steps) to the nearest usable ancestor, then searched above it.
+  The ancestor must be this request's own id at its position, so its hash
+  must have been sent; otherwise the walk stops (a parent named by an alias
+  links to a node that may sit on another prompt).
 - `deeper`: a resolved or walked hint, and a deeper hit was found.
 - `fallback`: the hint was unusable or its chain is broken.
 - `""`: no hint sent.
@@ -124,7 +127,7 @@ On a `kv_prefix` namespace a missed anchor is also an upper bound: the search
 runs between the walked-back ancestor (or 0) and the hint.
 
 `hash_offset` lets a client skip sending the hashes below the hint. Positions
-below the first sent hash are then reachable only through the hint, so
+below the first sent hash are then neither searched nor walked to, so
 `m_tokens` is the deepest match only when `hint_used` is `resolved` or
 `deeper`. Otherwise it may be short: resend with `hash_offset=0`.
 

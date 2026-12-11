@@ -501,10 +501,13 @@ bool SnapshotTable::Ready(const Node& node, const Readable& readable) const {
 
 uint64_t SnapshotTable::ResolveHint(const std::string& anchor,
                                     const SnapshotNamespaceSpec& spec,
+                                    std::string_view hashes, uint64_t offset,
                                     uint64_t top, const Readable& readable,
                                     SnapshotMatchResponse* response,
                                     bool* missed) const {
     const bool kv_prefix = spec.resume == kResumeKvPrefix;
+    const size_t hash_size = spec.none_hash.size() / 2;
+    std::string own_id;
     const std::string* cur = &anchor;
     for (uint32_t steps = 0; !cur->empty() && steps <= kMaxHintWalk; ++steps) {
         const std::string* node_id = cur;
@@ -523,6 +526,15 @@ uint64_t SnapshotTable::ResolveHint(const std::string& anchor,
                 PositionOf(*cur, *node_id, *node, spec.granularity);
             if (position == 0) break;
             if (position <= top) {
+                // A parent named by an alias links to its node, which may
+                // sit on another prompt: only this request's own id at
+                // that position (so a sent hash) is an answer.
+                const uint64_t block = position / spec.hash_block_size;
+                if (block <= offset) break;
+                own_id.assign(spec.ns).push_back('/');
+                AppendHex(own_id, hashes.substr((block - 1 - offset) * hash_size,
+                                                hash_size));
+                if (*cur != own_id) break;
                 response->hint_used = steps == 0 ? "resolved" : "walked";
                 response->snapshot_id = *cur;
                 return position;
@@ -584,7 +596,7 @@ SnapshotMatchResponse SnapshotTable::Match(const SnapshotMatchRequest& request,
                 SnapshotMatchResponse hit;
                 bool missed = false;
                 const uint64_t position = ResolveHint(
-                    anchor, *spec,
+                    anchor, *spec, hashes, offset,
                     MaxResumePosition(request.num_tokens,
                                       hashed_blocks * spec->hash_block_size,
                                       *spec),

@@ -244,9 +244,11 @@ class SnapshotTable {
 
    private:
     bool Ready(const Node& node, const Readable& readable) const;
-    // `*missed`: the anchor itself is not a resume point.
+    // `*missed`: the anchor itself is not a resume point. `hashes` start at
+    // block `offset`.
     uint64_t ResolveHint(const std::string& anchor,
-                         const SnapshotNamespaceSpec& spec, uint64_t top,
+                         const SnapshotNamespaceSpec& spec,
+                         std::string_view hashes, uint64_t offset, uint64_t top,
                          const Readable& readable,
                          SnapshotMatchResponse* response, bool* missed) const;
     void FreeCascade(std::string id, Effects* effects);

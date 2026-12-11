@@ -662,7 +662,13 @@ TEST_F(MasterServiceSnapshotTest, HintWalksThroughTombstones) {
     Evict(*service);                            // c2 -> KV only
     Evict(*service);  // c3 freed, c2 with it: tombstones c3 -> c2 -> c1
     ASSERT_EQ(Nodes(*service).size(), 1u);
+    // The walk ends only at an id whose hash was sent.
     request.hint_position = 96;
+    response = service->SnapshotMatch(request);
+    EXPECT_EQ(response.hint_used, "fallback");
+    EXPECT_EQ(response.m_tokens, 0u);
+    request.block_hashes = Packed(0, 8);
+    request.hash_offset = 0;
     response = service->SnapshotMatch(request);
     EXPECT_EQ(response.m_tokens, 32u);
     EXPECT_EQ(response.snapshot_id, c1);
@@ -732,9 +738,36 @@ TEST_F(MasterServiceSnapshotTest, KvPrefixMissedHintSearchesBelowIt) {
     EXPECT_EQ(response.m_tokens, 48u);
 }
 
-// With hash_offset, positions below the first sent hash are reached only
-// through the hint. If it neither resolves nor leads deeper, the answer may
-// be short and the client resends every hash.
+// A child names its parent by an alias; the parent link leads to the alias's
+// node, deeper and on another prompt. A walk across it must not answer that
+// node's position for this prompt.
+TEST_F(MasterServiceSnapshotTest, HintWalkStopsAtAnotherPromptsNode) {
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "kv", 16, "kv_prefix")));
+    for (const char* key : {"a", "b"}) ASSERT_TRUE(Put(*service, key));
+    // Prompt A: hashes 0..3. Prompt B: 0, 1, 12..15.
+    ASSERT_TRUE(Commit(*service, "kv/" + H(3), "", {"a"}, {}, 64,
+                       {"kv/" + H(0), "kv/" + H(1), "kv/" + H(2)}));
+    ASSERT_TRUE(Commit(*service, "kv/" + H(14), "kv/" + H(1), {"b"}, {}, 80,
+                       {"kv/" + H(12), "kv/" + H(13)}));
+    Evict(*service);  // B's leaf: tombstone kv/H(14) -> kv/H(3)
+    ASSERT_EQ(Nodes(*service).size(), 1u);
+
+    auto request = MatchRequest("m", 6, 97);
+    request.block_hashes = Packed(0, 2) + Packed(12, 4);
+    auto response = service->SnapshotMatch(request);
+    EXPECT_EQ(response.m_tokens, 32u);
+    EXPECT_EQ(response.snapshot_id, "kv/" + H(1));
+    request.hint_position = 80;
+    response = service->SnapshotMatch(request);
+    EXPECT_EQ(response.hint_used, "fallback");
+    EXPECT_EQ(response.m_tokens, 32u);
+    EXPECT_EQ(response.snapshot_id, "kv/" + H(1));
+}
+
+// With hash_offset, positions below the first sent hash are not searched.
+// If the hint neither resolves nor leads deeper, the answer may be short and
+// the client resends every hash.
 TEST_F(MasterServiceSnapshotTest, HashOffsetNeedsTheHint) {
     auto service = MakeService();
     ASSERT_TRUE(service->SnapshotRegister(Spec("m", "kv", 16, "kv_prefix")));
