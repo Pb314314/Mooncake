@@ -181,6 +181,19 @@ void MasterService::NoteSnapshotObjectErased(const TenantId& tenant_id,
     snapshot_lost_.insert(std::move(scoped));
 }
 
+void MasterService::BeginSnapshotReleasesLocked(
+    const std::vector<std::pair<TenantId, std::string>>& released) {
+    std::lock_guard<std::mutex> lost_lock(snapshot_lost_mutex_);
+    for (const auto& [tenant_id, key] : released) {
+        std::string scoped = tenant_id.MakeScopedKey(key);
+        // Erased since this hold's drain: the key may hold a new object.
+        if (snapshot_lost_.count(scoped) > 0) {
+            snapshot_release_void_.insert(scoped);
+        }
+        snapshot_releasing_.insert(std::move(scoped));
+    }
+}
+
 void MasterService::DrainLostSnapshotObjectsLocked() {
     std::unordered_set<std::string> lost;
     {
@@ -515,10 +528,7 @@ uint64_t MasterService::SnapshotLruEvict(bool allocation_pressure,
             }
             freeing = snapshot_table_.Freeing();
             PersistSnapshotNodesLocked(effects.changed);
-            std::lock_guard<std::mutex> lost_lock(snapshot_lost_mutex_);
-            for (const auto& [tenant_id, key] : effects.released) {
-                snapshot_releasing_.insert(tenant_id.MakeScopedKey(key));
-            }
+            BeginSnapshotReleasesLocked(effects.released);
         }
         // Object releases wait on key locks that ordinary eviction holds:
         // without the snapshot lock, so matches never wait for them.

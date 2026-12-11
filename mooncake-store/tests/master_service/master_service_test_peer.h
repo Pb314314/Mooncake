@@ -321,6 +321,31 @@ class MasterServiceTestPeer {
     static auto& SnapshotMutex(MasterService& service) {
         return service.snapshot_mutex_;
     }
+    // An eviction chunk in its phases, as SnapshotLruEvict runs them. Caller
+    // holds SnapshotMutex: evicts `id` and frees what that frees.
+    static std::vector<std::pair<TenantId, std::string>> EvictSnapshotNode(
+        MasterService& service, const std::string& id) {
+        SnapshotTable::Effects effects;
+        service.snapshot_table_.EvictState(id, &effects);
+        while (service.snapshot_table_.FreeSome(64, &effects)) {
+        }
+        return effects.released;
+    }
+    // Caller holds SnapshotMutex.
+    static void BeginSnapshotReleases(
+        MasterService& service,
+        const std::vector<std::pair<TenantId, std::string>>& released) {
+        service.BeginSnapshotReleasesLocked(released);
+    }
+    // Without SnapshotMutex.
+    static void FinishSnapshotReleases(
+        MasterService& service,
+        const std::vector<std::pair<TenantId, std::string>>& released) {
+        service.ReleaseSnapshotRefs(released, {}, true);
+        std::lock_guard<std::mutex> lock(service.snapshot_lost_mutex_);
+        service.snapshot_releasing_.clear();
+        service.snapshot_release_void_.clear();
+    }
     // Caller holds SnapshotMutex.
     static bool AcquireSnapshotRefs(MasterService& service,
                                     const std::string& key) {

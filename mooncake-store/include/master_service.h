@@ -1666,6 +1666,10 @@ class MasterService {
     uint64_t ReleaseSnapshotRefs(
         const std::vector<std::pair<TenantId, std::string>>& released,
         const std::unordered_set<std::string>& lost, bool evicting);
+    // Records an eviction batch's releases before they run without
+    // snapshot_mutex_ (see snapshot_releasing_).
+    void BeginSnapshotReleasesLocked(
+        const std::vector<std::pair<TenantId, std::string>>& released);
     void PersistSnapshotNodesLocked(const std::vector<std::string>& ids);
     void DrainLostSnapshotObjectsLocked();
     bool SnapshotObjectReadable(const TenantId& tenant_id,

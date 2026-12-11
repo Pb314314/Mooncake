@@ -324,6 +324,30 @@ TEST_F(MasterServiceSnapshotTest, ReputOfLostKeyWaitsForTheLossToDrain) {
     EXPECT_FALSE(Exists(*service, "K"));
 }
 
+TEST_F(MasterServiceSnapshotTest, EvictionReleaseSkipsKeyLostInItsChunk) {
+    auto service = MakeService();
+    auto lost = PrepareSimpleSegment(
+        *service, "lost", kDefaultSegmentBase + 64 * kBlock, 16 * kBlock);
+    ASSERT_TRUE(Put(*service, "K", kBlock, "lost"));
+    ASSERT_TRUE(Commit(*service, "t/n0", "", {"K"}));
+    std::vector<std::pair<TenantId, std::string>> released;
+    {
+        // An eviction chunk frees n0; K is lost, erased and put again before
+        // the chunk records its releases.
+        std::unique_lock lock(MasterServiceTestPeer::SnapshotMutex(*service));
+        released = MasterServiceTestPeer::EvictSnapshotNode(*service, "t/n0");
+        ASSERT_TRUE(service->UnmountSegment(lost.segment_id, lost.client_id));
+        ASSERT_TRUE(Put(*service, "K", kBlock, "snap"));
+        MasterServiceTestPeer::BeginSnapshotReleases(*service, released);
+    }
+    // The new K is committed before the chunk's releases run: they must
+    // not release it.
+    ASSERT_TRUE(Commit(*service, "t/n1", "", {"K"}));
+    MasterServiceTestPeer::FinishSnapshotReleases(*service, released);
+    EXPECT_TRUE(Exists(*service, "K"));
+    ExpectInvariant(*service);
+}
+
 TEST_F(MasterServiceSnapshotTest, TouchedMatchIsNotEvictedFirst) {
     auto service = MakeService();
     ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 32, "state")));
