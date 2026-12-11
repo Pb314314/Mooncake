@@ -203,10 +203,6 @@ WrappedMasterService::SnapshotMatch(const SnapshotMatchRequest& request) {
     return master_service_.SnapshotMatch(request);
 }
 
-SnapshotCheckReport WrappedMasterService::CheckSnapshotTable() {
-    return master_service_.CheckSnapshotTable();
-}
-
 std::vector<tl::expected<bool, ErrorCode>> WrappedMasterService::BatchExistKey(
     const std::vector<std::string>& keys, const std::string& tenant_id) {
     ScopedVLogTimer timer(1, "BatchExistKey");

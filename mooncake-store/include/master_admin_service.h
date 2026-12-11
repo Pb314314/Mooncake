@@ -116,8 +116,6 @@ class MasterAdminServer {
                          coro_http::coro_http_response& resp);
     void HandleSnapshotMatch(coro_http::coro_http_request& req,
                              coro_http::coro_http_response& resp);
-    void HandleSnapshotCheck(coro_http::coro_http_request& req,
-                             coro_http::coro_http_response& resp);
 
     void HandleSoftPin(coro_http::coro_http_request& req,
                        coro_http::coro_http_response& resp, bool unpin);

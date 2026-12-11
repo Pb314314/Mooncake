@@ -259,9 +259,6 @@ class MasterService {
         const SnapshotNamespaceSpec& spec);
     SnapshotMatchResponse SnapshotMatch(const SnapshotMatchRequest& request);
     SnapshotTableImage ExportSnapshotTable();
-    // Test-only: the table against the object metadata, with eviction and
-    // mutations held off.
-    SnapshotCheckReport CheckSnapshotTable();
 
     std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
         const std::vector<std::string>& keys, const TenantId& tenant_id);
