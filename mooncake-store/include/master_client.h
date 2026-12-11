@@ -148,6 +148,8 @@ class MasterClient {
     SnapshotCommitBatch(const std::vector<SnapshotCommitRequest>& requests);
     [[nodiscard]] tl::expected<bool, ErrorCode> SnapshotRegister(
         const SnapshotNamespaceSpec& spec);
+    [[nodiscard]] tl::expected<uint64_t, ErrorCode> SnapshotClear(
+        const std::string& ns);
     [[nodiscard]] tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotMatch(
         const SnapshotMatchRequest& request);
 

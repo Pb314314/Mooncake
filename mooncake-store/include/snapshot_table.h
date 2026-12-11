@@ -204,6 +204,10 @@ class SnapshotTable {
     // listing one as KV is freed with its subtree, as state loses state.
     void ObjectsLost(const std::unordered_set<std::string>& scoped_keys,
                      Effects* effects);
+    // Frees every node of namespace `ns` that `tenant` committed, with its
+    // subtree; returns how many nodes went.
+    size_t Clear(const std::string& ns, const TenantId& tenant,
+                 Effects* effects);
     // Least recently used unleased node with state or kv_prefix leaf.
     const std::string* LruVictim(int64_t now_ms) const;
     // Leases `id`, a match's hit (so it has state or is kv_prefix), until
@@ -225,9 +229,10 @@ class SnapshotTable {
                                  const std::vector<std::string>&)>& acquire,
         Effects* effects);
 
-    // Idempotent for the same parameters (key prefixes accumulate);
-    // SNAPSHOT_REGISTRY_CONFLICT for other parameters, or a hash identity
-    // other than the model key's. Returns whether the registry changed.
+    // Idempotent for the same parameters; SNAPSHOT_REGISTRY_CONFLICT for
+    // other parameters (key prefixes too: a namespace names one key
+    // layout), or a hash identity other than the model key's. Returns
+    // whether the registry changed.
     tl::expected<bool, ErrorCode> Register(const SnapshotNamespaceSpec& spec);
     const SnapshotNamespaceSpec* Registered(const std::string& model_key,
                                             const std::string& ns) const;

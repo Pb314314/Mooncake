@@ -548,6 +548,9 @@ class Client {
         const SnapshotNamespaceSpec& spec) {
         return master_client_.SnapshotRegister(spec);
     }
+    tl::expected<uint64_t, ErrorCode> SnapshotClear(const std::string& ns) {
+        return master_client_.SnapshotClear(ns);
+    }
     tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotMatch(
         const SnapshotMatchRequest& request) {
         return master_client_.SnapshotMatch(request);

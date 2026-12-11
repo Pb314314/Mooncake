@@ -57,12 +57,14 @@ snapshot_register(model_key, namespace, granularity, hash_block_size,
                   none_hash: bytes, key_prefixes: list[str] = []) -> int
 ```
 
-Idempotent; `key_prefixes` accumulate (at most 64). Returns 0,
-`SNAPSHOT_REGISTRY_CONFLICT` if the namespace exists with another granularity,
-lookahead, resume mode or hash identity, or if the model key has another hash
-identity, or `INVALID_PARAMS` (empty names, a namespace containing `/`,
-`granularity` not a multiple of `hash_block_size`, unknown `resume`, a name,
-hash field or key prefix over 4096 bytes, more than 4096 namespaces).
+Idempotent. Returns 0, `SNAPSHOT_REGISTRY_CONFLICT` if the namespace exists
+with another granularity, lookahead, resume mode, hash identity or set of
+`key_prefixes` (a namespace names one key layout: engines storing other keys
+under it would match snapshots they cannot load), or if the model key has
+another hash identity, or `INVALID_PARAMS` (empty names, a namespace
+containing `/`, `granularity` not a multiple of `hash_block_size`, unknown
+`resume`, more than 64 key prefixes, a name, hash field or key prefix over
+4096 bytes, more than 4096 namespaces).
 
 ```python
 snapshot_commit_batch(commits: list[dict]) -> list[int]
@@ -88,6 +90,17 @@ node lists as `aliases` the ids of the positions it covers below its own,
 oldest first, one granularity apart; a parent may be named by an alias.
 The master releases the snapshot lock between commits after
 `--snapshot_evict_hold_us`, so a long batch does not block matches.
+
+```python
+snapshot_clear(namespace) -> int
+```
+
+Drops every snapshot the caller's tenant committed under `namespace`, with
+any descendants, and releases their references, so `remove_all` (or eviction)
+can remove the objects. For an engine's cache reset: `remove_all(force=True)`
+alone keeps every object a snapshot references. Returns 0 or
+`INVALID_PARAMS` (empty namespace or one containing `/`). Holds the snapshot
+lock for the whole namespace.
 
 ```python
 snapshot_match(model_key, block_hashes, num_tokens, *, hash_algo,

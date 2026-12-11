@@ -327,6 +327,26 @@ void SnapshotTable::ObjectsLost(
     for (const auto& id : lost_state) DropState(id, effects);
 }
 
+size_t SnapshotTable::Clear(const std::string& ns, const TenantId& tenant,
+                            Effects* effects) {
+    const std::string prefix = ns + "/";
+    std::vector<std::string> ids;
+    for (const auto& [id, node] : nodes_) {
+        if (node.tenant_id == tenant && id.starts_with(prefix)) {
+            ids.push_back(id);
+        }
+    }
+    const size_t before = nodes_.size();
+    for (const auto& id : ids) {
+        const Node* node = Find(id);
+        if (node == nullptr) continue;  // in a subtree freed already
+        const std::string parent = node->parent;
+        FreeSubtree(id, effects);
+        FreeCascade(parent, effects);
+    }
+    return before - nodes_.size();
+}
+
 void SnapshotTable::AddTombstone(const std::string& id,
                                  const std::string& parent) {
     if (tombstone_cap_ == 0) return;
@@ -456,12 +476,21 @@ tl::expected<bool, ErrorCode> SnapshotTable::Register(
                     too_long)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
+    auto prefixes = [](std::vector<std::string> p) {
+        std::sort(p.begin(), p.end());
+        p.erase(std::unique(p.begin(), p.end()), p.end());
+        return p;
+    };
+    const auto spec_prefixes = prefixes(spec.key_prefixes);
     for (auto& existing : registry_) {
+        // Engines that store other keys (e.g. another store layout) under
+        // one namespace would load each other's snapshots and fail.
         if (existing.ns == spec.ns &&
             (!SameHashIdentity(existing, spec) ||
              existing.granularity != spec.granularity ||
              existing.lookahead != spec.lookahead ||
-             existing.resume != spec.resume)) {
+             existing.resume != spec.resume ||
+             prefixes(existing.key_prefixes) != spec_prefixes)) {
             return tl::make_unexpected(ErrorCode::SNAPSHOT_REGISTRY_CONFLICT);
         }
         if (existing.model_key == spec.model_key &&
@@ -469,23 +498,7 @@ tl::expected<bool, ErrorCode> SnapshotTable::Register(
             return tl::make_unexpected(ErrorCode::SNAPSHOT_REGISTRY_CONFLICT);
         }
     }
-    if (auto* existing = const_cast<SnapshotNamespaceSpec*>(
-            Registered(spec.model_key, spec.ns))) {
-        bool added = false;
-        for (const auto& prefix : spec.key_prefixes) {
-            auto& prefixes = existing->key_prefixes;
-            if (std::find(prefixes.begin(), prefixes.end(), prefix) !=
-                prefixes.end()) {
-                continue;
-            }
-            if (prefixes.size() >= kMaxKeyPrefixes) {
-                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-            }
-            prefixes.push_back(prefix);
-            added = true;
-        }
-        return added;
-    }
+    if (Registered(spec.model_key, spec.ns) != nullptr) return false;
     if (registry_.size() >= kMaxNamespaces) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }

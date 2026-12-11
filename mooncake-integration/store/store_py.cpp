@@ -2714,6 +2714,17 @@ PYBIND11_MODULE(_store, m) {
             "Register a snapshot namespace for snapshot_match; idempotent. "
             "Returns 0 or a negative ErrorCode.")
         .def(
+            "snapshot_clear",
+            [](MooncakeStorePyWrapper &self, const std::string &ns) {
+                py::gil_scoped_release release;
+                auto result = self.store_->snapshot_clear(ns);
+                return result ? 0 : toInt(result.error());
+            },
+            py::arg("namespace"),
+            "Drop every snapshot this client's tenant committed under "
+            "`namespace`, so remove_all can remove the objects they "
+            "referenced. Returns 0 or a negative ErrorCode.")
+        .def(
             "snapshot_commit_batch",
             [](MooncakeStorePyWrapper &self, const py::list &commits) {
                 std::vector<SnapshotCommitRequest> requests;

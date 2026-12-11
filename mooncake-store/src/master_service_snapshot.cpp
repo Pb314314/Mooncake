@@ -356,6 +356,21 @@ tl::expected<bool, ErrorCode> MasterService::SnapshotRegister(
     return changed;
 }
 
+tl::expected<uint64_t, ErrorCode> MasterService::SnapshotClear(
+    const std::string& ns, const TenantId& tenant_id) {
+    if (ns.empty() || ns.find('/') != std::string::npos) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    const TenantId& tenant = ResolveRequestTenantId(tenant_id);
+    std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
+    DrainLostSnapshotObjectsLocked();
+    SnapshotTable::Effects effects;
+    const size_t cleared = snapshot_table_.Clear(ns, tenant, &effects);
+    ApplySnapshotEffectsLocked(effects);
+    LOG(INFO) << "[SNAPSHOT] cleared ns=" << ns << " nodes=" << cleared;
+    return cleared;
+}
+
 SnapshotMatchResponse MasterService::SnapshotMatch(
     const SnapshotMatchRequest& request) {
     ScopedVLogTimer timer(1, "SnapshotMatch");

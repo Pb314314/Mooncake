@@ -405,6 +405,8 @@ class RealClient : public PyClient {
         const std::vector<SnapshotCommitRequest> &requests) override;
     tl::expected<bool, ErrorCode> snapshot_register(
         const SnapshotNamespaceSpec &spec) override;
+    tl::expected<uint64_t, ErrorCode> snapshot_clear(
+        const std::string &ns) override;
     tl::expected<SnapshotMatchResponse, ErrorCode> snapshot_match(
         const SnapshotMatchRequest &request) override;
 

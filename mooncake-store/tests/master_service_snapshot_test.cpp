@@ -254,6 +254,9 @@ TEST_F(MasterServiceSnapshotTest, CommitParentIsTheTenantsOwn) {
     EXPECT_EQ(commit("t/m", "t/n"), ErrorCode::SNAPSHOT_PARENT_NOT_FOUND);
     EXPECT_EQ(commit("t/m", ""), ErrorCode::OK);
     EXPECT_EQ(Nodes(*service).size(), 2u);
+    // A clear drops only the caller's snapshots.
+    EXPECT_EQ(service->SnapshotClear("t", other), 1u);
+    EXPECT_EQ(Nodes(*service), (std::map<std::string, bool>{{"t/n", true}}));
 }
 
 TEST_F(MasterServiceSnapshotTest, CommitNeedsARegisteredNamespace) {
@@ -628,6 +631,49 @@ TEST_F(MasterServiceSnapshotTest, RegisterIsIdempotentAndRejectsConflicts) {
     // An id's namespace ends at its first '/'.
     EXPECT_EQ(service->SnapshotRegister(Spec("m", "st/x", 32, "state")).error(),
               ErrorCode::INVALID_PARAMS);
+    // A namespace names one key layout, under any model key.
+    auto same_keys = Spec("st", "st", 32, "state");
+    same_keys.key_prefixes = {"eng@", "eng@"};
+    EXPECT_EQ(service->SnapshotRegister(same_keys), true);
+    for (const char* model : {"m", "st", "m2"}) {
+        auto other_keys = Spec(model, "st", 32, "state");
+        other_keys.key_prefixes = {"eng@", "other-layout@"};
+        EXPECT_EQ(service->SnapshotRegister(other_keys).error(),
+                  ErrorCode::SNAPSHOT_REGISTRY_CONFLICT)
+            << model;
+    }
+}
+
+// An engine's cache reset: remove_all keeps referenced objects, so the
+// engine first drops its namespace's snapshots, descendants in other
+// namespaces included; other namespaces keep theirs.
+TEST_F(MasterServiceSnapshotTest, ClearDropsTheNamespacesSnapshots) {
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 32, "state")));
+    for (const char* key : {"eng@k1", "eng@s1", "eng@k2", "eng@s2", "a", "c"}) {
+        ASSERT_TRUE(Put(*service, key));
+    }
+    const std::string n1 = "st/" + H(1), n2 = "st/" + H(3);
+    ASSERT_TRUE(Commit(*service, n1, "", {"eng@k1"}, {"eng@s1"}, 32));
+    ASSERT_TRUE(Commit(*service, n2, n1, {"eng@k2"}, {"eng@s2"}, 64));
+    ASSERT_TRUE(Commit(*service, "t/c", n1, {"c"}));
+    ASSERT_TRUE(Commit(*service, "t/n", "", {"a"}));
+    EXPECT_EQ(service->Remove("eng@k1", TenantId::Default(), true).error(),
+              ErrorCode::OBJECT_HAS_LEASE);
+    EXPECT_EQ(service->SnapshotMatch(MatchRequest("m", 4, 65)).m_tokens, 64u);
+
+    EXPECT_EQ(service->SnapshotClear("st", TenantId::Default()), 3u);
+    EXPECT_EQ(Nodes(*service), (std::map<std::string, bool>{{"t/n", true}}));
+    EXPECT_EQ(service->SnapshotMatch(MatchRequest("m", 4, 65)).m_tokens, 0u);
+    for (const char* key : {"eng@k1", "eng@s1", "eng@k2", "eng@s2", "c"}) {
+        EXPECT_FALSE(Exists(*service, key)) << key;
+    }
+    EXPECT_EQ(service->SnapshotClear("st", TenantId::Default()), 0u);
+    EXPECT_EQ(service->SnapshotClear("", TenantId::Default()).error(),
+              ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(service->SnapshotClear("st/x", TenantId::Default()).error(),
+              ErrorCode::INVALID_PARAMS);
+    ExpectInvariant(*service);
 }
 
 TEST_F(MasterServiceSnapshotTest, MatchErrorsAreExplicit) {

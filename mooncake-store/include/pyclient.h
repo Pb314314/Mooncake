@@ -623,6 +623,10 @@ class PyClient {
         const SnapshotNamespaceSpec &) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
+    virtual tl::expected<uint64_t, ErrorCode> snapshot_clear(
+        const std::string &) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     virtual tl::expected<SnapshotMatchResponse, ErrorCode> snapshot_match(
         const SnapshotMatchRequest &) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);

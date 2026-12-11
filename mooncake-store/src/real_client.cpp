@@ -3172,6 +3172,12 @@ tl::expected<bool, ErrorCode> RealClient::snapshot_register(
     return client_->SnapshotRegister(spec);
 }
 
+tl::expected<uint64_t, ErrorCode> RealClient::snapshot_clear(
+    const std::string &ns) {
+    if (!client_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    return client_->SnapshotClear(ns);
+}
+
 tl::expected<SnapshotMatchResponse, ErrorCode> RealClient::snapshot_match(
     const SnapshotMatchRequest &request) {
     if (!client_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);

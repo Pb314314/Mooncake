@@ -65,6 +65,8 @@ class WrappedMasterService {
         const std::string& tenant_id = "default");
     tl::expected<bool, ErrorCode> SnapshotRegister(
         const SnapshotNamespaceSpec& spec);
+    tl::expected<uint64_t, ErrorCode> SnapshotClear(
+        const std::string& ns, const std::string& tenant_id = "default");
     tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotMatch(
         const SnapshotMatchRequest& request);
 

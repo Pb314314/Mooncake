@@ -256,6 +256,11 @@ class MasterService {
         std::vector<SnapshotCommitRequest> requests, const TenantId& tenant_id);
     tl::expected<bool, ErrorCode> SnapshotRegister(
         const SnapshotNamespaceSpec& spec);
+    // Drops every snapshot of namespace `ns` that `tenant_id` committed
+    // (an engine's cache reset), releasing their objects to ordinary
+    // removal. Returns the number of nodes dropped.
+    tl::expected<uint64_t, ErrorCode> SnapshotClear(const std::string& ns,
+                                                    const TenantId& tenant_id);
     // A hit's objects can be lost after the match (a segment or client
     // goes; the table drops dependents at its next mutation), so a failed
     // load of a hit is a miss.
@@ -1727,9 +1732,9 @@ class MasterService {
         false};  // Set to trigger memory eviction when allocation fails
     std::atomic<bool> need_nof_eviction_{
         false};  // Set to trigger NoF eviction when allocation fails
-    const double eviction_ratio_;                 // in range [0.0, 1.0]
-    const double eviction_high_watermark_ratio_;  // in range [0.0, 1.0]
-    const double nof_eviction_ratio_;             // in range [0.0, 1.0]
+    const double eviction_ratio_;                     // in range [0.0, 1.0]
+    const double eviction_high_watermark_ratio_;      // in range [0.0, 1.0]
+    const double nof_eviction_ratio_;                 // in range [0.0, 1.0]
     const double nof_eviction_high_watermark_ratio_;  // in range [0.0, 1.0]
 
     // Memory eviction (see eviction::Evictor) and what it is built from: the

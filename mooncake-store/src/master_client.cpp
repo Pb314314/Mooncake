@@ -43,6 +43,11 @@ struct RpcNameTraits<&WrappedMasterService::SnapshotRegister> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::SnapshotClear> {
+    static constexpr const char* value = "SnapshotClear";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::SnapshotMatch> {
     static constexpr const char* value = "SnapshotMatch";
 };
@@ -643,6 +648,12 @@ MasterClient::SnapshotCommitBatch(
 tl::expected<bool, ErrorCode> MasterClient::SnapshotRegister(
     const SnapshotNamespaceSpec& spec) {
     return invoke_rpc<&WrappedMasterService::SnapshotRegister, bool>(spec);
+}
+
+tl::expected<uint64_t, ErrorCode> MasterClient::SnapshotClear(
+    const std::string& ns) {
+    return invoke_rpc<&WrappedMasterService::SnapshotClear, uint64_t>(
+        ns, tenant_id_.value());
 }
 
 tl::expected<SnapshotMatchResponse, ErrorCode> MasterClient::SnapshotMatch(
