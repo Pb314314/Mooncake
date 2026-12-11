@@ -53,7 +53,7 @@ snapshot_register(model_key, namespace, granularity, hash_block_size,
 Idempotent; `key_prefixes` accumulate (at most 64). Returns 0,
 `SNAPSHOT_REGISTRY_CONFLICT` if the namespace exists with another granularity,
 lookahead, resume mode or hash identity, or if the model key has another hash
-identity, or `INVALID_PARAMS` (empty names, `granularity` not a multiple of
+identity, or `INVALID_PARAMS` (empty names, a namespace containing `/`, `granularity` not a multiple of
 `hash_block_size`, unknown `resume`, a name, hash field or key prefix over
 4096 bytes, more than 4096 namespaces).
 
@@ -178,7 +178,7 @@ never touches or leases: `touch` in the body is ignored.
 | Flag | Default | Meaning |
 |------|---------|---------|
 | `--snapshot_pending_timeout_ms` | 10000 | how long an uncommitted object under a registered key prefix is kept from eviction |
-| `--snapshot_tombstone_cap` | 1000000 | freed ids kept for hint walks, oldest dropped first; 0 disables |
+| `--snapshot_tombstone_cap` | 1000000 | freed ids kept for hint walks, oldest dropped first; 0 disables. Each holds its id twice plus its parent id; the first registration reserves this many hash buckets |
 | `--snapshot_evict_hold_us` | 500 | snapshot eviction and batch commits release the lock after about this long |
 | `--default_kv_lease_ttl` | 10000 (ms) | the store's read lease, also the lease of a `touch=True` hit |
 

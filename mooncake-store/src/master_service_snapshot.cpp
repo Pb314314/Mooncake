@@ -16,7 +16,9 @@ DEFINE_uint64(snapshot_pending_timeout_ms, 10000,
               "engine's put-to-commit time.");
 DEFINE_uint64(snapshot_tombstone_cap, 1000000,
               "Freed snapshot ids (id -> parent) kept for match hint walks; "
-              "the oldest go first; 0: none.");
+              "the oldest go first; 0: none. Each holds its id twice and "
+              "its parent id, and the first registration reserves this "
+              "many hash buckets.");
 DEFINE_uint64(snapshot_evict_hold_us, 500,
               "Snapshot LRU eviction and batch commits release the snapshot "
               "lock after about this long (at least one node), so matches "

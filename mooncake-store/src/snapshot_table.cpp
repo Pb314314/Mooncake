@@ -425,7 +425,9 @@ std::vector<std::string> SnapshotTable::Import(
 
 tl::expected<bool, ErrorCode> SnapshotTable::Register(
     const SnapshotNamespaceSpec& spec) {
-    if (spec.model_key.empty() || spec.ns.empty() || spec.hash_algo.empty() ||
+    // Ids are "<ns>/<hex>" and NamespaceOf() splits at the first '/'.
+    if (spec.model_key.empty() || spec.ns.empty() ||
+        spec.ns.find('/') != std::string::npos || spec.hash_algo.empty() ||
         !IsLowerHex(spec.none_hash) || spec.hash_block_size == 0 ||
         spec.granularity == 0 || spec.granularity % spec.hash_block_size != 0 ||
         (spec.resume != kResumeState && spec.resume != kResumeKvPrefix) ||

@@ -562,6 +562,9 @@ TEST_F(MasterServiceSnapshotTest, RegisterIsIdempotentAndRejectsConflicts) {
     long_prefix.key_prefixes = {std::string(5000, 'p')};
     EXPECT_EQ(service->SnapshotRegister(long_prefix).error(),
               ErrorCode::INVALID_PARAMS);
+    // An id's namespace ends at its first '/'.
+    EXPECT_EQ(service->SnapshotRegister(Spec("m", "st/x", 32, "state")).error(),
+              ErrorCode::INVALID_PARAMS);
 }
 
 TEST_F(MasterServiceSnapshotTest, MatchErrorsAreExplicit) {

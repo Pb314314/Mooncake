@@ -2766,9 +2766,8 @@ PYBIND11_MODULE(_store, m) {
                     py::isinstance<py::buffer>(block_hashes)
                         ? block_hashes
                         : py::bytes().attr("join")(block_hashes);
-                const py::buffer_info info = packed.request();
-                request.block_hashes.assign(static_cast<const char *>(info.ptr),
-                                            info.size * info.itemsize);
+                const auto span = contiguous_buffer_span(packed.request());
+                request.block_hashes.assign(span.data(), span.size());
                 tl::expected<SnapshotMatchResponse, ErrorCode> result;
                 {
                     py::gil_scoped_release release;

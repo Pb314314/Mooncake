@@ -136,6 +136,9 @@ def test_register_commit_match(snapshot_store):
     mismatch = dict(IDENTITY, hash_algo="sha256")
     assert store.snapshot_match("m", HASHES, 65, **mismatch)["error"] == -1803
     assert store.snapshot_match("m", b"\xaa" * 33, 65, **IDENTITY)["error"] == -600
+    with pytest.raises(ValueError):  # a strided view is not sent as packed bytes
+        strided = memoryview(b"".join(HASHES) * 2)[::2]
+        store.snapshot_match("m", strided, 65, **IDENTITY)
     with pytest.raises(TypeError):  # the hash identity is keyword-only
         store.snapshot_match("m", HASHES, 65, "sha256_cbor", 16, NONE_HASH)
 
