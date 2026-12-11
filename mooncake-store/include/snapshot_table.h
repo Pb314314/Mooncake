@@ -84,7 +84,10 @@ struct SnapshotMatchRequest {
     std::string none_hash;     // lowercase hex
     std::string block_hashes;  // raw hashes packed back to back
     uint64_t num_tokens{0};
-    // The first hash sent is block hash_offset.
+    // The first hash sent is block hash_offset. Positions below the first
+    // sent hash are reached only through the hint: m_tokens is the deepest
+    // match if hint_used is "resolved" or "deeper", else possibly short
+    // (resend with hash_offset 0).
     uint64_t hash_offset{0};
     // Tokens an earlier match of the session returned (0: none). Its node
     // id comes from this request's hashes, so an edited prompt misses it.

@@ -732,6 +732,39 @@ TEST_F(MasterServiceSnapshotTest, KvPrefixMissedHintSearchesBelowIt) {
     EXPECT_EQ(response.m_tokens, 48u);
 }
 
+// With hash_offset, positions below the first sent hash are reached only
+// through the hint. If it neither resolves nor leads deeper, the answer may
+// be short and the client resends every hash.
+TEST_F(MasterServiceSnapshotTest, HashOffsetNeedsTheHint) {
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "kv", 16, "kv_prefix")));
+    for (const char* key : {"a", "b"}) ASSERT_TRUE(Put(*service, key));
+    ASSERT_TRUE(
+        Commit(*service, "kv/" + H(1), "", {"a"}, {}, 32, {"kv/" + H(0)}));
+    ASSERT_TRUE(Commit(*service, "kv/" + H(2), "kv/" + H(1), {"b"}, {}, 48));
+
+    auto request = MatchRequest("m", 8, 129);
+    request.block_hashes = Packed(5, 3);
+    request.hash_offset = 5;
+    request.hint_position = 96;  // never committed: no tombstone
+    auto response = service->SnapshotMatch(request);
+    EXPECT_EQ(response.hint_used, "fallback");
+    EXPECT_EQ(response.m_tokens, 0u);
+
+    request.block_hashes = Packed(0, 8);
+    request.hash_offset = 0;
+    response = service->SnapshotMatch(request);
+    EXPECT_EQ(response.hint_used, "fallback");
+    EXPECT_EQ(response.m_tokens, 48u);
+
+    request.block_hashes = Packed(2, 6);
+    request.hash_offset = 2;
+    request.hint_position = 48;
+    response = service->SnapshotMatch(request);
+    EXPECT_EQ(response.hint_used, "resolved");
+    EXPECT_EQ(response.m_tokens, 48u);
+}
+
 TEST_F(MasterServiceSnapshotTest, ConcurrentCommitMatchEvictKeepInvariant) {
     auto service = MakeService(0.95, 0.05);
     ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 16, "state")));
