@@ -542,6 +542,9 @@ TEST_F(MasterServiceSnapshotTest, MatchKvPrefixResolvesAliases) {
     auto service = MakeService();
     ASSERT_TRUE(service->SnapshotRegister(Spec("m", "kv", 16, "kv_prefix")));
     for (const char* key : {"a", "b"}) ASSERT_TRUE(Put(*service, key));
+    // A kv_prefix node resumes on its KV alone: no state keys.
+    EXPECT_EQ(Commit(*service, "kv/" + H(3), "", {"a"}, {"b"}, 64).error(),
+              ErrorCode::INVALID_PARAMS);
     // A node at 64 covering 16, 32, 48, and a child named by an alias parent.
     ASSERT_TRUE(Commit(*service, "kv/" + H(3), "", {"a"}, {}, 64,
                        {"kv/" + H(0), "kv/" + H(1), "kv/" + H(2)}));

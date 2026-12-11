@@ -482,16 +482,6 @@ inline int to_py_ret(ErrorCode error_code) {
     return static_cast<int>(error_code);
 }
 
-inline std::string to_hex(const std::string &bytes) {
-    static constexpr char kDigits[] = "0123456789abcdef";
-    std::string out;
-    for (unsigned char c : bytes) {
-        out.push_back(kDigits[c >> 4]);
-        out.push_back(kDigits[c & 0xf]);
-    }
-    return out;
-}
-
 // View a Python buffer as the bytes it covers. `buffer_info::size` counts
 // elements, not bytes, so the byte length is size * itemsize; a span cannot
 // describe a non-contiguous buffer, so those are rejected. Call this before
@@ -2703,16 +2693,15 @@ PYBIND11_MODULE(_store, m) {
                const std::string &resume, const std::string &hash_algo,
                const py::bytes &none_hash,
                const std::vector<std::string> &key_prefixes) {
-                const SnapshotNamespaceSpec spec{
-                    .model_key = model_key,
-                    .ns = ns,
-                    .granularity = granularity,
-                    .hash_block_size = hash_block_size,
-                    .hash_algo = hash_algo,
-                    .none_hash = to_hex(std::string(none_hash)),
-                    .lookahead = lookahead,
-                    .resume = resume,
-                    .key_prefixes = key_prefixes};
+                SnapshotNamespaceSpec spec{.model_key = model_key,
+                                           .ns = ns,
+                                           .granularity = granularity,
+                                           .hash_block_size = hash_block_size,
+                                           .hash_algo = hash_algo,
+                                           .lookahead = lookahead,
+                                           .resume = resume,
+                                           .key_prefixes = key_prefixes};
+                AppendHex(spec.none_hash, std::string(none_hash));
                 py::gil_scoped_release release;
                 auto result = self.store_->snapshot_register(spec);
                 return result ? 0 : toInt(result.error());
@@ -2765,15 +2754,14 @@ PYBIND11_MODULE(_store, m) {
                const std::string &hash_algo, uint32_t hash_block_size,
                const py::bytes &none_hash, uint64_t hint_position,
                uint64_t hash_offset, bool touch) {
-                SnapshotMatchRequest request{
-                    .model_key = model_key,
-                    .hash_algo = hash_algo,
-                    .hash_block_size = hash_block_size,
-                    .none_hash = to_hex(std::string(none_hash)),
-                    .num_tokens = num_tokens,
-                    .hash_offset = hash_offset,
-                    .hint_position = hint_position,
-                    .touch = touch};
+                SnapshotMatchRequest request{.model_key = model_key,
+                                             .hash_algo = hash_algo,
+                                             .hash_block_size = hash_block_size,
+                                             .num_tokens = num_tokens,
+                                             .hash_offset = hash_offset,
+                                             .hint_position = hint_position,
+                                             .touch = touch};
+                AppendHex(request.none_hash, std::string(none_hash));
                 const py::buffer packed =
                     py::isinstance<py::buffer>(block_hashes)
                         ? block_hashes

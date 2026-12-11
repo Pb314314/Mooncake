@@ -19,6 +19,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -29,6 +30,15 @@
 #include "types.h"
 
 namespace mooncake {
+
+// Appends `bytes` as lowercase hex.
+inline void AppendHex(std::string& out, std::string_view bytes) {
+    static constexpr char kDigits[] = "0123456789abcdef";
+    for (unsigned char c : bytes) {
+        out.push_back(kDigits[c >> 4]);
+        out.push_back(kDigits[c & 15]);
+    }
+}
 
 // A namespace whose node ids a router can derive from prompt block hashes:
 // id(m) = ns + "/" + hex(block_hashes[m / hash_block_size - 1]) at positive
@@ -58,7 +68,7 @@ struct SnapshotCommitRequest {
     std::string id;
     std::string parent;
     std::vector<std::string> keys;
-    std::vector<std::string> state_keys;
+    std::vector<std::string> state_keys;  // none for kv_prefix
     // kv_prefix: ids of the earlier positions the delta KV covers, oldest
     // first, one granularity apart, ending just below `position`.
     std::vector<std::string> aliases;
@@ -218,6 +228,7 @@ class SnapshotTable {
                                             const std::string& ns) const;
     // The registration of `id`'s namespace (`ns` + "/" + ...), or null.
     const SnapshotNamespaceSpec* NamespaceOf(const std::string& id) const;
+    bool IsKvPrefix(const std::string& id) const;
     const std::vector<SnapshotNamespaceSpec>& Registry() const {
         return registry_;
     }
@@ -227,7 +238,6 @@ class SnapshotTable {
     // still win. Read-only.
     SnapshotMatchResponse Match(const SnapshotMatchRequest& request,
                                 const Readable& readable) const;
-    uint64_t Epoch() const { return epoch_; }
 
    private:
     bool Ready(const Node& node, const Readable& readable) const;
@@ -241,7 +251,6 @@ class SnapshotTable {
     void EraseNode(const std::string& id, Effects* effects);
     void AddTombstone(const std::string& id, const std::string& parent);
     void EraseTombstone(const std::string& id);
-    bool IsKvPrefix(const std::string& id) const;
 
     std::unordered_map<std::string, Node> nodes_;
     std::list<std::string> lru_;  // front: most recently used

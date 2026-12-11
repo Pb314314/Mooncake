@@ -17,14 +17,6 @@ bool IsLowerHex(const std::string& s) {
            });
 }
 
-void AppendHex(std::string& out, std::string_view bytes) {
-    static constexpr char kDigits[] = "0123456789abcdef";
-    for (unsigned char c : bytes) {
-        out.push_back(kDigits[c >> 4]);
-        out.push_back(kDigits[c & 15]);
-    }
-}
-
 bool SameHashIdentity(const SnapshotNamespaceSpec& a,
                       const SnapshotNamespaceSpec& b) {
     return a.hash_algo == b.hash_algo &&
@@ -173,15 +165,13 @@ void SnapshotTable::AttachState(const std::string& id,
 
 void SnapshotTable::DropStateOnly(const std::string& id, Node& node,
                                   Effects* effects) {
-    if (!node.has_state || (node.kv_prefix && node.state_keys.empty())) {
-        return;
-    }
+    // A kv_prefix node has no state keys: it resumes on its KV.
+    if (!node.has_state || node.kv_prefix) return;
     for (const auto& key : node.state_keys) {
         effects->released.emplace_back(node.tenant_id, key);
     }
     node.state_keys.clear();
     effects->changed.push_back(id);
-    if (node.kv_prefix) return;  // resumes without state
     node.has_state = false;
     lru_.erase(node.lru_it);
 }

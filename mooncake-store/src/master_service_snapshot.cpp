@@ -234,6 +234,9 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommitLocked(
     if (snapshot_table_.NamespaceOf(id) == nullptr) {
         return tl::make_unexpected(ErrorCode::SNAPSHOT_MODEL_NOT_REGISTERED);
     }
+    if (!request.state_keys.empty() && snapshot_table_.IsKvPrefix(id)) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     request.keys = Unique(std::move(request.keys));
     request.state_keys = Unique(std::move(request.state_keys));
     request.aliases = Unique(std::move(request.aliases));
