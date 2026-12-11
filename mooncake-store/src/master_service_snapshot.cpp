@@ -341,10 +341,8 @@ SnapshotMatchResponse MasterService::SnapshotMatch(
         response = snapshot_table_.Match(request, readable);
         const std::string* node_id = nullptr;
         if (response.m_tokens > 0 &&
-            snapshot_table_.Resolve(response.snapshot_id, &node_id) &&
-            snapshot_table_.Lease(*node_id,
-                                  SteadyMs() + default_kv_lease_ttl_)) {
-            PersistSnapshotNodesLocked({*node_id});
+            snapshot_table_.Resolve(response.snapshot_id, &node_id)) {
+            snapshot_table_.Lease(*node_id, SteadyMs() + default_kv_lease_ttl_);
         }
     }
     timer.LogResponse("error=", response.error,

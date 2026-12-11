@@ -122,15 +122,10 @@ const std::string* SnapshotTable::LruVictim(int64_t now_ms) const {
     return victim;
 }
 
-bool SnapshotTable::Lease(const std::string& id, int64_t until_ms) {
+void SnapshotTable::Lease(const std::string& id, int64_t until_ms) {
     Node& node = nodes_.at(id);
     node.lease_until_ms = std::max(node.lease_until_ms, until_ms);
-    if (node.has_state) {
-        Touch(id);
-        return false;
-    }
-    AttachState(id, {});
-    return true;
+    Touch(id);
 }
 
 void SnapshotTable::Insert(const SnapshotCommitRequest& request,

@@ -191,9 +191,9 @@ class SnapshotTable {
                      Effects* effects);
     // Least recently used unleased node with state or kv_prefix leaf.
     const std::string* LruVictim(int64_t now_ms) const;
-    // Leases `id` until `until_ms`, giving a KV-only node back (empty) state
-    // so it stays in the LRU. Returns whether it gained state.
-    bool Lease(const std::string& id, int64_t until_ms);
+    // Leases `id`, a match's hit (so it has state or is kv_prefix), until
+    // `until_ms` and marks it recently used.
+    void Lease(const std::string& id, int64_t until_ms);
     size_t Size() const { return nodes_.size(); }
     size_t NodesWithState() const { return lru_.size(); }
     size_t Tombstones() const { return tombstones_.size(); }
