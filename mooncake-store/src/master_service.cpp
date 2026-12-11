@@ -5420,9 +5420,17 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         }
         if (accessor.IsPublished()) {
             auto& metadata = accessor.Get();
-            if (metadata.HasReplica(&Replica::fn_is_completed) ||
-                metadata.put_start_time + put_start_discard_timeout_sec_ >=
-                    now) {
+            const auto is_removed = [](const Replica& replica) {
+                return replica.status() == ReplicaStatus::REMOVED;
+            };
+            // HA: an object whose replicas are all REMOVED is gone, as it is
+            // for a read; the put replaces it.
+            const bool removed = metadata.CountReplicas() > 0 &&
+                                 metadata.AllReplicas(is_removed);
+            if (!removed &&
+                (metadata.HasReplica(&Replica::fn_is_completed) ||
+                 metadata.put_start_time + put_start_discard_timeout_sec_ >=
+                     now)) {
                 // A put of what the store already holds is a read of it: the
                 // writer just showed the object is still wanted.
                 if (HasReadableReplica(metadata)) {
@@ -5431,10 +5439,24 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                 }
                 return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
             }
+            const auto previous_media = KvRemovalSnapshot(metadata);
             if (enable_oplog_ && ordered_oplog_writer_) {
-                auto err = PersistRemoveForHA("PutStart(stale cleanup REMOVE)",
-                                              object_id.tenant_id, key);
+                // REMOVED replicas keep their resources until their REMOVE is
+                // durable. This REMOVE is ordered after it, so they go when
+                // this one is durable.
+                auto removed_replicas = std::make_shared<std::vector<Replica>>(
+                    metadata.PopReplicas(is_removed));
+                auto err = PersistRemoveForHA(
+                    "PutStart(stale cleanup REMOVE)", object_id.tenant_id, key,
+                    [this, key, removed_replicas](const OpLogEntry&) {
+                        std::shared_lock<std::shared_mutex> lock(
+                            master_state_mutex_);
+                        ReleaseLocalDiskUsage(*removed_replicas);
+                        FreeDfsReplicas(key, *removed_replicas);
+                        removed_replicas->clear();
+                    });
                 if (!err) {
+                    metadata.AddReplicas(std::move(*removed_replicas));
                     return tl::make_unexpected(err.error());
                 }
             }
@@ -5447,7 +5469,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                     std::move(replicas),
                     metadata.put_start_time + put_start_release_timeout_sec_);
             }
-            accessor.Erase();
+            accessor.Erase(previous_media);
         }
 
         return AllocateAndInsertMetadata(
@@ -11980,9 +12002,10 @@ MasterService::AppendReservedOpLogWithDurableFinalize(
 }
 
 tl::expected<void, ErrorCode> MasterService::PersistRemoveForHA(
-    const char* why, const TenantId& tenant_id, const std::string& key) {
+    const char* why, const TenantId& tenant_id, const std::string& key,
+    DurableFinalizeCallback on_durable) {
     auto result = AppendOpLogWithDurableFinalize(
-        OpType::REMOVE, tenant_id.value(), key, {}, nullptr);
+        OpType::REMOVE, tenant_id.value(), key, {}, std::move(on_durable));
     if (!result) {
         LOG(WARNING) << why << ": REMOVE persist failed for key=" << key
                      << ", err=" << static_cast<int>(result.error());

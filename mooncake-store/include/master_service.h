@@ -2384,12 +2384,12 @@ class MasterService {
 
     /**
      * Appends a REMOVE entry for the key, without waiting for it to become
-     * durable.
+     * durable; `on_durable`, if set, runs once it is.
      * @return OK on success, error on append failure (caller must skip erase)
      */
-    tl::expected<void, ErrorCode> PersistRemoveForHA(const char* why,
-                                                     const TenantId& tenant_id,
-                                                     const std::string& key);
+    tl::expected<void, ErrorCode> PersistRemoveForHA(
+        const char* why, const TenantId& tenant_id, const std::string& key,
+        DurableFinalizeCallback on_durable = nullptr);
 
     /**
      * Build replica descriptors after removing replicas matching pred_fn.
