@@ -1,0 +1,187 @@
+# Snapshot Tree
+
+The snapshot tree lets an inference engine resume a request from the deepest
+stored prefix it can load, and lets a router ask the same question without
+touching the engine. A snapshot is a resume point: the KV objects of a prefix,
+plus, for hybrid (Mamba-style) models, the state objects at its end. The
+master keeps one node per snapshot over ordinary store objects and pins those
+objects by reference count, so a snapshot is matchable only while everything
+it needs is resident.
+
+With no namespace registered the master behaves exactly as without the
+feature: puts, eviction and removal take no snapshot path.
+
+## Model
+
+- **Namespace.** A client registers `(model_key, ns)` with a granularity `g`,
+  its block-hash identity (`hash_algo`, `hash_block_size`, `none_hash`), a
+  `lookahead` and a `resume` mode. `model_key` groups namespaces: a match
+  searches every namespace registered under it.
+- **Snapshot id.** `id(m) = ns + "/" + hex(block_hashes[m / hash_block_size - 1])`
+  for positive multiples `m` of `g`. The block hashes are the client's
+  chained prefix hashes, so equal ids mean equal prefixes, and anyone holding
+  the prompt's hashes (engine or router) can derive every candidate id.
+- **Node.** `parent` (`""` for a root), `keys` (KV objects added since the
+  parent), `state_keys`, `position` (tokens), and for `kv_prefix` the
+  `aliases`: ids of the inner positions the node's KV covers. A node exists
+  only while its own and all ancestors' KV objects are referenced.
+- **Resume modes.**
+  - `state`: only nodes with state are resume points. Eviction first drops an
+    interior node's state (the node stays for its children's KV); a node with
+    neither state nor children is freed, cascading up.
+  - `kv_prefix` (full attention): every covered position resumes. Eviction
+    frees leaves only, so the resumable positions of a prefix are always one
+    run from 0.
+- **Eviction.** One LRU over all snapshots, run by the eviction thread under
+  memory pressure after ordinary object eviction. Freeing a node releases its
+  references; the objects then go through normal eviction. A freed id leaves
+  a tombstone `id -> parent` for hint walks.
+- **Pending objects.** An object put under a registered `key_prefixes` entry
+  is kept from ordinary eviction until a commit references it, or for
+  `--snapshot_pending_timeout_ms` after its PutEnd.
+
+## Python API (`MooncakeDistributedStore`)
+
+```python
+snapshot_register(model_key, namespace, granularity, hash_block_size,
+                  lookahead=0, resume="state", *, hash_algo: str,
+                  none_hash: bytes, key_prefixes: list[str] = []) -> int
+```
+
+Idempotent; `key_prefixes` accumulate (at most 64). Returns 0,
+`SNAPSHOT_REGISTRY_CONFLICT` if the namespace exists with another granularity,
+lookahead, resume mode or hash identity, or if the model key has another hash
+identity, or `INVALID_PARAMS` (empty names, `granularity` not a multiple of
+`hash_block_size`, unknown `resume`, more than 4096 namespaces).
+
+```python
+snapshot_commit_batch(commits: list[dict]) -> list[int]
+```
+
+Each dict has `id` (required), `parent`, `keys`, `state_keys`, `aliases`,
+`position` (defaults `""`, `[]`, `[]`, `[]`, `0`). Commits apply in order in
+one RPC; a commit may name an earlier one as its parent. Each is atomic: every
+key must be a readable object of the caller's tenant, else nothing changes.
+One code per commit:
+
+| Code | Meaning |
+|------|---------|
+| 0 | committed; an existing id with state is touched, a KV-only one gets `state_keys` as its state |
+| `SNAPSHOT_PARENT_NOT_FOUND` | parent unknown (or it failed earlier in the batch) |
+| `SNAPSHOT_MODEL_NOT_REGISTERED` | the id's namespace is not registered |
+| `OBJECT_NOT_FOUND` | a key is missing or not readable |
+| `OBJECT_ALREADY_EXISTS` | the id belongs to another tenant |
+| `INVALID_PARAMS` | empty id, id equal to parent, state keys on `kv_prefix`, id over 4096 bytes or node over 10 MiB |
+
+`position` 0 means unknown: such a node cannot answer a hint. A `kv_prefix`
+node lists as `aliases` the ids of the positions it covers below its own,
+oldest first, one granularity apart; a parent may be named by an alias.
+The master releases the snapshot lock between commits after
+`--snapshot_evict_hold_us`, so a long batch does not block matches.
+
+```python
+snapshot_match(model_key, block_hashes, num_tokens, *, hash_algo,
+               hash_block_size, none_hash: bytes, hint_position=0,
+               hash_offset=0, touch=False) -> dict
+```
+
+`block_hashes` is one packed bytes-like buffer (or a list of bytes), at most
+131072 hashes. Returns `{error, m_tokens, snapshot_id, namespace, epoch,
+hint_used}`:
+
+- `error`: 0, `SNAPSHOT_MODEL_NOT_REGISTERED`, `SNAPSHOT_HASH_MISMATCH` (the
+  request's hash identity differs from the registered one) or
+  `INVALID_PARAMS` (length not a multiple of the hash size, too many hashes).
+- `m_tokens`: the deepest resume point, 0 if none. It is at most
+  `top = floor(min(num_tokens - max(1, lookahead), hashed tokens) / g) * g`,
+  so the engine always computes at least one token.
+- `snapshot_id`, `namespace`: the hit.
+- `epoch`: changes when a master starts or is promoted.
+- `touch=True` (engines) touches the hit in the LRU and leases it for
+  `--default_kv_lease_ttl`, so eviction skips it while it is loaded.
+  `touch=False` (routers) is read-only under a shared lock.
+
+Search: `state` namespaces scan candidates from `top` down and stop at the
+first hit; `kv_prefix` namespaces binary search, since their positions are
+downward closed.
+
+### Hints
+
+`hint_position` is the position an earlier match of the session returned. The
+master derives the anchor id from this request's own hash at block
+`hint_position / hash_block_size - 1`, so an edited prompt simply misses. The
+hint is used only if `hint_position` is a multiple of the granularity and its
+hash was sent (`hash_offset < hint_position / hash_block_size`).
+
+- `resolved`: the anchor is a resume point; the search continues above it.
+- `walked`: the anchor is gone; the master followed parents and tombstones
+  (up to 256 steps) to the nearest usable ancestor, then searched above it.
+- `deeper`: a resolved or walked hint, and a deeper hit was found.
+- `fallback`: the hint was unusable or its chain is broken.
+- `""`: no hint sent.
+
+On a `kv_prefix` namespace a missed anchor is also an upper bound: the search
+runs between the walked-back ancestor (or 0) and the hint.
+
+`hash_offset` lets a client skip sending the hashes below the hint. Positions
+below the first sent hash are then reachable only through the hint, so
+`m_tokens` is the deepest match only when `hint_used` is `resolved` or
+`deeper`. Otherwise it may be short: resend with `hash_offset=0`.
+
+### Errors and guarantees
+
+`SNAPSHOT_PARENT_NOT_FOUND` -1800, `SNAPSHOT_MODEL_NOT_REGISTERED` -1801,
+`SNAPSHOT_REGISTRY_CONFLICT` -1802, `SNAPSHOT_HASH_MISMATCH` -1803; other
+codes are the store's (`INVALID_PARAMS` -600, `OBJECT_NOT_FOUND` -704,
+`OBJECT_ALREADY_EXISTS` -705).
+
+A hit's objects can still be lost after the match: an unmounted segment or an
+expired client is applied to the table at its next commit or eviction round,
+and can happen at any time after the reply. A failed load of a hit must be
+treated as a miss.
+
+## HTTP: `POST /snapshot/match`
+
+Served on the master's metrics port for routers. The body is the match
+request as one line of JSON (`model_key`, `hash_algo`, `hash_block_size`,
+`none_hash` as hex, `num_tokens`, optional `hint_position`, `hash_offset`),
+then either:
+
+- `Content-Type: application/octet-stream`: `"\n"` and the raw hashes packed
+  back to back, or
+- `Content-Type: application/json`: `block_hashes` in the JSON as one hex
+  string.
+
+```python
+body = json.dumps(meta).encode() + b"\n" + b"".join(hashes)
+```
+
+The response is the match result as JSON (namespace key `ns`). The endpoint
+never touches or leases: `touch` in the body is ignored.
+
+| Status | Meaning |
+|--------|---------|
+| 200 | matched (`m_tokens` may be 0) |
+| 400 | bad JSON, bad hex, missing newline, hashes not a whole number |
+| 404 | model key not registered (`error` -1801) |
+| 409 | hash identity mismatch (`error` -1803) |
+| 503 | the master's service plane is not active (standby) |
+
+## Master flags
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--snapshot_pending_timeout_ms` | 10000 | how long an uncommitted object under a registered key prefix is kept from eviction |
+| `--snapshot_tombstone_cap` | 1000000 | freed ids kept for hint walks, oldest dropped first; 0 disables |
+| `--snapshot_evict_hold_us` | 500 | snapshot eviction and batch commits release the lock after about this long |
+| `--default_kv_lease_ttl` | 10000 (ms) | the store's read lease, also the lease of a `touch=True` hit |
+
+## High availability
+
+With the OpLog enabled, node upserts, node erases and namespace registrations
+are replicated, and checkpoints carry the table. A promoted master restores
+it, re-takes the object references, drops nodes whose objects are missing,
+and matches a restored node only once its objects are readable. Leases and
+tombstones are soft state and are not replicated: after a failover a stale
+hint falls back to a plain search, and LRU order (updated on standbys by
+mutations only, not by matches) is approximate.
