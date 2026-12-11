@@ -755,4 +755,74 @@ TEST_F(MasterServiceSnapshotTest, EvictionChunksDoNotBlockMatches) {
     EXPECT_LT(max_wait, round / 4);
 }
 
+namespace {
+
+// The HA checkpoint types as they were before the snapshot tree.
+struct BaseWeightMetadataSnapshot {
+    uint32_t schema_version{1};
+    std::vector<WeightRevisionMetadata> metadata;
+    std::vector<WeightRevisionLease> leases;
+    std::vector<WeightResidencyOperation> operations;
+    uint64_t next_lease_id{1};
+    uint64_t next_operation_id{1};
+};
+YLT_REFL(BaseWeightMetadataSnapshot, schema_version, metadata, leases,
+         operations, next_lease_id, next_operation_id);
+
+struct BaseStandbySnapshot {
+    uint64_t oplog_sequence_id{0};
+    std::vector<StandbySegmentInfo> segments;
+    std::vector<StandbyObjectEntry> objects;
+    struct_pack::compatible<BaseWeightMetadataSnapshot, 1> weight_metadata;
+};
+YLT_REFL(BaseStandbySnapshot, oplog_sequence_id, segments, objects,
+         weight_metadata);
+
+}  // namespace
+
+// Checkpoints stay readable by a master without the snapshot tree (the
+// field is skipped), and its checkpoints by this one. The bytes are not
+// identical: a compatible field adds struct_pack metadata even when empty.
+TEST(SnapshotCheckpointCompatTest, CheckpointsReadAcrossVersions) {
+    WeightMetadataSnapshot weights;
+    weights.next_lease_id = 7;
+    weights.next_operation_id = 9;
+    BaseWeightMetadataSnapshot base_weights;
+    base_weights.next_lease_id = 7;
+    base_weights.next_operation_id = 9;
+
+    const auto bytes = struct_pack::serialize<std::string>(weights);
+    const auto base_bytes = struct_pack::serialize<std::string>(base_weights);
+    auto as_base = struct_pack::deserialize<BaseWeightMetadataSnapshot>(bytes);
+    ASSERT_TRUE(as_base.has_value());
+    EXPECT_EQ(as_base->next_operation_id, 9u);
+    auto as_new = struct_pack::deserialize<WeightMetadataSnapshot>(base_bytes);
+    ASSERT_TRUE(as_new.has_value());
+    EXPECT_EQ(*as_new, weights);
+    weights.snapshot_table = SnapshotTableImage{.lru = {"x"}};
+    as_base = struct_pack::deserialize<BaseWeightMetadataSnapshot>(
+        struct_pack::serialize<std::string>(weights));
+    ASSERT_TRUE(as_base.has_value());
+    EXPECT_EQ(as_base->next_operation_id, 9u);
+    weights.snapshot_table = {};
+
+    StandbySnapshot standby;
+    standby.oplog_sequence_id = 5;
+    standby.weight_metadata = weights;
+    BaseStandbySnapshot base_standby;
+    base_standby.oplog_sequence_id = 5;
+    base_standby.weight_metadata = base_weights;
+    const auto standby_bytes = struct_pack::serialize<std::string>(standby);
+    const auto base_standby_bytes =
+        struct_pack::serialize<std::string>(base_standby);
+    auto standby_as_base =
+        struct_pack::deserialize<BaseStandbySnapshot>(standby_bytes);
+    ASSERT_TRUE(standby_as_base.has_value());
+    EXPECT_EQ(standby_as_base->weight_metadata.value().next_lease_id, 7u);
+    auto standby_as_new =
+        struct_pack::deserialize<StandbySnapshot>(base_standby_bytes);
+    ASSERT_TRUE(standby_as_new.has_value());
+    EXPECT_EQ(standby_as_new->weight_metadata.value(), weights);
+}
+
 }  // namespace mooncake::test
