@@ -93,7 +93,8 @@ void MasterService::UnrefSnapshotObjectsLocked(
     std::shared_lock<std::shared_mutex> state_lock(master_state_mutex_);
     for (size_t i = 0; i < count; ++i) {
         MetadataAccessorRW accessor(this, ObjectIdentity{tenant_id, keys[i]});
-        if (accessor.IsPublished() && --accessor.Get().snapshot_refs == 0) {
+        if (accessor.IsPublished() && accessor.Get().snapshot_refs > 0 &&
+            --accessor.Get().snapshot_refs == 0) {
             snapshot_referenced_bytes_ -= accessor.Get().TotalLength();
         }
     }
@@ -102,9 +103,10 @@ void MasterService::UnrefSnapshotObjectsLocked(
 uint64_t MasterService::ApplySnapshotEffectsLocked(
     const SnapshotTable::Effects& effects,
     const std::unordered_set<std::string>& lost) {
-    const uint64_t freed = ReleaseSnapshotRefs(effects.released, lost, false);
+    // Nodes before their objects, as eviction does: a standby never keeps a
+    // node whose objects are gone.
     PersistSnapshotNodesLocked(effects.changed);
-    return freed;
+    return ReleaseSnapshotRefs(effects.released, lost, false);
 }
 
 uint64_t MasterService::ReleaseSnapshotRefs(
