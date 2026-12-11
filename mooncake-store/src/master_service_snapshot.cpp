@@ -487,10 +487,9 @@ uint64_t MasterService::SnapshotLruEvict(bool allocation_pressure,
                                 referenced + snapshot_pending_bytes_ - target);
     }
     if (allocation_pressure) {
-        wanted =
-            std::max(wanted, std::max(eviction_ratio_ * capacity, 1.0) -
-                                 static_cast<double>(object_released_bytes) -
-                                 released);
+        wanted = std::max(
+            wanted, std::max(eviction_ratio_ * capacity, 1.0) -
+                        static_cast<double>(object_released_bytes) - released);
     }
     wanted = std::min(wanted, referenced);
 

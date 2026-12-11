@@ -104,17 +104,16 @@ class MasterServiceSnapshotHATest : public MasterServiceTest {
     std::unique_ptr<MasterService> MakePrimary(
         const std::string& cluster_id, double eviction_ratio = 1e-9,
         double high_watermark = DEFAULT_EVICTION_HIGH_WATERMARK_RATIO) {
-        auto service =
-            std::make_unique<MasterService>(MasterServiceConfig::builder()
-                                                .set_default_kv_lease_ttl(0)
-                                                .set_eviction_ratio(eviction_ratio)
-                                                .set_eviction_high_watermark_ratio(
-                                                    high_watermark)
-                                                .set_enable_ha(true)
-                                                .set_enable_oplog(true)
-                                                .set_cluster_id(cluster_id)
-                                                .set_client_live_ttl_sec(3600)
-                                                .build());
+        auto service = std::make_unique<MasterService>(
+            MasterServiceConfig::builder()
+                .set_default_kv_lease_ttl(0)
+                .set_eviction_ratio(eviction_ratio)
+                .set_eviction_high_watermark_ratio(high_watermark)
+                .set_enable_ha(true)
+                .set_enable_oplog(true)
+                .set_cluster_id(cluster_id)
+                .set_client_live_ttl_sec(3600)
+                .build());
         EXPECT_EQ(ErrorCode::OK, MasterServiceTestPeer(*service)
                                      .SetBatchOpLogBackendForTesting(backend_));
         client_id_ = PrepareSimpleSegment(*service, kSegment).client_id;

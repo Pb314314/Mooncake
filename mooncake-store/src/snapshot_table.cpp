@@ -36,7 +36,7 @@ uint64_t MaxResumePosition(uint64_t num_tokens, uint64_t hashed_tokens,
 }
 
 // The position `id` names: node `node_id` itself or one of its aliases.
-uint64_t PositionOf(const std::string& id, const std::string& node_id,
+uint64_t IdPosition(const std::string& id, const std::string& node_id,
                     const SnapshotTable::Node& node, uint64_t g) {
     if (node.position == 0 || id == node_id) return node.position;
     auto it = std::find(node.aliases.begin(), node.aliases.end(), id);
@@ -544,7 +544,7 @@ uint64_t SnapshotTable::ResolveHint(const std::string& anchor,
         }
         if (usable) {
             const uint64_t position =
-                PositionOf(*cur, *node_id, *node, spec.granularity);
+                IdPosition(*cur, *node_id, *node, spec.granularity);
             if (position == 0) break;
             if (position <= top) {
                 // A parent named by an alias links to its node, which may
@@ -553,8 +553,9 @@ uint64_t SnapshotTable::ResolveHint(const std::string& anchor,
                 const uint64_t block = position / spec.hash_block_size;
                 if (block <= offset) break;
                 own_id.assign(spec.ns).push_back('/');
-                AppendHex(own_id, hashes.substr((block - 1 - offset) * hash_size,
-                                                hash_size));
+                AppendHex(
+                    own_id,
+                    hashes.substr((block - 1 - offset) * hash_size, hash_size));
                 if (*cur != own_id) break;
                 response->hint_used = steps == 0 ? "resolved" : "walked";
                 response->snapshot_id = *cur;

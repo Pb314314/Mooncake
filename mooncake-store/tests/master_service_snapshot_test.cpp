@@ -233,9 +233,9 @@ TEST_F(MasterServiceSnapshotTest, CommitParentIsTheTenantsOwn) {
     for (const auto* tenant : {&TenantId::Default(), &other}) {
         quotas.tenant_quotas.emplace(tenant->value(), 1ULL << 30);
     }
-    tenant_policy_ = std::filesystem::temp_directory_path() /
-                     ("mooncake_snapshot_test_" + std::to_string(::getpid()) +
-                      ".yaml");
+    tenant_policy_ =
+        std::filesystem::temp_directory_path() /
+        ("mooncake_snapshot_test_" + std::to_string(::getpid()) + ".yaml");
     std::ofstream(tenant_policy_) << FormatTenantQuotaPolicyYaml(quotas);
     auto service = MakeService();
     ASSERT_TRUE(Put(*service, "a"));
@@ -475,7 +475,8 @@ TEST_F(MasterServiceSnapshotTest, UnremovableReleasesAreNotEvictedAgain) {
     for (int i = 0; i < kNodes; ++i) {
         const std::string key = "eng@" + std::to_string(i);
         ASSERT_TRUE(Put(*service, key));  // pending: kept from eviction
-        ASSERT_TRUE(service->ExistKey(key, TenantId::Default()).value_or(false));
+        ASSERT_TRUE(
+            service->ExistKey(key, TenantId::Default()).value_or(false));
     }
     for (int i = 0; i < kNodes; ++i) {
         ASSERT_TRUE(Commit(*service, "t/n" + std::to_string(i), "",
@@ -554,10 +555,11 @@ TEST_F(MasterServiceSnapshotTest, RegisterIsIdempotentAndRejectsConflicts) {
     EXPECT_EQ(service->SnapshotRegister(Spec("m", "st3", 24, "state")).error(),
               ErrorCode::INVALID_PARAMS);  // not a multiple of the block
     // The stored spec must fit one OpLog entry.
-    EXPECT_EQ(service->SnapshotRegister(Spec("m", std::string(5000, 'n'), 32,
-                                             "state"))
-                  .error(),
-              ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(
+        service
+            ->SnapshotRegister(Spec("m", std::string(5000, 'n'), 32, "state"))
+            .error(),
+        ErrorCode::INVALID_PARAMS);
     auto long_prefix = Spec("m", "st", 32, "state");
     long_prefix.key_prefixes = {std::string(5000, 'p')};
     EXPECT_EQ(service->SnapshotRegister(long_prefix).error(),
@@ -683,9 +685,8 @@ TEST_F(MasterServiceSnapshotTest, KvPrefixLeafFreesItsStateLessParent) {
     ASSERT_TRUE(Commit(*service, "t/n0", "", {"k0"}, {"s0"}, 16));
     ASSERT_TRUE(Commit(*service, "kv/" + H(1), "t/n0", {"k1"}, {}, 32));
     Evict(*service);  // n0 is interior: only its state goes
-    EXPECT_EQ(Nodes(*service),
-              (std::map<std::string, bool>{{"t/n0", false},
-                                           {"kv/" + H(1), true}}));
+    EXPECT_EQ(Nodes(*service), (std::map<std::string, bool>{
+                                   {"t/n0", false}, {"kv/" + H(1), true}}));
     Evict(*service);
     EXPECT_TRUE(Nodes(*service).empty());
     for (const char* key : {"k0", "k1"}) {

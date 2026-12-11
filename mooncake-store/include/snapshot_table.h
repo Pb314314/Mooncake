@@ -259,7 +259,7 @@ class SnapshotTable {
     void EraseTombstone(const std::string& id);
 
     std::unordered_map<std::string, Node> nodes_;
-    std::list<std::string> lru_;  // front: most recently used
+    std::list<std::string> lru_;                 // front: most recently used
     std::map<uint64_t, std::string> kv_leaves_;  // by last_used
     uint64_t clock_{0};
     // alias -> live nodes listing it, in insertion order.

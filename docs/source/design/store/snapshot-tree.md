@@ -53,9 +53,9 @@ snapshot_register(model_key, namespace, granularity, hash_block_size,
 Idempotent; `key_prefixes` accumulate (at most 64). Returns 0,
 `SNAPSHOT_REGISTRY_CONFLICT` if the namespace exists with another granularity,
 lookahead, resume mode or hash identity, or if the model key has another hash
-identity, or `INVALID_PARAMS` (empty names, a namespace containing `/`, `granularity` not a multiple of
-`hash_block_size`, unknown `resume`, a name, hash field or key prefix over
-4096 bytes, more than 4096 namespaces).
+identity, or `INVALID_PARAMS` (empty names, a namespace containing `/`,
+`granularity` not a multiple of `hash_block_size`, unknown `resume`, a name,
+hash field or key prefix over 4096 bytes, more than 4096 namespaces).
 
 ```python
 snapshot_commit_batch(commits: list[dict]) -> list[int]
