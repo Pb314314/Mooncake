@@ -527,6 +527,14 @@ TEST_F(MasterServiceSnapshotTest, PendingPutsSurviveObjectEvictionUntilCommit) {
     ASSERT_TRUE(Put(*service, "other"));
     EXPECT_TRUE(WaitFor([&] { return !Exists(*service, "other"); }));
 
+    // A failed commit leaves its keys pending for the retry.
+    auto with_missing = keys;
+    with_missing.push_back("eng@missing");
+    EXPECT_EQ(Commit(*service, "t/n", "", with_missing).error(),
+              ErrorCode::OBJECT_NOT_FOUND);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    for (const auto& key : keys) EXPECT_TRUE(Exists(*service, key)) << key;
+
     // Committed, the snapshot LRU reclaims the space.
     ASSERT_TRUE(Commit(*service, "t/n", "", keys));
     EXPECT_TRUE(WaitFor([&] { return Nodes(*service).empty(); }));

@@ -80,10 +80,17 @@ bool MasterService::AcquireSnapshotRefsLocked(
         if (metadata.snapshot_refs++ == 0) {
             snapshot_referenced_bytes_ += metadata.TotalLength();
         }
-        ClearSnapshotPending(metadata);
-        ClearSnapshotReleased(metadata);
     }
-    if (taken == keys.size()) return true;
+    if (taken == keys.size()) {
+        // Only now: a failed commit leaves its keys pending (or released),
+        // so a retry still finds them.
+        for (const auto& key : keys) {
+            MetadataAccessorRW accessor(this, ObjectIdentity{tenant_id, key});
+            ClearSnapshotPending(accessor.Get());
+            ClearSnapshotReleased(accessor.Get());
+        }
+        return true;
+    }
     state_lock.unlock();
     UnrefSnapshotObjectsLocked(tenant_id, keys, taken);
     return false;
