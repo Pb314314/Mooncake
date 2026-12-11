@@ -944,6 +944,9 @@ void MasterAdminServer::HandleSnapshotMatch(
     std::transform(request.none_hash.begin(), request.none_hash.end(),
                    request.none_hash.begin(),
                    [](unsigned char c) { return std::tolower(c); });
+    // Routers only: a lease is for the engine about to load the hit, which
+    // matches over RPC.
+    request.touch = false;
     WithActiveService(resp, [&](auto service) {
         auto result = service->SnapshotMatch(request);
         if (!result) {

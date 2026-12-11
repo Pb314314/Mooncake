@@ -89,7 +89,7 @@ struct SnapshotMatchRequest {
     // Tokens an earlier match of the session returned (0: none). Its node
     // id comes from this request's hashes, so an edited prompt misses it.
     uint64_t hint_position{0};
-    // Mark the hit recently used (engines; routers leave it off).
+    // Lease the hit for the load (engines; ignored by POST /snapshot/match).
     bool touch{false};
 };
 YLT_REFL(SnapshotMatchRequest, model_key, hash_algo, hash_block_size, none_hash,

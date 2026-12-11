@@ -1698,6 +1698,94 @@ TEST_F(MasterAdminServerTest, BatchQueryKeysReturnsLocalDiskReplicaInfo) {
     admin.Stop();
 }
 
+// POST /snapshot/match serves routers: it never leases the hit, even when
+// the body asks to, so the hit stays the LRU victim.
+TEST(MasterAdminSnapshotMatchTest, HttpMatchDoesNotLease) {
+    constexpr uint64_t kBlock = 1024 * 1024;
+    const std::string none_hash(64, '0');
+    WrappedMasterServiceConfig config;
+    config.default_kv_lease_ttl = 60000;
+    config.enable_metric_reporting = false;
+    config.client_active_ttl_sec = 3600;
+    config.eviction_high_watermark_ratio = 0.5;
+    config.eviction_ratio = 0.05;
+    auto service = std::make_shared<WrappedMasterService>(config);
+    Segment segment;
+    segment.id = generate_uuid();
+    segment.name = "snapshot_http_segment";
+    segment.base = 0x300000000;
+    segment.size = 16 * kBlock;
+    const UUID client_id = generate_uuid();
+    ASSERT_TRUE(service->MountSegment(segment, client_id));
+    auto put = [&](const std::string& key) {
+        ReplicateConfig cfg;
+        cfg.replica_num = 1;
+        return service->PutStart(client_id, key, kBlock, cfg).has_value() &&
+               service
+                   ->PutEnd(client_id, ObjectMeta{key, std::nullopt},
+                            ReplicaType::MEMORY)
+                   .has_value();
+    };
+    ASSERT_TRUE(service->SnapshotRegister({.model_key = "m",
+                                           .ns = "st",
+                                           .granularity = 32,
+                                           .hash_block_size = 16,
+                                           .hash_algo = "sha256_cbor",
+                                           .none_hash = none_hash,
+                                           .resume = "state",
+                                           .key_prefixes = {"eng@"}}));
+    ASSERT_TRUE(put("a") && put("sa"));
+    // Block hashes 0 and 1: 31 bytes 0xaa, then the index.
+    std::string hashes, hashes_hex;
+    for (int i = 0; i < 2; ++i) {
+        hashes += std::string(31, '\xaa') + static_cast<char>(i);
+        hashes_hex += std::string(62, 'a') + "0" + std::to_string(i);
+    }
+    const std::string id = "st/" + hashes_hex.substr(64);
+    auto committed = service->SnapshotCommitBatch(
+        {{.id = id, .keys = {"a"}, .state_keys = {"sa"}, .position = 32}});
+    ASSERT_TRUE(committed.has_value());
+    ASSERT_EQ(committed->front(), ErrorCode::OK);
+
+    const int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    admin.SetServiceDelegate(service);
+    admin.SetServiceAvailable(true);
+    coro_http::coro_http_client client;
+    auto result = client.post(
+        "http://127.0.0.1:" + std::to_string(port) + "/snapshot/match",
+        "{\"model_key\":\"m\",\"hash_algo\":\"sha256_cbor\","
+        "\"hash_block_size\":16,\"none_hash\":\"" +
+            none_hash + "\",\"block_hashes\":\"" + hashes_hex +
+            "\",\"num_tokens\":65,\"touch\":true}",
+        coro_http::req_content_type::json);
+    ASSERT_EQ(result.status, 200) << result.resp_body;
+    EXPECT_NE(std::string(result.resp_body).find("\"m_tokens\":32"),
+              std::string::npos)
+        << result.resp_body;
+
+    // Uncommitted puts past the watermark: only the snapshot LRU can free.
+    for (int i = 0; i < 7; ++i) ASSERT_TRUE(put("eng@" + std::to_string(i)));
+    auto matched = [&] {
+        return service
+            ->SnapshotMatch({.model_key = "m",
+                             .hash_algo = "sha256_cbor",
+                             .hash_block_size = 16,
+                             .none_hash = none_hash,
+                             .block_hashes = hashes,
+                             .num_tokens = 65})
+            .value()
+            .m_tokens;
+    };
+    for (int i = 0; i < 500 && matched() > 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(matched(), 0u);
+    admin.Stop();
+}
+
 }  // namespace test
 }  // namespace mooncake
 
