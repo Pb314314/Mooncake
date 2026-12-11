@@ -144,11 +144,6 @@ class MasterClient {
     [[nodiscard]] tl::expected<bool, ErrorCode> ProbeKey(
         const std::string& object_key);
 
-    /**
-     * @brief Checks if multiple objects exist
-     * @param object_keys Vector of keys to query
-     * @return Vector containing existence status for each key
-     */
     [[nodiscard]] tl::expected<std::vector<ErrorCode>, ErrorCode>
     SnapshotCommitBatch(const std::vector<SnapshotCommitRequest>& requests);
     [[nodiscard]] tl::expected<bool, ErrorCode> SnapshotRegister(
@@ -156,6 +151,11 @@ class MasterClient {
     [[nodiscard]] tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotMatch(
         const SnapshotMatchRequest& request);
 
+    /**
+     * @brief Checks if multiple objects exist
+     * @param object_keys Vector of keys to query
+     * @return Vector containing existence status for each key
+     */
     [[nodiscard]] std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
         const std::vector<std::string>& object_keys);
 

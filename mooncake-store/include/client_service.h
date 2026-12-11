@@ -540,11 +540,6 @@ class Client {
      */
     tl::expected<bool, ErrorCode> ProbeKey(const std::string& key);
 
-    /**
-     * @brief Checks if multiple objects exist
-     * @param keys Vector of keys to check
-     * @return Vector of existence results for each key
-     */
     tl::expected<std::vector<ErrorCode>, ErrorCode> SnapshotCommitBatch(
         const std::vector<SnapshotCommitRequest>& requests) {
         return master_client_.SnapshotCommitBatch(requests);
@@ -558,6 +553,11 @@ class Client {
         return master_client_.SnapshotMatch(request);
     }
 
+    /**
+     * @brief Checks if multiple objects exist
+     * @param keys Vector of keys to check
+     * @return Vector of existence results for each key
+     */
     std::vector<tl::expected<bool, ErrorCode>> BatchIsExist(
         const std::vector<std::string>& keys);
 
