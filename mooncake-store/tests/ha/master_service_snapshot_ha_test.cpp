@@ -120,7 +120,7 @@ class MasterServiceSnapshotHATest : public MasterServiceTest {
         return service;
     }
 
-    // root (32) -> mid (64) -> leaf (96), mid -> sib; mid lost its state.
+    // root (32) -> mid (64) -> leaf (96), root -> sib; mid lost its state.
     void Populate(MasterService& service) {
         ASSERT_TRUE(service.SnapshotRegister({.model_key = "m",
                                               .ns = "st",
@@ -151,8 +151,8 @@ class MasterServiceSnapshotHATest : public MasterServiceTest {
         commit("st/" + H(1), "", "a", "s0", 32);
         commit("st/" + H(3), "st/" + H(1), "b", "s1", 64);
         commit("st/" + H(5), "st/" + H(3), "c", "s2", 96);
-        commit("st/sib", "st/" + H(3), "d", "s3", 0);
-        commit("st/" + H(1), "", "a", "s0", 32);  // touch: mid is the oldest
+        // A commit touches its chain: mid is the oldest after this one.
+        commit("st/sib", "st/" + H(1), "d", "s3", 0);
         MasterServiceTestPeer::SnapshotLruEvict(service, true, 0);
     }
 
@@ -313,10 +313,11 @@ TEST_F(MasterServiceSnapshotHATest, FailoverDropsNodesWithMissingObjects) {
     // The standby misses mid's KV (its PUT_END never became durable).
     ASSERT_TRUE(standby->Remove("default", "b"));
     auto promoted = Promote(std::move(standby));
-    // mid goes with its subtree; root keeps its state.
+    // mid goes with its subtree; root and its other child keep their state.
     const auto nodes = ById(promoted->ExportSnapshotTable());
-    ASSERT_EQ(nodes.size(), 1u);
+    ASSERT_EQ(nodes.size(), 2u);
     EXPECT_TRUE(nodes.at("st/" + H(1)).has_state);
+    EXPECT_TRUE(nodes.at("st/sib").has_state);
     EXPECT_EQ(promoted->Remove("a", TenantId::Default(), true).error(),
               ErrorCode::OBJECT_HAS_LEASE);
     // Objects of dropped nodes are ordinary objects again.

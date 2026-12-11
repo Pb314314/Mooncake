@@ -10,6 +10,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 import pytest
 
@@ -182,3 +183,100 @@ def test_http_match_is_the_rpc_answer(snapshot_store):
     )
     status, body = post(dict(meta, model_key="x"))
     assert (status, body["error"]) == (404, -1801)
+
+
+# Copy of vLLM's rust/src/engine-core-client/src/tests/prompt_block_hash_vectors.json
+# (snapshot_ids from vllm.v1.core.prefix_snapshot.snapshot_candidates).
+VECTORS = Path(__file__).with_name("prompt_block_hash_vectors.json")
+
+
+def test_shared_vectors(snapshot_store):
+    """The master finds vLLM's snapshot ids and stops at vLLM's top."""
+    store, _ = snapshot_store
+    vectors = json.loads(VECTORS.read_text(encoding="utf-8"))
+    vllm_ns = vectors["snapshot_namespace"] + "/"
+    for i, case in enumerate(vectors["cases"]):
+        hashes = [bytes.fromhex(h) for h in case["block_hashes"]]
+        num_tokens = len(case["prompt_token_ids"])
+        block, g = case["block_size"], case["snapshot_granularity"]
+        identity = dict(
+            hash_algo=case["hash_algo"],
+            hash_block_size=block,
+            none_hash=bytes.fromhex(vectors["none_hashes"][case["hash_algo"]]),
+        )
+        for resume in ("state", "kv_prefix"):
+            # A namespace has one layout: one per case, the vectors' ids moved
+            # into it.
+            ns = f"vllm-test-{i}-{resume}"
+            prefix = f"{ns}@"
+            expected = {}
+            for m, vllm_id in case["snapshot_ids"]:
+                assert vllm_id.startswith(vllm_ns)
+                expected[m] = ns + "/" + vllm_id.removeprefix(vllm_ns)
+            # Also every covered position past top, which a match must not hit.
+            ids = {
+                m: expected.get(m, f"{ns}/{hashes[m // block - 1].hex()}")
+                for m in range(g, len(hashes) * block // g * g + 1, g)
+            }
+            assert (
+                register(
+                    store,
+                    model_key=ns,
+                    namespace=ns,
+                    granularity=g,
+                    lookahead=case["num_lookahead_tokens"],
+                    resume=resume,
+                    key_prefixes=[prefix],
+                    **identity,
+                )
+                == 0
+            ), case["name"]
+            commits, parent = [], ""
+            for m, node_id in ids.items():
+                keys = [f"{prefix}k{m}"]
+                state_keys = [f"{prefix}s{m}"] if resume == "state" else []
+                for key in keys + state_keys:
+                    assert store.put(key, b"x" * 64) == 0
+                commits.append(
+                    dict(
+                        id=node_id,
+                        parent=parent,
+                        keys=keys,
+                        state_keys=state_keys,
+                        position=m,
+                    )
+                )
+                parent = node_id
+            if resume == "kv_prefix" and commits:
+                # One node covering every position, as vLLM's connector commits.
+                deepest = commits[-1]
+                commits = [
+                    dict(
+                        deepest,
+                        parent="",
+                        keys=[k for c in commits for k in c["keys"]],
+                        aliases=[c["id"] for c in commits[:-1]],
+                    )
+                ]
+            assert store.snapshot_commit_batch(commits) == [0] * len(commits)
+
+            top = max(expected, default=0)
+            want = (top, expected.get(top, ""))
+            result = store.snapshot_match(ns, hashes, num_tokens, **identity)
+            assert (result["m_tokens"], result["snapshot_id"]) == want, (
+                case["name"],
+                resume,
+            )
+            for m in expected:
+                hinted = store.snapshot_match(
+                    ns, hashes, num_tokens, **identity, hint_position=m
+                )
+                assert (
+                    hinted["m_tokens"],
+                    hinted["snapshot_id"],
+                    hinted["hint_used"],
+                ) == (*want, "resolved" if m == top else "deeper"), (
+                    case["name"],
+                    resume,
+                    m,
+                )

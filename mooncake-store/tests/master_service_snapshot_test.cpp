@@ -5,6 +5,7 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -437,6 +438,58 @@ TEST_F(MasterServiceSnapshotTest, EngineMatchLeasesTheHitForTheLoad) {
     Evict(*service);  // lease expired
     EXPECT_TRUE(Nodes(*service).empty());
     ExpectInvariant(*service);
+}
+
+// The victim-order vector of vLLM's
+// test_shared_prefix_state_is_touched_by_every_session: a use (engine match,
+// commit) touches the node's whole chain, so a system prompt state that
+// sessions pass through outlives older sessions' snapshots.
+TEST_F(MasterServiceSnapshotTest, UseTouchesTheChain) {
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 16, "state")));
+    const std::string s = "st/" + H(1);
+    for (const char* key : {"eng@k", "eng@s"}) ASSERT_TRUE(Put(*service, key));
+    ASSERT_TRUE(Commit(*service, s, "", {"eng@k"}, {"eng@s"}, 32));
+    std::map<std::string, std::string> labels{{s, "s"}};
+    for (int turn = 1; turn <= 2; ++turn) {
+        for (const auto& [name, base] :
+             std::vector<std::pair<std::string, int>>{
+                 {"a", 100}, {"b", 200}, {"c", 300}}) {
+            // Block hashes 0, 1 (system prompt), then the session's own.
+            auto request = MatchRequest("m", 2, 16 * (turn + 2) + 1);
+            request.block_hashes += Packed(base, turn);
+            request.touch = true;
+            const std::string parent =
+                turn == 1 ? s : "st/" + H(base + turn - 2);
+            ASSERT_EQ(service->SnapshotMatch(request).snapshot_id, parent);
+            const std::string id = "st/" + H(base + turn - 1);
+            const std::string k = "eng@k" + id, st = "eng@s" + id;
+            ASSERT_TRUE(Put(*service, k));
+            ASSERT_TRUE(Put(*service, st));
+            ASSERT_TRUE(
+                Commit(*service, id, parent, {k}, {st}, 16 * (turn + 2)));
+            labels[id] = name + std::to_string(turn);
+        }
+    }
+    std::vector<std::string> order;
+    auto stateful = Nodes(*service);
+    while (!stateful.empty()) {
+        Evict(*service);
+        const auto now = Nodes(*service);
+        std::vector<std::string> step;
+        for (const auto& [id, has_state] : stateful) {
+            auto it = now.find(id);
+            if (has_state && (it == now.end() || !it->second)) {
+                step.push_back(labels[id]);
+            }
+        }
+        ASSERT_FALSE(step.empty());
+        std::sort(step.begin(), step.end());
+        order.insert(order.end(), step.begin(), step.end());
+        stateful = now;
+    }
+    EXPECT_EQ(order, (std::vector<std::string>{"a1", "a2", "b1", "b2", "s",
+                                               "c1", "c2"}));
 }
 
 TEST_F(MasterServiceSnapshotTest, PutFailureEvictsOneRoundNotTheTable) {

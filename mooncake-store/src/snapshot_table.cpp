@@ -25,8 +25,8 @@ bool SameHashIdentity(const SnapshotNamespaceSpec& a,
            a.hash_block_size == b.hash_block_size && a.none_hash == b.none_hash;
 }
 
-// vLLM's snapshot_matcher.max_snapshot_position: the last max(1, lookahead)
-// tokens are recomputed and only hashed tokens can match.
+// vLLM's vllm.v1.core.prefix_snapshot.snapshot_top: the last
+// max(1, lookahead) tokens are recomputed and only hashed tokens can match.
 uint64_t MaxResumePosition(uint64_t num_tokens, uint64_t hashed_tokens,
                            const SnapshotNamespaceSpec& spec) {
     const uint64_t tail = std::max<uint64_t>(1, spec.lookahead);
@@ -84,6 +84,15 @@ std::optional<SnapshotNodeRecord> SnapshotTable::RecordOf(
 }
 
 void SnapshotTable::Touch(const std::string& id) {
+    std::vector<const std::string*> chain;
+    for (auto it = nodes_.find(id); it != nodes_.end();
+         it = nodes_.find(it->second.parent)) {
+        chain.push_back(&it->first);
+    }
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) TouchOne(**it);
+}
+
+void SnapshotTable::TouchOne(const std::string& id) {
     auto it = nodes_.find(id);
     if (it == nodes_.end()) return;
     Node& node = it->second;
@@ -414,7 +423,7 @@ std::vector<std::string> SnapshotTable::Import(
             lru_.erase(node.lru_it);
         }
     }
-    for (const auto& id : image.lru) Touch(id);
+    for (const auto& id : image.lru) TouchOne(id);
     std::vector<std::string> leaves;
     for (const auto& [id, node] : nodes_) {
         if (!node.has_state && node.children.empty()) leaves.push_back(id);

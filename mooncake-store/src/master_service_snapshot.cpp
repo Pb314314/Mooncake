@@ -287,6 +287,7 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommitLocked(
             return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
         }
         snapshot_table_.AttachState(id, request.state_keys);
+        snapshot_table_.Touch(id);
         PersistSnapshotNodesLocked({id});
         return {};
     }
@@ -322,6 +323,7 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommitLocked(
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
     snapshot_table_.Insert(request, tenant);
+    snapshot_table_.Touch(id);
     PersistSnapshotNodesLocked({id});
     return {};
 }

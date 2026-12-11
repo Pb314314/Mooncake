@@ -184,6 +184,8 @@ class SnapshotTable {
     const Node* Resolve(const std::string& id,
                         const std::string** node_id = nullptr) const;
     std::optional<SnapshotNodeRecord> RecordOf(const std::string& id) const;
+    // Marks `id` and its ancestors recently used, `id` newest (vLLM's HBM
+    // snapshot cache does the same for a finished request's chain).
     void Touch(const std::string& id);
     // `request` keys are distinct and referenced; the parent exists.
     void Insert(const SnapshotCommitRequest& request, const TenantId& tenant);
@@ -205,7 +207,7 @@ class SnapshotTable {
     // Least recently used unleased node with state or kv_prefix leaf.
     const std::string* LruVictim(int64_t now_ms) const;
     // Leases `id`, a match's hit (so it has state or is kv_prefix), until
-    // `until_ms` and marks it recently used.
+    // `until_ms` and touches it.
     void Lease(const std::string& id, int64_t until_ms);
     size_t Size() const { return nodes_.size(); }
     size_t NodesWithState() const { return lru_.size(); }
@@ -251,6 +253,7 @@ class SnapshotTable {
                          std::string_view hashes, uint64_t offset, uint64_t top,
                          const Readable& readable,
                          SnapshotMatchResponse* response, bool* missed) const;
+    void TouchOne(const std::string& id);
     void FreeCascade(std::string id, Effects* effects);
     void FreeSubtree(const std::string& id, Effects* effects);
     void DropStateOnly(const std::string& id, Node& node, Effects* effects);

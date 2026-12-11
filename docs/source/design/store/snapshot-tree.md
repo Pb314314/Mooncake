@@ -38,6 +38,13 @@ feature: puts, eviction and removal take no snapshot path.
   memory pressure after ordinary object eviction. Freeing a node releases its
   references; the objects then go through normal eviction. A freed id leaves
   a tombstone `id -> parent` for hint walks.
+- **Recency.** A use touches the node and all its ancestors, the node newest:
+  an engine match (`touch=True`) its hit, a commit the committed node. A
+  shared prefix (e.g. a system prompt) is therefore refreshed by every request
+  that resumes deeper. vLLM's HBM snapshot cache uses the same rule for a
+  finished request's chain. A node that is not a victim candidate yet (a
+  `kv_prefix` node with children) keeps the time of its last touch and is
+  ordered by it when it becomes one.
 - **Pending objects.** An object put under a registered `key_prefixes` entry
   is kept from ordinary eviction until a commit references it, or for
   `--snapshot_pending_timeout_ms` after its PutEnd.
@@ -97,11 +104,14 @@ hint_used}`:
   `INVALID_PARAMS` (length not a multiple of the hash size, too many hashes).
 - `m_tokens`: the deepest resume point, 0 if none. It is at most
   `top = floor(min(num_tokens - max(1, lookahead), hashed tokens) / g) * g`,
-  so the engine always computes at least one token.
+  so the engine always computes at least one token (vLLM's
+  `vllm.v1.core.prefix_snapshot.snapshot_top`; the test
+  `test_shared_vectors` checks ids and top against vLLM's vectors).
 - `snapshot_id`, `namespace`: the hit.
 - `epoch`: changes when a master starts or is promoted.
-- `touch=True` (engines) touches the hit in the LRU and leases it for
-  `--default_kv_lease_ttl`, so eviction skips it while it is loaded.
+- `touch=True` (engines) touches the hit and its ancestors in the LRU and
+  leases the hit for `--default_kv_lease_ttl`, so eviction skips it while it
+  is loaded.
   `touch=False` (routers) is read-only. Both search under a shared lock;
   the lease takes the exclusive one, and searches again if the hit was
   evicted in between.
