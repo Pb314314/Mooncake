@@ -125,9 +125,11 @@ hint_used}`:
 - `touch=True` (engines) touches the hit and its ancestors in the LRU and
   leases the hit for `--default_kv_lease_ttl`, so eviction skips it while it
   is loaded.
-  `touch=False` (routers) is read-only. Both search under a shared lock;
-  the lease takes the exclusive one, and searches again if the hit was
-  evicted in between.
+  `touch=False` (routers) is read-only. Both search under a shared lock,
+  and an engine match leases its hit in that same hold, so LRU eviction
+  (exclusive) cannot take a hit before it is leased. The touch then takes
+  the exclusive lock, and searches again if the hit was freed in between
+  by a lost object, a clear or a restore.
 
 Search: `state` namespaces scan candidates from `top` down and stop at the
 first hit; `kv_prefix` namespaces binary search, since their positions are

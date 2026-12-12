@@ -327,6 +327,13 @@ class MasterServiceTestPeer {
         return {service.snapshot_table_.Size(),
                 service.snapshot_table_.NodesWithState()};
     }
+    // Caller holds SnapshotMutex: `id` (or the node of alias `id`) has
+    // state or is kv_prefix.
+    static bool SnapshotResumePoint(const MasterService& service,
+                                    const std::string& id) {
+        const auto* node = service.snapshot_table_.Resolve(id);
+        return node != nullptr && (node->kv_prefix || node->has_state);
+    }
     // An eviction chunk in its phases, as SnapshotLruEvict runs them. Caller
     // holds SnapshotMutex: evicts `id` and frees what that frees.
     static std::vector<std::pair<TenantId, std::string>> EvictSnapshotNode(

@@ -443,6 +443,66 @@ TEST_F(MasterServiceSnapshotTest, EngineMatchLeasesTheHitForTheLoad) {
     ExpectInvariant(*service);
 }
 
+// Engine matches race an eviction that takes every unleased node: a hit
+// returned is still a resume point afterwards (leased before any victim
+// could be chosen), in both kinds of namespace.
+TEST_F(MasterServiceSnapshotTest, EngineMatchHitIsNeverEvictedBeforeItsLease) {
+    auto service = MakeService(0.95, 1.0, 256 * kBlock, 600000);
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 16, "state")));
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "kv", 16, "kv_prefix")));
+    constexpr int kNodes = 2000;
+    int hits = 0, misses = 0;
+    for (int round = 0; round < 3; ++round) {
+        const int base = round * kNodes;
+        for (int i = base; i < base + kNodes; ++i) {
+            const std::string k = "k" + std::to_string(i), s = k + "s";
+            ASSERT_TRUE(Put(*service, k, 4096));
+            if (i % 2 == 0) {
+                ASSERT_TRUE(Put(*service, s, 4096));
+                ASSERT_TRUE(Commit(*service, "st/" + H(i), "", {k}, {s}, 16));
+            } else {
+                ASSERT_TRUE(Commit(*service, "kv/" + H(i), "", {k}, {}, 16));
+            }
+        }
+        std::atomic<int> next{base}, round_hits{0}, lost{0};
+        std::atomic<bool> done{false};
+        std::vector<std::thread> matchers;
+        for (int t = 0; t < 4; ++t) {
+            matchers.emplace_back([&] {
+                for (int i; (i = next++) < base + kNodes;) {
+                    auto request = MatchRequest("m", 1, 17);
+                    request.block_hashes = Packed(i, 1);
+                    request.touch = true;
+                    const auto response = service->SnapshotMatch(request);
+                    if (response.m_tokens == 0) continue;
+                    ++round_hits;
+                    std::shared_lock<std::shared_mutex> lock(
+                        MasterServiceTestPeer::SnapshotMutex(*service));
+                    lost += !MasterServiceTestPeer::SnapshotResumePoint(
+                        *service, response.snapshot_id);
+                }
+            });
+        }
+        std::thread evictor([&] {
+            while (!done) Evict(*service);
+        });
+        for (auto& matcher : matchers) matcher.join();
+        done = true;
+        evictor.join();
+        EXPECT_EQ(lost, 0) << "round " << round;
+        hits += round_hits;
+        misses += kNodes - round_hits;
+        // Only the leased hits are left.
+        std::shared_lock<std::shared_mutex> lock(
+            MasterServiceTestPeer::SnapshotMutex(*service));
+        EXPECT_LE(MasterServiceTestPeer::SnapshotTableSize(*service).first,
+                  static_cast<size_t>(hits));
+    }
+    EXPECT_GT(hits, 0);
+    EXPECT_GT(misses, 0);  // the eviction did race the matches
+    ExpectInvariant(*service);
+}
+
 // The victim-order vector of vLLM's
 // test_shared_prefix_state_is_touched_by_every_session: a use (engine match,
 // commit) touches the node's whole chain, so a system prompt state that

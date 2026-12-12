@@ -377,29 +377,40 @@ SnapshotMatchResponse MasterService::SnapshotMatch(
     auto readable = [this](const TenantId& tenant_id, const std::string& key) {
         return SnapshotObjectReadable(tenant_id, key);
     };
+    // Under snapshot_mutex_, shared or exclusive.
+    auto resume_point = [this](const std::string& id,
+                               const std::string** node_id) {
+        const auto* node = snapshot_table_.Resolve(id, node_id);
+        return node != nullptr && (node->kv_prefix || node->has_state);
+    };
     SnapshotMatchResponse response;
+    int64_t until_ms = 0;
+    const std::string* node_id = nullptr;
     {
         std::shared_lock<std::shared_mutex> lock(snapshot_mutex_);
         response = snapshot_table_.Match(request, readable);
-    }
-    if (request.touch && response.m_tokens > 0) {
         // Engine path: the hit is leased for the load like a key found by
-        // batch_is_exist; its ancestors' KV is pinned by refcounts. The
-        // search above ran under the shared lock, so engine matches run
-        // concurrently; a hit evicted since then is searched again here.
+        // batch_is_exist (its ancestors' KV is pinned by refcounts), in the
+        // same shared hold as the search. LRU eviction runs under the
+        // exclusive lock, so no victim is chosen between the two.
+        if (request.touch && response.m_tokens > 0 &&
+            resume_point(response.snapshot_id, &node_id)) {
+            until_ms = SteadyMs() + default_kv_lease_ttl_;
+            snapshot_table_.Lease(*node_id, until_ms);
+        }
+    }
+    if (until_ms > 0) {
+        // Touch reorders the LRU: exclusive. LRU eviction skips the leased
+        // hit; a lost object, a clear or a restore may have freed or
+        // replaced it since, so it is searched (and leased) again.
         std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
-        auto resume_point = [this](const std::string& id,
-                                   const std::string** node_id) {
-            const auto* node = snapshot_table_.Resolve(id, node_id);
-            return node != nullptr && (node->kv_prefix || node->has_state);
-        };
-        const std::string* node_id = nullptr;
         if (!resume_point(response.snapshot_id, &node_id)) {
             response = snapshot_table_.Match(request, readable);
         }
         if (response.m_tokens > 0 &&
             resume_point(response.snapshot_id, &node_id)) {
-            snapshot_table_.Lease(*node_id, SteadyMs() + default_kv_lease_ttl_);
+            snapshot_table_.Lease(*node_id, until_ms);
+            snapshot_table_.Touch(*node_id);
         }
     }
     timer.LogResponse("error=", response.error,

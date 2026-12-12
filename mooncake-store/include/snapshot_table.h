@@ -162,8 +162,9 @@ class SnapshotTable {
         // Restored by a promotion and not yet seen readable.
         mutable std::atomic<bool> restored{false};
         // steady_clock ms until which LRU eviction skips it (an engine's
-        // match leased it for the load). Not persisted.
-        int64_t lease_until_ms{0};
+        // match leased it for the load). Not persisted. Raised under the
+        // shared lock (see Lease), read under the exclusive one.
+        mutable std::atomic<int64_t> lease_until_ms{0};
     };
 
     // What a mutation did: object references to release, and the ids whose
@@ -211,8 +212,8 @@ class SnapshotTable {
     // Least recently used unleased node with state or kv_prefix leaf.
     const std::string* LruVictim(int64_t now_ms) const;
     // Leases `id`, a match's hit (so it has state or is kv_prefix), until
-    // `until_ms` and touches it.
-    void Lease(const std::string& id, int64_t until_ms);
+    // at least `until_ms`. Safe under the shared lock.
+    void Lease(const std::string& id, int64_t until_ms) const;
     size_t Size() const { return nodes_.size(); }
     size_t NodesWithState() const { return lru_.size(); }
     size_t Tombstones() const { return tombstones_.size(); }

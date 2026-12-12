@@ -110,13 +110,17 @@ void SnapshotTable::TouchOne(const std::string& id) {
 const std::string* SnapshotTable::LruVictim(int64_t now_ms) const {
     const std::string* victim = nullptr;
     for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) {
-        if (nodes_.at(*it).lease_until_ms <= now_ms) {
+        if (nodes_.at(*it).lease_until_ms.load(std::memory_order_acquire) <=
+            now_ms) {
             victim = &*it;
             break;
         }
     }
     for (const auto& [last_used, id] : kv_leaves_) {
-        if (nodes_.at(id).lease_until_ms > now_ms) continue;
+        if (nodes_.at(id).lease_until_ms.load(std::memory_order_acquire) >
+            now_ms) {
+            continue;
+        }
         if (victim == nullptr || last_used < nodes_.at(*victim).last_used) {
             return &id;
         }
@@ -125,10 +129,14 @@ const std::string* SnapshotTable::LruVictim(int64_t now_ms) const {
     return victim;
 }
 
-void SnapshotTable::Lease(const std::string& id, int64_t until_ms) {
-    Node& node = nodes_.at(id);
-    node.lease_until_ms = std::max(node.lease_until_ms, until_ms);
-    Touch(id);
+void SnapshotTable::Lease(const std::string& id, int64_t until_ms) const {
+    auto& lease = nodes_.at(id).lease_until_ms;
+    int64_t current = lease.load(std::memory_order_relaxed);
+    while (current < until_ms &&
+           !lease.compare_exchange_weak(current, until_ms,
+                                        std::memory_order_release,
+                                        std::memory_order_relaxed)) {
+    }
 }
 
 void SnapshotTable::Insert(const SnapshotCommitRequest& request,
