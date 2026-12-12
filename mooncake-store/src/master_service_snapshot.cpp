@@ -3,6 +3,7 @@
 #include <gflags/gflags.h>
 #include <glog/logging.h>
 
+#include <cmath>
 #include <thread>
 #include <ylt/struct_pack.hpp>
 
@@ -747,6 +748,9 @@ uint64_t MasterService::SnapshotLruEvict(bool allocation_pressure,
     size_t leaves = 0, interior = 0, victims = 0, batch = 1;
     bool freeing = false;
     while (freed < wanted || freeing) {
+        // The last chunk left nodes to free: their bytes are not counted
+        // yet, so this chunk only frees them.
+        const bool carried = freeing;
         SnapshotTable::Effects effects;
         size_t taken = 0;
         {
@@ -762,7 +766,7 @@ uint64_t MasterService::SnapshotLruEvict(bool allocation_pressure,
                 if (snapshot_table_.FreeSome(kSnapshotFreeStep, &effects)) {
                     continue;
                 }
-                if (freed >= wanted || taken >= batch) break;
+                if (freed >= wanted || taken >= batch || carried) break;
                 const std::string* victim = snapshot_table_.LruVictim(now_ms);
                 if (victim == nullptr) break;  // none, or all leased
                 const std::string id = *victim;
@@ -783,13 +787,15 @@ uint64_t MasterService::SnapshotLruEvict(bool allocation_pressure,
             snapshot_releasing_.clear();
             snapshot_release_void_.clear();
         }
-        if (taken == 0 && !freeing && effects.changed.empty()) break;
+        if (taken == 0 && !carried && !freeing && effects.changed.empty()) {
+            break;
+        }
         victims += taken;
         // Size the next chunk by the bytes a victim has released so far.
         const double rest = std::max(0.0, wanted - freed);
-        batch = freed > 0 ? std::clamp<size_t>(
-                                static_cast<size_t>(rest * victims / freed) + 1,
-                                1, size_t{1} << 16)
+        batch = freed > 0 ? std::clamp<size_t>(static_cast<size_t>(std::ceil(
+                                                   rest * victims / freed)),
+                                               1, size_t{1} << 16)
                           : std::min(batch * 2, size_t{1} << 16);
         if (freed < wanted || freeing) {
             std::this_thread::sleep_for(kSnapshotEvictYield);
