@@ -2,6 +2,7 @@
 // OpLog, a standby replays them, and a promoted master restores the table,
 // rebuilds refcounts and validates nodes against the objects it has.
 
+#include <gflags/gflags.h>
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -17,6 +18,8 @@
 #include "ha/standby_metadata_store.h"
 #include "master_service.h"
 #include "master_service_test_fixture.h"
+
+DECLARE_string(snapshot_state_touch);
 
 namespace mooncake::test {
 namespace {
@@ -100,6 +103,11 @@ class MasterServiceSnapshotHATest : public MasterServiceTest {
     static constexpr uint64_t kSmall = 4096;
     const std::string kSegment = "snap_ha_segment";
 
+    void TearDown() override {
+        FLAGS_snapshot_state_touch = "node";
+        MasterServiceTest::TearDown();
+    }
+
     // Eviction rounds under allocation pressure take one victim.
     std::unique_ptr<MasterService> MakePrimary(
         const std::string& cluster_id, double eviction_ratio = 1e-9,
@@ -121,6 +129,7 @@ class MasterServiceSnapshotHATest : public MasterServiceTest {
     }
 
     // root (32) -> mid (64) -> leaf (96), root -> sib; mid lost its state.
+    // The service must be built with --snapshot_state_touch=chain.
     void Populate(MasterService& service) {
         ASSERT_TRUE(service.SnapshotRegister({.model_key = "m",
                                               .ns = "st",
@@ -226,6 +235,7 @@ class MasterServiceSnapshotHATest : public MasterServiceTest {
 };
 
 TEST_F(MasterServiceSnapshotHATest, FailoverKeepsTableRefsAndRegistry) {
+    FLAGS_snapshot_state_touch = "chain";
     const std::string cluster = "snap_ha_replay";
     auto primary = MakePrimary(cluster);
     Populate(*primary);
@@ -306,6 +316,7 @@ TEST_F(MasterServiceSnapshotHATest, BatchCommitReplays) {
 }
 
 TEST_F(MasterServiceSnapshotHATest, FailoverDropsNodesWithMissingObjects) {
+    FLAGS_snapshot_state_touch = "chain";
     const std::string cluster = "snap_ha_missing";
     auto primary = MakePrimary(cluster);
     Populate(*primary);

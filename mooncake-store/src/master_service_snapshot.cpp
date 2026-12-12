@@ -23,7 +23,7 @@ DEFINE_uint64(snapshot_evict_hold_us, 500,
               "Snapshot LRU eviction and batch commits release the snapshot "
               "lock after about this long (at least one node), so matches "
               "wait at most that.");
-DEFINE_string(snapshot_state_touch, "chain",
+DEFINE_string(snapshot_state_touch, "node",
               "How a use (engine match, commit) refreshes the states on the "
               "used node's chain: chain (every state on the chain, the node "
               "newest; an engine match moves them under the exclusive "

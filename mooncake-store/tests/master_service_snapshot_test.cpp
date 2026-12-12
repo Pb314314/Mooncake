@@ -80,7 +80,7 @@ class MasterServiceSnapshotTest : public MasterServiceTest {
     void TearDown() override {
         FLAGS_snapshot_pending_timeout_ms = 10000;
         FLAGS_snapshot_evict_hold_us = 500;
-        FLAGS_snapshot_state_touch = "chain";
+        FLAGS_snapshot_state_touch = "node";
         if (!tenant_policy_.empty()) std::filesystem::remove(tenant_policy_);
         MasterServiceTest::TearDown();
     }
@@ -778,11 +778,15 @@ TEST_F(MasterServiceSnapshotTest, EngineMatchHitIsNeverEvictedBeforeItsLease) {
 // test_shared_prefix_state_is_touched_by_every_session: a use (engine match,
 // commit) touches the node's whole chain, so a system prompt state that
 // sessions pass through outlives older sessions' snapshots. Deferred touches
-// keep that order; with --snapshot_state_touch=node the system prompt state
-// is as old as its last own hit.
+// keep that order; with --snapshot_state_touch=node (the default) the system
+// prompt state is as old as its last own hit.
 TEST_F(MasterServiceSnapshotTest, UseTouchesTheChain) {
+    const std::string by_default =
+        gflags::GetCommandLineFlagInfoOrDie("snapshot_state_touch")
+            .default_value;
     for (const auto& [touch, expected] :
          std::vector<std::pair<std::string, std::vector<std::string>>>{
+             {by_default, {"s", "a1", "a2", "b1", "b2", "c1", "c2"}},
              {"chain", {"a1", "a2", "b1", "b2", "s", "c1", "c2"}},
              {"deferred", {"a1", "a2", "b1", "b2", "s", "c1", "c2"}},
              {"node", {"s", "a1", "a2", "b1", "b2", "c1", "c2"}}}) {
@@ -883,11 +887,12 @@ TEST_F(MasterServiceSnapshotTest, StateTouchDecidesTheEngineMatchLock) {
     }
 }
 
-// An engine match of a kv_prefix hit takes the shared lock only (it ends
-// while another thread holds the lock shared) and still orders the chain as
-// a whole-chain touch does; one with state above the hit takes the
-// exclusive lock to move that state.
+// With --snapshot_state_touch=chain, an engine match of a kv_prefix hit takes
+// the shared lock only (it ends while another thread holds the lock shared)
+// and still orders the chain as a whole-chain touch does; one with state
+// above the hit takes the exclusive lock to move that state.
 TEST_F(MasterServiceSnapshotTest, KvPrefixEngineMatchTakesTheSharedLockOnly) {
+    FLAGS_snapshot_state_touch = "chain";
     auto service = MakeService();
     ASSERT_TRUE(service->SnapshotRegister(Spec("m", "kv", 16, "kv_prefix")));
     for (const char* key : {"p", "a", "b", "s0", "ss", "c"}) {

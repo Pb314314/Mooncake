@@ -38,23 +38,23 @@ feature: puts, eviction and removal take no snapshot path.
   memory pressure after ordinary object eviction. Freeing a node releases its
   references; the objects then go through normal eviction. A freed id leaves
   a tombstone `id -> parent` for hint walks.
-- **Recency.** A use touches the node and all its ancestors, the node newest:
-  an engine match (`touch=True`) its hit, a commit the committed node. A
-  shared prefix (e.g. a system prompt) is therefore refreshed by every request
-  that resumes deeper. vLLM's HBM snapshot cache uses the same rule for a
-  finished request's chain. A node that is not a victim candidate yet (a
-  `kv_prefix` node with children) is ordered, once it becomes one, by the
-  last use of it or of any descendant. So a `kv_prefix` use moves only the
-  used node's clock, and a freed node passes its clock to its parent: the
-  same victims, in the same order, as touching the whole chain. States on
-  the chain are moved at the use. `--snapshot_state_touch` chooses how a
-  use (engine match and commit alike) treats the states on the chain:
-  `chain` (default, the rule above), `deferred` (the same victims and
-  order; an engine match takes the clocks in its shared hold and queues
-  the states, and the next mutation of the table applies the queue first)
-  or `node` (only the used node is touched: a state that later turns only
-  pass through ages from its own last use, so fork points kept hot only by
-  their descendants' uses are evicted earlier, and more conversations fit).
+- **Recency.** A use touches the used node: an engine match (`touch=True`)
+  its hit, a commit the committed node. A node that is not a victim
+  candidate yet (a `kv_prefix` node with children) is ordered, once it
+  becomes one, by the last use of it or of any descendant. So a `kv_prefix`
+  use moves only the used node's clock, and a freed node passes its clock
+  to its parent: the same victims, in the same order, as touching the whole
+  chain. `--snapshot_state_touch` chooses how a use (engine match and commit
+  alike) treats the states on the chain: `node` (default: only the used
+  node is touched; a state that later turns only pass through ages from its
+  own last use, so superseded states and fork points kept hot only by their
+  descendants' uses are evicted earlier, and more conversations fit),
+  `chain` (every state on the chain is moved at the use, the node newest,
+  so a shared prefix such as a system prompt is refreshed by every request
+  that resumes deeper; vLLM's HBM snapshot cache uses this rule for a
+  finished request's chain) or `deferred` (the same victims and order as
+  `chain`; an engine match takes the clocks in its shared hold and queues
+  the states, and the next mutation of the table applies the queue first).
 - **Pending objects.** An object put under a registered `key_prefixes` entry
   is kept from ordinary eviction until a commit references it, or for
   `--snapshot_pending_timeout_ms` after its PutEnd.
@@ -139,18 +139,19 @@ hint_used}`:
   `test_shared_vectors` checks ids and top against vLLM's vectors).
 - `snapshot_id`, `namespace`: the hit.
 - `epoch`: changes when a master starts or is promoted.
-- `touch=True` (engines) touches the hit and its ancestors in the LRU and
+- `touch=True` (engines) touches the hit in the LRU (see Recency) and
   leases the hit for `--default_kv_lease_ttl`, so eviction skips it while it
   is loaded.
   `touch=False` (routers) is read-only. Both search under a shared lock,
   and an engine match leases its hit in that same hold, so LRU eviction
-  (exclusive) cannot take a hit before it is leased. A `kv_prefix` hit with
-  no state above it is touched in that hold too: the match takes no
-  exclusive lock. With `--snapshot_state_touch=deferred` so is any hit
-  (while the queue, 4096 states, has room), and with `node` any
-  `kv_prefix` hit. Otherwise the touch takes the exclusive lock (it moves
-  states in the LRU list), and searches again if the hit was freed in
-  between by a lost object, a clear or a restore.
+  (exclusive) cannot take a hit before it is leased. With
+  `--snapshot_state_touch=node` (default) a `kv_prefix` hit is touched in
+  that hold too: the match takes no exclusive lock. With `chain` only a
+  `kv_prefix` hit with no state above it is, and with `deferred` any hit
+  (while the queue, 4096 states, has room). Otherwise the touch takes the
+  exclusive lock (it moves states in the LRU list: under `node` the hit's
+  own state), and searches again if the hit was freed in between by a lost
+  object, a clear or a restore.
 
 Search: `state` namespaces scan candidates from `top` down and stop at the
 first hit; `kv_prefix` namespaces binary search, since their positions are
@@ -228,7 +229,7 @@ One reader-writer lock guards the table of every namespace.
 | Path | Lock |
 |------|------|
 | router match (`touch=False`, HTTP) | shared |
-| engine match (`touch=True`) | shared for the search, the lease (an atomic raised to now + `--default_kv_lease_ttl`) and the touch of a `kv_prefix` hit with no state above it; moving states takes the exclusive lock, except with `deferred` (queued in the shared hold; exclusive only when the queue is full) |
+| engine match (`touch=True`) | shared for the search, the lease (an atomic raised to now + `--default_kv_lease_ttl`) and the touch of a `kv_prefix` hit. `node` (default): a `kv_prefix` hit is shared only; a `state` hit takes the exclusive lock to move its one state. `chain`: a `kv_prefix` hit is shared only if no state is above it; moving the chain's states takes the exclusive lock. `deferred`: shared only (queued in the shared hold; exclusive only when the queue is full) |
 | commit, commit batch | objects referenced before and released after the lock; exclusive only to insert and touch; a batch lets the lock go every `--snapshot_evict_hold_us` |
 | eviction | exclusive in chunks of `--snapshot_evict_hold_us`; object releases after each chunk |
 | register, clear, HA export and restore | exclusive |
@@ -248,7 +249,7 @@ loop can hold off commits and eviction.
 | `--snapshot_tombstone_cap` | 1000000 | freed ids kept for hint walks, oldest dropped first; 0 disables. Each holds its id twice plus its parent id; the first registration reserves this many hash buckets |
 | `--snapshot_evict_hold_us` | 500 | snapshot eviction and batch commits release the lock after about this long |
 | `--default_kv_lease_ttl` | 10000 (ms) | the store's read lease, also the lease of a `touch=True` hit |
-| `--snapshot_state_touch` | `chain` | how a use refreshes the states on its chain: `chain`, `deferred` (same order, engine matches off the exclusive lock) or `node` (the used node only); see Recency |
+| `--snapshot_state_touch` | `node` | how a use refreshes the states on its chain: `node` (the used node only), `chain` (every state on the chain) or `deferred` (the same order as `chain`, engine matches off the exclusive lock); see Recency |
 
 ## High availability
 
