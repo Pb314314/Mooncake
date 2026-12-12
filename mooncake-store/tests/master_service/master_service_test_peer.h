@@ -321,6 +321,12 @@ class MasterServiceTestPeer {
     static auto& SnapshotMutex(MasterService& service) {
         return service.snapshot_mutex_;
     }
+    // Caller holds SnapshotMutex: {nodes, `state` nodes with state}.
+    static std::pair<size_t, size_t> SnapshotTableSize(
+        const MasterService& service) {
+        return {service.snapshot_table_.Size(),
+                service.snapshot_table_.NodesWithState()};
+    }
     // An eviction chunk in its phases, as SnapshotLruEvict runs them. Caller
     // holds SnapshotMutex: evicts `id` and frees what that frees.
     static std::vector<std::pair<TenantId, std::string>> EvictSnapshotNode(
