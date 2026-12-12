@@ -182,8 +182,10 @@ class MasterServiceSnapshotTest : public MasterServiceTest {
 
     // Every node's parent and KV present, and its state if it has state.
     // No eviction round between the export and the probes: the eviction
-    // thread's would free nodes of the image and erase their objects.
+    // thread's would free nodes of the image and erase their objects. No
+    // commit in flight: no bytes pinned.
     static void ExpectInvariant(MasterService& service) {
+        EXPECT_EQ(MasterServiceTestPeer::SnapshotPinnedBytes(service), 0u);
         std::lock_guard<std::mutex> evict_lock(
             MasterServiceTestPeer::SnapshotEvictMutex(service));
         const auto image = service.ExportSnapshotTable();
@@ -235,6 +237,7 @@ class MasterServiceSnapshotTest : public MasterServiceTest {
         }
         EXPECT_EQ(MasterServiceTestPeer::SnapshotBytes(service)[0],
                   keys.size() * kBlock);
+        EXPECT_EQ(MasterServiceTestPeer::SnapshotPinnedBytes(service), 0u);
     }
 
     template <typename Pred>
@@ -586,8 +589,13 @@ TEST_F(MasterServiceSnapshotTest, CommitThrowLeavesNoPinOrReference) {
         // settles. n0 pins k0 again, which it holds: a settle run twice
         // would drop the table's reference.
         int calls = 0;
+        uint64_t pinned_before_n3 = 0;
         MasterServiceTestPeer::SetSnapshotCommitFaultHook(*service, [&] {
-            if (++calls == fail_at) throw Fault{};
+            if (++calls == 10) {
+                pinned_before_n3 =
+                    MasterServiceTestPeer::SnapshotPinnedBytes(*service);
+            }
+            if (calls == fail_at) throw Fault{};
         });
         bool threw = false;
         try {
@@ -608,6 +616,8 @@ TEST_F(MasterServiceSnapshotTest, CommitThrowLeavesNoPinOrReference) {
             threw = true;
         }
         MasterServiceTestPeer::SetSnapshotCommitFaultHook(*service, nullptr);
+        // The table took n2's and n0's pins: only n3's (k3, s3) are left.
+        if (fail_at >= 10) EXPECT_EQ(pinned_before_n3, 2 * kBlock);
         EXPECT_EQ(MasterServiceTestPeer::SnapshotPinsInFlight(*service), 0u);
         // Each object is referenced once per record naming it.
         std::map<std::string, int64_t> named;
@@ -627,6 +637,7 @@ TEST_F(MasterServiceSnapshotTest, CommitThrowLeavesNoPinOrReference) {
         }
         EXPECT_EQ(MasterServiceTestPeer::SnapshotBytes(*service)[0],
                   referenced);
+        EXPECT_EQ(MasterServiceTestPeer::SnapshotPinnedBytes(*service), 0u);
         // Erasing the batch's objects marks no pin of the finished batch.
         ASSERT_TRUE(service->UnmountSegment(lost.segment_id, lost.client_id));
         Erase(*service, std::vector<std::string>(keys.begin() + 4, keys.end()));
@@ -723,6 +734,42 @@ TEST_F(MasterServiceSnapshotTest, PinnedCommitAfterRestore) {
     while (!Nodes(*service).empty()) Evict(*service);
     ExpectReferenced(*service, {});
     EXPECT_FALSE(Exists(*service, "c"));
+}
+
+// Objects only commits in flight reference are not the table's to free: a
+// round under pressure wants none of them, so it does not wait for the
+// snapshot lock to find no victim.
+TEST_F(MasterServiceSnapshotTest, EvictionDoesNotWantObjectsOnlyPinned) {
+    auto service = MakeService();
+    for (const char* key : {"k", "s"}) ASSERT_TRUE(Put(*service, key));
+    EXPECT_EQ(
+        CommitAround(
+            *service,
+            {{.id = "t/n", .keys = {"k"}, .state_keys = {"s"}},
+             {.id = "t/m", .keys = {"k"}}},
+            [&] {
+                // Each object counted once, by its first pin.
+                EXPECT_EQ(MasterServiceTestPeer::SnapshotBytes(*service)[0],
+                          2 * kBlock);
+                EXPECT_EQ(MasterServiceTestPeer::SnapshotPinnedBytes(*service),
+                          2 * kBlock);
+                std::unique_lock<std::shared_mutex> lock(
+                    MasterServiceTestPeer::SnapshotMutex(*service));
+                auto round = std::async(std::launch::async, [&] {
+                    return MasterServiceTestPeer::SnapshotLruEvict(*service,
+                                                                   true, 0);
+                });
+                const bool done = round.wait_for(std::chrono::seconds(5)) ==
+                                  std::future_status::ready;
+                lock.unlock();
+                EXPECT_TRUE(done);
+                EXPECT_EQ(round.get(), 0u);
+            }),
+        std::vector<ErrorCode>(2, ErrorCode::OK));
+    ExpectReferenced(*service, {"k", "s"});
+    // Now the table's: wanted.
+    EXPECT_GT(MasterServiceTestPeer::SnapshotLruEvict(*service, true, 0), 0u);
+    ExpectInvariant(*service);
 }
 
 // Pending puts whose timeout passed are ordinary objects to object
