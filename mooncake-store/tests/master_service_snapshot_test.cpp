@@ -865,10 +865,56 @@ TEST_F(MasterServiceSnapshotTest, EngineMatchHitIsNeverEvictedBeforeItsLease) {
             MasterServiceTestPeer::SnapshotMutex(*service));
         EXPECT_LE(MasterServiceTestPeer::SnapshotTableSize(*service).first,
                   static_cast<size_t>(hits));
+        // No loss, clear or restore: no hit is gone by the exclusive section.
+        EXPECT_EQ(MasterServiceTestPeer::SnapshotMatchResearches(*service), 0u);
     }
     EXPECT_GT(hits, 0);
     EXPECT_GT(misses, 0);  // the eviction did race the matches
     ExpectInvariant(*service);
+}
+
+// An engine hit's lease runs a full ttl from the exclusive section, however
+// long the match waited for that lock: for the hit it found, and for the
+// hit it searched again when the first was evicted meanwhile.
+TEST_F(MasterServiceSnapshotTest, EngineMatchLeaseRunsFromTheExclusiveLock) {
+    constexpr int64_t kTtlMs = 100;
+    const auto steady_ms = [] {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    };
+    for (const bool evict_hit : {false, true}) {
+        auto service = MakeService(0.95, 1.0 / 16, 16 * kBlock, kTtlMs);
+        ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 16, "state")));
+        for (const char* key : {"p", "ps", "c", "cs"}) {
+            ASSERT_TRUE(Put(*service, key));
+        }
+        const std::string p = "st/" + H(0), c = "st/" + H(1);
+        ASSERT_TRUE(Commit(*service, p, "", {"p"}, {"ps"}, 16));
+        ASSERT_TRUE(Commit(*service, c, p, {"c"}, {"cs"}, 32));
+        int64_t acquire_ms = 0;
+        MasterServiceTestPeer::SetSnapshotMatchGapHook(*service, [&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2 * kTtlMs));
+            if (evict_hit) {
+                std::unique_lock lock(
+                    MasterServiceTestPeer::SnapshotMutex(*service));
+                MasterServiceTestPeer::EvictSnapshotNode(*service, c);
+            }
+            acquire_ms = steady_ms();
+        });
+        auto request = MatchRequest("m", 2, 33);
+        request.touch = true;
+        const auto response = service->SnapshotMatch(request);
+        ASSERT_EQ(response.snapshot_id, evict_hit ? p : c);
+        std::shared_lock<std::shared_mutex> lock(
+            MasterServiceTestPeer::SnapshotMutex(*service));
+        EXPECT_GE(MasterServiceTestPeer::SnapshotLeaseUntilMs(
+                      *service, response.snapshot_id),
+                  acquire_ms + kTtlMs)
+            << "evict_hit " << evict_hit;
+        EXPECT_EQ(MasterServiceTestPeer::SnapshotMatchResearches(*service),
+                  evict_hit ? 1u : 0u);
+    }
 }
 
 // The victim-order vector of vLLM's

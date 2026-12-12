@@ -153,8 +153,9 @@ hint_used}`:
   exclusive lock. With `--snapshot_state_touch=deferred` so is any hit
   (while the queue, 4096 states, has room), and with `node` any
   `kv_prefix` hit. Otherwise the touch takes the exclusive lock (it moves
-  states in the LRU list), and searches again if the hit was freed in
-  between by a lost object, a clear or a restore.
+  states in the LRU list), searches again if the hit was freed in
+  between by a lost object, a clear or a restore, and leases the hit
+  again from then, since the wait for that lock can outlast the lease.
 
 Search: `state` namespaces scan candidates from `top` down and stop at the
 first hit; `kv_prefix` namespaces binary search, since their positions are
