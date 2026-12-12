@@ -1782,6 +1782,12 @@ class MasterService {
     // before the table takes a commit's pins, so a test can throw where an
     // allocation could.
     std::function<void()> snapshot_commit_fault_hook_;
+    // Tests only: runs between an engine match's shared hold and its wait
+    // for the exclusive lock.
+    std::function<void()> snapshot_match_gap_hook_;
+    // Tests only, under snapshot_mutex_: engine matches whose hit was gone
+    // by the exclusive section, so it searched again.
+    uint64_t snapshot_match_researches_{0};
     // Under snapshot_lost_mutex_: keys of the eviction batch whose releases
     // run outside snapshot_mutex_, and those erased meanwhile.
     std::unordered_set<std::string> snapshot_releasing_;

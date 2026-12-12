@@ -608,16 +608,19 @@ SnapshotMatchResponse MasterService::SnapshotMatch(
         }
     }
     if (until_ms > 0) {
+        if (snapshot_match_gap_hook_) snapshot_match_gap_hook_();
         // Moving a state in the LRU list: exclusive. LRU eviction skips the
         // leased hit; a lost object, a clear or a restore may have freed or
-        // replaced it since, so it is searched (and leased) again.
+        // replaced it since, so it is searched (and leased) again. The lease
+        // runs from here: the wait for this lock may outlast the ttl.
         std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
         if (!resume_point(response.snapshot_id, &node_id)) {
+            ++snapshot_match_researches_;
             response = snapshot_table_.Match(request, readable);
         }
         if (response.m_tokens > 0 &&
             resume_point(response.snapshot_id, &node_id)) {
-            snapshot_table_.Lease(*node_id, until_ms);
+            snapshot_table_.Lease(*node_id, SteadyMs() + default_kv_lease_ttl_);
             TouchSnapshotLocked(*node_id);
         }
     }

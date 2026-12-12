@@ -342,6 +342,19 @@ class MasterServiceTestPeer {
         const auto* node = service.snapshot_table_.Resolve(id);
         return node != nullptr && (node->kv_prefix || node->has_state);
     }
+    // Caller holds SnapshotMutex; `id` is in the table.
+    static int64_t SnapshotLeaseUntilMs(const MasterService& service,
+                                        const std::string& id) {
+        return service.snapshot_table_.Resolve(id)->lease_until_ms.load();
+    }
+    // Caller holds SnapshotMutex.
+    static uint64_t SnapshotMatchResearches(const MasterService& service) {
+        return service.snapshot_match_researches_;
+    }
+    static void SetSnapshotMatchGapHook(MasterService& service,
+                                        std::function<void()> hook) {
+        service.snapshot_match_gap_hook_ = std::move(hook);
+    }
     // An eviction chunk in its phases, as SnapshotLruEvict runs them. Caller
     // holds SnapshotMutex: evicts `id` and frees what that frees.
     static std::vector<std::pair<TenantId, std::string>> EvictSnapshotNode(
