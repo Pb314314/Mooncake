@@ -323,6 +323,10 @@ class MasterServiceTestPeer {
     static auto& SnapshotMutex(MasterService& service) {
         return service.snapshot_mutex_;
     }
+    // Held, no snapshot eviction round runs (the eviction thread's either).
+    static auto& SnapshotEvictMutex(MasterService& service) {
+        return service.snapshot_evict_mutex_;
+    }
     // Caller holds SnapshotMutex: {nodes, `state` nodes with state}.
     static std::pair<size_t, size_t> SnapshotTableSize(
         const MasterService& service) {
