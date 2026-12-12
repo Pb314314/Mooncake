@@ -157,6 +157,20 @@ class MasterServiceSnapshotTest : public MasterServiceTest {
         MasterServiceTestPeer::SnapshotLruEvict(service, true, 0);
     }
 
+    // One eviction round that wants `wanted` bytes, on a service with a
+    // 32 MiB segment and eviction_ratio 1/2: the bytes it frees.
+    static uint64_t EvictBytes(MasterService& service, uint64_t wanted) {
+        return MasterServiceTestPeer::SnapshotLruEvict(service, true,
+                                                       16 * kBlock - wanted);
+    }
+
+    // A `t` node with 2 MiB of KV and a 1 MiB state.
+    bool CommitHybrid(MasterService& service, const std::string& id,
+                      const std::string& parent) {
+        return Put(service, "k" + id, 2 * kBlock) && Put(service, "s" + id) &&
+               Commit(service, id, parent, {"k" + id}, {"s" + id});
+    }
+
     // id -> has_state.
     static std::map<std::string, bool> Nodes(MasterService& service) {
         std::map<std::string, bool> nodes;
@@ -986,6 +1000,55 @@ TEST_F(MasterServiceSnapshotTest, UnremovableReleasesAreNotEvictedAgain) {
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     EXPECT_GE(Nodes(*service).size(), 4u);
     ExpectInvariant(*service);
+}
+
+// A chunk whose hold ends before its victim's KV is freed leaves that KV
+// to the next chunk, which counts it before it takes another victim.
+TEST_F(MasterServiceSnapshotTest, EvictionCountsKvFreedByTheNextChunk) {
+    FLAGS_snapshot_evict_hold_us = 0;  // a chunk is one step
+    auto service = MakeService(0.95, 0.5, 32 * kBlock);
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_TRUE(CommitHybrid(*service, "t/n" + std::to_string(i), ""));
+    }
+    EXPECT_EQ(EvictBytes(*service, 3 * kBlock), 3 * kBlock);
+    EXPECT_EQ(Nodes(*service).size(), 3u);
+}
+
+// A chunk takes the victims the bytes per victim so far say the rest
+// needs, not one more.
+TEST_F(MasterServiceSnapshotTest, EvictionChunkTakesTheVictimsItNeeds) {
+    FLAGS_snapshot_evict_hold_us = 10'000'000;  // chunks end by their size
+    auto service = MakeService(0.95, 0.5, 32 * kBlock);
+    for (int i = 0; i < 5; ++i) {
+        ASSERT_TRUE(CommitHybrid(*service, "t/n" + std::to_string(i), ""));
+    }
+    EXPECT_EQ(EvictBytes(*service, 9 * kBlock), 9 * kBlock);
+    EXPECT_EQ(Nodes(*service).size(), 2u);
+}
+
+// A use touches the chain, its root oldest: a chain's interior states go
+// first, alone, and its leaf then frees the KV of the whole chain.
+TEST_F(MasterServiceSnapshotTest, EvictionOfAChainsLeafFreesTheChainsKv) {
+    FLAGS_snapshot_evict_hold_us = 10'000'000;
+    auto service = MakeService(0.95, 0.5, 32 * kBlock);
+    for (const std::string chain : {"t/a", "t/b"}) {
+        for (int i = 0; i < 3; ++i) {
+            ASSERT_TRUE(
+                CommitHybrid(*service, chain + std::to_string(i),
+                             i == 0 ? "" : chain + std::to_string(i - 1)));
+        }
+    }
+    // a0 and a1: their states, a state per victim.
+    EXPECT_EQ(EvictBytes(*service, 3 * kBlock / 2), 2 * kBlock);
+    EXPECT_EQ(Nodes(*service).size(), 6u);
+    // a2: its state and the chain's KV.
+    EXPECT_EQ(EvictBytes(*service, kBlock), 7 * kBlock);
+    EXPECT_EQ(Nodes(*service).size(), 3u);
+    // b0 and b1, not the leaf b2 too.
+    EXPECT_EQ(EvictBytes(*service, 2 * kBlock), 2 * kBlock);
+    EXPECT_EQ(Nodes(*service),
+              (std::map<std::string, bool>{
+                  {"t/b0", false}, {"t/b1", false}, {"t/b2", true}}));
 }
 
 TEST_F(MasterServiceSnapshotTest, MatchDoesNotWaitForEvictionReleases) {
