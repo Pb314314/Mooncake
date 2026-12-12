@@ -1671,10 +1671,20 @@ TEST_F(MasterServiceSnapshotTest, ConcurrentCommitMatchEvictKeepInvariant) {
     threads.emplace_back([&] {
         while (!stop) Evict(*service);
     });
-    std::this_thread::sleep_for(std::chrono::seconds(2));
+    // At least 2 s of the mix and kCommits commits, however long those take
+    // (the deadline only stops a hang): throughput is not under test. Puts
+    // wait for eviction rounds here, and TSAN or a loaded host commits up to
+    // 50x less than Release.
+    constexpr int kCommits = 200;
+    const auto start = std::chrono::steady_clock::now();
+    auto elapsed = [&] { return std::chrono::steady_clock::now() - start; };
+    while (elapsed() < std::chrono::seconds(2) ||
+           (commits < kCommits && elapsed() < std::chrono::seconds(120))) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
     stop = true;
     for (auto& thread : threads) thread.join();
-    EXPECT_GT(commits, 100);
+    EXPECT_GE(commits, kCommits);
     EXPECT_EQ(match_errors, 0);
     ExpectInvariant(*service);
 }
