@@ -43,8 +43,11 @@ feature: puts, eviction and removal take no snapshot path.
   shared prefix (e.g. a system prompt) is therefore refreshed by every request
   that resumes deeper. vLLM's HBM snapshot cache uses the same rule for a
   finished request's chain. A node that is not a victim candidate yet (a
-  `kv_prefix` node with children) keeps the time of its last touch and is
-  ordered by it when it becomes one.
+  `kv_prefix` node with children) is ordered, once it becomes one, by the
+  last use of it or of any descendant. So a `kv_prefix` use moves only the
+  used node's clock, and a freed node passes its clock to its parent: the
+  same victims, in the same order, as touching the whole chain. States on
+  the chain are moved at the use.
 - **Pending objects.** An object put under a registered `key_prefixes` entry
   is kept from ordinary eviction until a commit references it, or for
   `--snapshot_pending_timeout_ms` after its PutEnd.
@@ -127,9 +130,11 @@ hint_used}`:
   is loaded.
   `touch=False` (routers) is read-only. Both search under a shared lock,
   and an engine match leases its hit in that same hold, so LRU eviction
-  (exclusive) cannot take a hit before it is leased. The touch then takes
-  the exclusive lock, and searches again if the hit was freed in between
-  by a lost object, a clear or a restore.
+  (exclusive) cannot take a hit before it is leased. A `kv_prefix` hit with
+  no state above it is touched in that hold too: the match takes no
+  exclusive lock. Otherwise the touch takes the exclusive lock (it moves
+  states in the LRU list), and searches again if the hit was freed in
+  between by a lost object, a clear or a restore.
 
 Search: `state` namespaces scan candidates from `top` down and stop at the
 first hit; `kv_prefix` namespaces binary search, since their positions are

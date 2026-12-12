@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <tuple>
 
 #include "ha/oplog/oplog_types.h"
 
@@ -46,6 +47,16 @@ uint64_t IdPosition(const std::string& id, const std::string& node_id,
                : node.position - below;
 }
 
+// Raises `value` to at least `to`; shared holders may race on it.
+template <typename T>
+void RaiseTo(std::atomic<T>& value, T to) {
+    T current = value.load(std::memory_order_relaxed);
+    while (current < to &&
+           !value.compare_exchange_weak(current, to, std::memory_order_release,
+                                        std::memory_order_relaxed)) {
+    }
+}
+
 }  // namespace
 
 SnapshotTable::SnapshotTable(size_t tombstone_cap)
@@ -84,59 +95,79 @@ std::optional<SnapshotNodeRecord> SnapshotTable::RecordOf(
 }
 
 void SnapshotTable::Touch(const std::string& id) {
-    std::vector<const std::string*> chain;
+    std::vector<Node*> chain;
     for (auto it = nodes_.find(id); it != nodes_.end();
          it = nodes_.find(it->second.parent)) {
-        chain.push_back(&it->first);
+        chain.push_back(&it->second);
     }
-    for (auto it = chain.rbegin(); it != chain.rend(); ++it) TouchOne(**it);
+    // A kv_prefix ancestor is no victim while it has children; it gets
+    // their clocks as they are freed (EraseNode).
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        Node& node = **it;
+        if (*it == chain.front() || (!node.kv_prefix && node.has_state)) {
+            TouchOne(node);
+        }
+    }
 }
 
-void SnapshotTable::TouchOne(const std::string& id) {
-    auto it = nodes_.find(id);
-    if (it == nodes_.end()) return;
-    Node& node = it->second;
+bool SnapshotTable::TouchShared(const std::string& id) const {
+    const Node* node = Find(id);
+    if (node == nullptr || !node->kv_prefix) return false;
+    for (const Node* n = Find(node->parent); n != nullptr;
+         n = Find(n->parent)) {
+        if (!n->kv_prefix && n->has_state) return false;
+    }
+    // kv_leaves_ is re-sorted by LruVictim.
+    RaiseTo(node->subtree_used, ++clock_);
+    return true;
+}
+
+void SnapshotTable::TouchOne(Node& node) {
     if (node.kv_prefix) {
-        const bool leaf = node.children.empty();
-        if (leaf) kv_leaves_.erase(node.leaf_it);
-        node.last_used = ++clock_;
-        if (leaf) node.leaf_it = kv_leaves_.emplace(node.last_used, id).first;
+        RaiseTo(node.subtree_used, ++clock_);
     } else if (node.has_state) {
         node.last_used = ++clock_;
+        RaiseTo(node.subtree_used, node.last_used);
         lru_.splice(lru_.begin(), lru_, node.lru_it);
     }
 }
 
-const std::string* SnapshotTable::LruVictim(int64_t now_ms) const {
+const std::string* SnapshotTable::LruVictim(int64_t now_ms) {
+    auto leased = [now_ms](const Node& node) {
+        return node.lease_until_ms.load(std::memory_order_acquire) > now_ms;
+    };
     const std::string* victim = nullptr;
     for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) {
-        if (nodes_.at(*it).lease_until_ms.load(std::memory_order_acquire) <=
-            now_ms) {
+        if (!leased(nodes_.at(*it))) {
             victim = &*it;
             break;
         }
     }
-    for (const auto& [last_used, id] : kv_leaves_) {
-        if (nodes_.at(id).lease_until_ms.load(std::memory_order_acquire) >
-            now_ms) {
-            continue;
+    const uint64_t state_used =
+        victim == nullptr ? UINT64_MAX : nodes_.at(*victim).last_used;
+    // A key is at most its leaf's clock, so the first unleased leaf whose
+    // key is current is the least recently used one.
+    for (auto it = kv_leaves_.begin();
+         it != kv_leaves_.end() && it->first < state_used;) {
+        Node& node = nodes_.at(it->second);
+        const uint64_t used = node.subtree_used.load(std::memory_order_acquire);
+        if (it->first < used) {
+            const uint64_t stale = it->first;
+            auto entry = kv_leaves_.extract(it);
+            entry.key() = used;
+            node.leaf_it = kv_leaves_.insert(std::move(entry));
+            it = kv_leaves_.lower_bound(stale);
+        } else if (leased(node)) {
+            ++it;
+        } else {
+            return &it->second;
         }
-        if (victim == nullptr || last_used < nodes_.at(*victim).last_used) {
-            return &id;
-        }
-        break;
     }
     return victim;
 }
 
 void SnapshotTable::Lease(const std::string& id, int64_t until_ms) const {
-    auto& lease = nodes_.at(id).lease_until_ms;
-    int64_t current = lease.load(std::memory_order_relaxed);
-    while (current < until_ms &&
-           !lease.compare_exchange_weak(current, until_ms,
-                                        std::memory_order_release,
-                                        std::memory_order_relaxed)) {
-    }
+    RaiseTo(nodes_.at(id).lease_until_ms, until_ms);
 }
 
 void SnapshotTable::Insert(const SnapshotCommitRequest& request,
@@ -160,8 +191,9 @@ void SnapshotTable::Insert(const SnapshotCommitRequest& request,
     node.aliases = request.aliases;
     node.kv_prefix = IsKvPrefix(id);
     node.last_used = ++clock_;
+    node.subtree_used.store(node.last_used, std::memory_order_relaxed);
     if (node.kv_prefix) {
-        node.leaf_it = kv_leaves_.emplace(node.last_used, id).first;
+        node.leaf_it = kv_leaves_.emplace(node.last_used, id);
     } else {
         lru_.push_front(id);
         node.lru_it = lru_.begin();
@@ -204,9 +236,12 @@ void SnapshotTable::EraseNode(const std::string& id, Effects* effects) {
     if (node.kv_prefix) kv_leaves_.erase(node.leaf_it);  // children go first
     if (auto parent = nodes_.find(node.parent); parent != nodes_.end()) {
         Node& p = parent->second;
+        RaiseTo(p.subtree_used,
+                node.subtree_used.load(std::memory_order_relaxed));
         p.children.erase(id);
         if (p.kv_prefix && p.children.empty()) {
-            p.leaf_it = kv_leaves_.emplace(p.last_used, parent->first).first;
+            p.leaf_it = kv_leaves_.emplace(
+                p.subtree_used.load(std::memory_order_relaxed), parent->first);
         }
     }
     for (const auto& alias : node.aliases) {
@@ -375,13 +410,40 @@ void SnapshotTable::EraseTombstone(const std::string& id) {
 
 SnapshotTableImage SnapshotTable::Export() const {
     SnapshotTableImage image;
-    std::vector<std::pair<uint64_t, const std::string*>> lru;
+    // A kv_prefix node at its subtree's latest clock (its own once a leaf),
+    // ancestors first: the order a whole-chain touch gives.
+    std::vector<std::tuple<uint64_t, size_t, const std::string*>> lru;
+    std::unordered_map<const Node*, uint64_t> subtree;
+    std::vector<std::tuple<const std::string*, size_t, bool>> stack;
     for (const auto& [id, node] : nodes_) {
         image.nodes.push_back(*RecordOf(id));
-        if (node.has_state) lru.emplace_back(node.last_used, &id);
+        if (nodes_.count(node.parent) == 0) stack.emplace_back(&id, 0, false);
+    }
+    while (!stack.empty()) {
+        auto [id, depth, expanded] = stack.back();
+        stack.pop_back();
+        const Node& node = nodes_.at(*id);
+        if (!expanded) {
+            stack.emplace_back(id, depth, true);
+            for (const auto& child : node.children) {
+                stack.emplace_back(&nodes_.find(child)->first, depth + 1,
+                                   false);
+            }
+            continue;
+        }
+        uint64_t used = node.subtree_used.load(std::memory_order_relaxed);
+        for (const auto& child : node.children) {
+            used = std::max(used, subtree.at(&nodes_.at(child)));
+        }
+        subtree[&node] = used;
+        if (node.kv_prefix) {
+            lru.emplace_back(used, depth, id);
+        } else if (node.has_state) {
+            lru.emplace_back(node.last_used, depth, id);
+        }
     }
     std::sort(lru.begin(), lru.end());
-    for (const auto& [last_used, id] : lru) image.lru.push_back(*id);
+    for (const auto& [used, depth, id] : lru) image.lru.push_back(*id);
     image.registry = registry_;
     return image;
 }
@@ -451,7 +513,11 @@ std::vector<std::string> SnapshotTable::Import(
             lru_.erase(node.lru_it);
         }
     }
-    for (const auto& id : image.lru) TouchOne(id);
+    for (const auto& id : image.lru) {
+        if (auto it = nodes_.find(id); it != nodes_.end()) {
+            TouchOne(it->second);
+        }
+    }
     std::vector<std::string> leaves;
     for (const auto& [id, node] : nodes_) {
         if (!node.has_state && node.children.empty()) leaves.push_back(id);

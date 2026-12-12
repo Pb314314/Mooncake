@@ -392,16 +392,18 @@ SnapshotMatchResponse MasterService::SnapshotMatch(
         // Engine path: the hit is leased for the load like a key found by
         // batch_is_exist (its ancestors' KV is pinned by refcounts), in the
         // same shared hold as the search. LRU eviction runs under the
-        // exclusive lock, so no victim is chosen between the two.
+        // exclusive lock, so no victim is chosen between the two. A
+        // kv_prefix hit without state above it is touched here too.
         if (request.touch && response.m_tokens > 0 &&
             resume_point(response.snapshot_id, &node_id)) {
             until_ms = SteadyMs() + default_kv_lease_ttl_;
             snapshot_table_.Lease(*node_id, until_ms);
+            if (snapshot_table_.TouchShared(*node_id)) until_ms = 0;
         }
     }
     if (until_ms > 0) {
-        // Touch reorders the LRU: exclusive. LRU eviction skips the leased
-        // hit; a lost object, a clear or a restore may have freed or
+        // Moving a state in the LRU list: exclusive. LRU eviction skips the
+        // leased hit; a lost object, a clear or a restore may have freed or
         // replaced it since, so it is searched (and leased) again.
         std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
         if (!resume_point(response.snapshot_id, &node_id)) {

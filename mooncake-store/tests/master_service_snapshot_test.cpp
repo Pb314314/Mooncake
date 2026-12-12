@@ -17,6 +17,7 @@
 
 #include "master_service.h"
 #include "master_service_test_fixture.h"
+#include "random.h"
 #include "tenant/quota_policy_store.h"
 
 DECLARE_uint64(snapshot_pending_timeout_ms);
@@ -553,6 +554,51 @@ TEST_F(MasterServiceSnapshotTest, UseTouchesTheChain) {
     }
     EXPECT_EQ(order, (std::vector<std::string>{"a1", "a2", "b1", "b2", "s",
                                                "c1", "c2"}));
+}
+
+// An engine match of a kv_prefix hit takes the shared lock only (it ends
+// while another thread holds the lock shared) and still orders the chain as
+// a whole-chain touch does; one with state above the hit takes the
+// exclusive lock to move that state.
+TEST_F(MasterServiceSnapshotTest, KvPrefixEngineMatchTakesTheSharedLockOnly) {
+    auto service = MakeService();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "kv", 16, "kv_prefix")));
+    for (const char* key : {"p", "a", "b", "s0", "ss", "c"}) {
+        ASSERT_TRUE(Put(*service, key));
+    }
+    const std::string p = "kv/" + H(0), a = "kv/" + H(1), b = "kv/" + H(101);
+    ASSERT_TRUE(Commit(*service, p, "", {"p"}, {}, 16));
+    ASSERT_TRUE(Commit(*service, a, p, {"a"}, {}, 32));
+    ASSERT_TRUE(Commit(*service, b, p, {"b"}, {}, 32));  // a: oldest leaf
+    auto match_holding_shared = [&](SnapshotMatchRequest request,
+                                    std::chrono::milliseconds wait) {
+        request.touch = true;
+        std::shared_lock<std::shared_mutex> lock(
+            MasterServiceTestPeer::SnapshotMutex(*service));
+        auto match = std::async(std::launch::async, [&] {
+            return service->SnapshotMatch(request);
+        });
+        const bool done = match.wait_for(wait) == std::future_status::ready;
+        lock.unlock();
+        return std::pair{done, match.get().snapshot_id};
+    };
+    EXPECT_EQ(match_holding_shared(MatchRequest("m", 2, 33),
+                                   std::chrono::seconds(30)),
+              std::pair(true, a));
+    Evict(*service);  // b, now the oldest leaf
+    EXPECT_EQ(Nodes(*service),
+              (std::map<std::string, bool>{{p, true}, {a, true}}));
+    Evict(*service);
+    Evict(*service);
+    EXPECT_TRUE(Nodes(*service).empty());
+
+    const std::string c = "kv/" + H(201);
+    ASSERT_TRUE(Commit(*service, "t/s", "", {"s0"}, {"ss"}, 16));
+    ASSERT_TRUE(Commit(*service, c, "t/s", {"c"}, {}, 32, {"kv/" + H(200)}));
+    auto request = MatchRequest("m", 2, 33);
+    request.block_hashes = Packed(200, 2);
+    EXPECT_EQ(match_holding_shared(request, std::chrono::milliseconds(200)),
+              std::pair(false, c));
 }
 
 TEST_F(MasterServiceSnapshotTest, PutFailureEvictsOneRoundNotTheTable) {
@@ -1164,6 +1210,292 @@ YLT_REFL(BaseStandbySnapshot, oplog_sequence_id, segments, objects,
          weight_metadata);
 
 }  // namespace
+
+// The recency rule of whole-chain touches, kept as the reference for
+// SnapshotTable's lazy kv_prefix touches: a use ticks every kv_prefix node
+// and every node with state on its chain, root first; the victim is the
+// unleased node with the oldest tick among nodes with state (`state`) and
+// kv_prefix leaves.
+class ChainTouchModel {
+   public:
+    struct Node {
+        std::string parent;
+        bool kv{false};
+        bool has_state{true};
+        std::set<std::string> children;
+        uint64_t used{0};
+        int64_t lease{0};
+    };
+
+    void Insert(const std::string& id, const std::string& parent, bool kv) {
+        if (!parent.empty()) nodes_.at(parent).children.insert(id);
+        nodes_[id] = {.parent = parent, .kv = kv, .used = ++clock_};
+    }
+    void Touch(const std::string& id) {
+        std::vector<std::string> chain;
+        for (std::string cur = id; !cur.empty(); cur = nodes_.at(cur).parent) {
+            chain.push_back(cur);
+        }
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+            Node& node = nodes_.at(*it);
+            if (node.kv || node.has_state) node.used = ++clock_;
+        }
+    }
+    void AttachState(const std::string& id) {
+        nodes_.at(id).has_state = true;
+        nodes_.at(id).used = ++clock_;
+    }
+    void Lease(const std::string& id, int64_t until) {
+        nodes_.at(id).lease = std::max(nodes_.at(id).lease, until);
+    }
+    std::string Victim(int64_t now) const {
+        const std::pair<const std::string, Node>* best = nullptr;
+        for (const auto& entry : nodes_) {
+            const Node& node = entry.second;
+            if ((node.kv ? node.children.empty() : node.has_state) &&
+                node.lease <= now &&
+                (best == nullptr || node.used < best->second.used)) {
+                best = &entry;
+            }
+        }
+        return best == nullptr ? "" : best->first;
+    }
+    void Evict(const std::string& id) {
+        Node& node = nodes_.at(id);
+        if (node.kv) {
+            const std::string parent = node.parent;
+            Erase(id);
+            if (nodes_.count(parent) && !nodes_.at(parent).kv) Cascade(parent);
+        } else {
+            node.has_state = false;
+            Cascade(id);
+        }
+    }
+    void LoseKv(const std::string& id) {
+        const std::string parent = nodes_.at(id).parent;
+        FreeSubtree(id);
+        Cascade(parent);
+    }
+    void LoseState(const std::string& id) {
+        nodes_.at(id).has_state = false;
+        Cascade(id);
+    }
+    void Clear(const std::string& ns) {
+        std::vector<std::string> ids;
+        for (const auto& [id, node] : nodes_) {
+            if (id.starts_with(ns + "/")) ids.push_back(id);
+        }
+        for (const auto& id : ids) {
+            if (nodes_.count(id) == 0) continue;
+            const std::string parent = nodes_.at(id).parent;
+            FreeSubtree(id);
+            Cascade(parent);
+        }
+    }
+    // Export's LRU order; a restore ticks the nodes in it again.
+    std::vector<std::string> Lru() const {
+        std::vector<std::pair<uint64_t, std::string>> lru;
+        for (const auto& [id, node] : nodes_) {
+            if (node.kv || node.has_state) lru.emplace_back(node.used, id);
+        }
+        std::sort(lru.begin(), lru.end());
+        std::vector<std::string> ids;
+        for (const auto& [used, id] : lru) ids.push_back(id);
+        return ids;
+    }
+    void Restore() {
+        for (auto& [id, node] : nodes_) node.lease = 0;
+        for (const auto& id : Lru()) nodes_.at(id).used = ++clock_;
+    }
+    const std::map<std::string, Node>& Nodes() const { return nodes_; }
+
+   private:
+    void Erase(const std::string& id) {
+        const std::string parent = nodes_.at(id).parent;
+        if (nodes_.count(parent)) nodes_.at(parent).children.erase(id);
+        nodes_.erase(id);
+    }
+    void Cascade(std::string id) {
+        while (nodes_.count(id) && !nodes_.at(id).kv &&
+               !nodes_.at(id).has_state && nodes_.at(id).children.empty()) {
+            std::string parent = nodes_.at(id).parent;
+            Erase(id);
+            id = std::move(parent);
+        }
+    }
+    void FreeSubtree(const std::string& id) {
+        const auto children = nodes_.at(id).children;
+        for (const auto& child : children) FreeSubtree(child);
+        Erase(id);
+    }
+
+    std::map<std::string, Node> nodes_;
+    uint64_t clock_{0};
+};
+
+// One random op sequence on a SnapshotTable and the reference: commits
+// (roots, chains, forks; with `mixed`, parents in the other namespace too),
+// re-commits, engine hits (leased or not, touched as SnapshotMatch does),
+// eviction, lost objects, clears and export/restore. Returns the victims;
+// fails on the first difference.
+std::vector<std::string> RunChainTouchDiff(uint64_t seed, bool mixed, int ops) {
+    RandomEngine rng(seed);
+    auto pick = [&](size_t n) { return randomIndex(n, rng); };
+    const TenantId& tenant = TenantId::Default();
+    SnapshotTable table(1000);
+    for (const auto& [ns, resume] :
+         {std::pair{"kv", "kv_prefix"}, std::pair{"st", "state"}}) {
+        EXPECT_TRUE(table.Register(Spec("m", ns, 16, resume)));
+    }
+    ChainTouchModel model;
+    std::vector<std::string> victims;
+    int next = 0;
+    std::string last;
+    auto ids = [&](auto pred) {
+        std::vector<std::string> out;
+        for (const auto& [id, node] : model.Nodes()) {
+            if (pred(id, node)) out.push_back(id);
+        }
+        return out;
+    };
+    auto resume_points = [&] {
+        return ids([](const auto&, const auto& node) {
+            return node.kv || node.has_state;
+        });
+    };
+    for (int op = 0, now = 1; op < ops; ++op, ++now) {
+        const size_t r = pick(100);
+        if (r < 35) {
+            const bool kv = pick(2) == 0;
+            const std::string ns = kv ? "kv" : "st";
+            const auto parents = ids([&](const auto& id, const auto&) {
+                return mixed || id.starts_with(ns + "/");
+            });
+            // Roots, chains (the last commit) and forks.
+            std::string parent;
+            if (const size_t p = pick(20); !parents.empty() && p >= 3) {
+                parent = p < 12 && model.Nodes().count(last) &&
+                                 (mixed || last.starts_with(ns + "/"))
+                             ? last
+                             : parents[pick(parents.size())];
+            }
+            const std::string id = ns + "/" + std::to_string(next++);
+            last = id;
+            SnapshotCommitRequest request{
+                .id = id, .parent = parent, .keys = {"k" + id}};
+            if (!kv) request.state_keys = {"s" + id};
+            table.Insert(request, tenant);
+            table.Touch(id);
+            model.Insert(id, parent, kv);
+            model.Touch(id);
+        } else if (r < 43) {
+            const auto all = ids([](const auto&, const auto&) { return true; });
+            if (all.empty()) continue;
+            const std::string& id = all[pick(all.size())];
+            if (!model.Nodes().at(id).kv && !model.Nodes().at(id).has_state) {
+                table.AttachState(id, {"s" + id});
+                model.AttachState(id);
+            }
+            table.Touch(id);
+            model.Touch(id);
+        } else if (r < 75) {
+            const auto hits = resume_points();
+            if (hits.empty()) continue;
+            const std::string& id = hits[pick(hits.size())];
+            if (pick(4) == 0) {
+                const int64_t until = now + static_cast<int64_t>(pick(20));
+                table.Lease(id, until);
+                model.Lease(id, until);
+            }
+            if (!table.TouchShared(id)) table.Touch(id);
+            model.Touch(id);
+        } else if (r < 92) {
+            for (size_t n = 1 + pick(2); n > 0; --n) {
+                const std::string* victim = table.LruVictim(now);
+                const std::string expected = model.Victim(now);
+                EXPECT_EQ(victim == nullptr ? "" : *victim, expected)
+                    << "seed " << seed << " op " << op;
+                if ((victim == nullptr ? "" : *victim) != expected) {
+                    return victims;
+                }
+                if (victim == nullptr) break;  // none, or all leased
+                victims.push_back(expected);
+                SnapshotTable::Effects effects;
+                table.EvictState(expected, &effects);
+                while (table.FreeSome(64, &effects)) {
+                }
+                model.Evict(expected);
+            }
+        } else if (r < 96) {
+            const auto all = ids([](const auto&, const auto&) { return true; });
+            if (all.empty()) continue;
+            const std::string& id = all[pick(all.size())];
+            const auto& node = model.Nodes().at(id);
+            SnapshotTable::Effects effects;
+            if (node.kv || !node.has_state || pick(2) == 0) {
+                table.ObjectsLost({tenant.MakeScopedKey("k" + id)}, &effects);
+                model.LoseKv(id);
+            } else {
+                table.ObjectsLost({tenant.MakeScopedKey("s" + id)}, &effects);
+                model.LoseState(id);
+            }
+        } else if (r < 97) {
+            const std::string ns = pick(2) == 0 ? "kv" : "st";
+            SnapshotTable::Effects effects;
+            table.Clear(ns, tenant, &effects);
+            model.Clear(ns);
+        } else {
+            const auto image = table.Export();
+            // Without cross-namespace parents the image's order is the
+            // reference's too.
+            if (!mixed) {
+                EXPECT_EQ(image.lru, model.Lru()) << "seed " << seed;
+            }
+            SnapshotTable::Effects effects;
+            table.Import(
+                image, [](const TenantId&, const auto&) { return true; },
+                &effects);
+            model.Restore();
+        }
+        std::map<std::string, bool> nodes, expected;
+        for (const auto& record : table.Export().nodes) {
+            nodes[record.id] = record.has_state;
+        }
+        for (const auto& [id, node] : model.Nodes()) {
+            expected[id] = node.has_state;
+        }
+        EXPECT_EQ(nodes, expected) << "seed " << seed << " op " << op;
+        if (nodes != expected) return victims;
+    }
+    // Then everything goes, leases expired.
+    for (const std::string* victim; (victim = table.LruVictim(INT64_MAX));) {
+        const std::string expected = model.Victim(INT64_MAX);
+        EXPECT_EQ(*victim, expected) << "seed " << seed << " drain";
+        if (*victim != expected) break;
+        victims.push_back(expected);
+        SnapshotTable::Effects effects;
+        table.EvictState(expected, &effects);
+        while (table.FreeSome(64, &effects)) {
+        }
+        model.Evict(expected);
+    }
+    EXPECT_EQ(table.Size(), model.Nodes().size()) << "seed " << seed;
+    return victims;
+}
+
+// A kv_prefix use moves only its node's clock and a freed node passes its
+// clock to its parent; eviction picks the same victims, in the same order,
+// as when every use touched its whole chain.
+TEST(SnapshotTableTest, KvPrefixTouchKeepsTheChainTouchVictimOrder) {
+    size_t victims = 0;
+    for (const bool mixed : {false, true}) {
+        for (uint64_t seed = 0; seed < 300; ++seed) {
+            victims += RunChainTouchDiff(seed, mixed, 1000).size();
+            if (::testing::Test::HasFailure()) return;
+        }
+    }
+    EXPECT_GT(victims, 50000u);
+}
 
 // Checkpoints stay readable by a master without the snapshot tree (the
 // field is skipped), and its checkpoints by this one. The bytes are not

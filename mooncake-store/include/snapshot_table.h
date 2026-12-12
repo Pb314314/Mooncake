@@ -8,7 +8,10 @@
 // and has state (is a resume point) only while its state keys are referenced
 // too. A node with neither state nor children is freed, cascading upwards.
 // A kv_prefix node always resumes: LRU eviction frees its leaves only, one
-// at a time, and never cascades into a kv_prefix parent.
+// at a time, and never cascades into a kv_prefix parent. A use of a
+// kv_prefix node moves only its own clock; a freed node passes its clock to
+// its parent, so a kv_prefix node that becomes a leaf is ordered as if every
+// use had touched its whole chain.
 // MasterService keeps the per-object refcounts (ObjectMetadata) and
 // serializes mutations; const methods may run under a shared lock.
 
@@ -156,9 +159,13 @@ class SnapshotTable {
         std::unordered_set<std::string> children;
         std::list<std::string>::iterator lru_it;  // state, while has_state
         bool kv_prefix{false};
-        uint64_t last_used{0};  // LRU clock
+        uint64_t last_used{0};  // `state`: LRU clock of the state
+        // Clock of the last use of this node or of a descendant freed since:
+        // a kv_prefix node's LRU clock. Raised under the shared lock (see
+        // TouchShared).
+        mutable std::atomic<uint64_t> subtree_used{0};
         // kv_prefix, while it has no children.
-        std::map<uint64_t, std::string>::iterator leaf_it;
+        std::multimap<uint64_t, std::string>::iterator leaf_it;
         // Restored by a promotion and not yet seen readable.
         mutable std::atomic<bool> restored{false};
         // steady_clock ms until which LRU eviction skips it (an engine's
@@ -188,6 +195,9 @@ class SnapshotTable {
     // Marks `id` and its ancestors recently used, `id` newest (vLLM's HBM
     // snapshot cache does the same for a finished request's chain).
     void Touch(const std::string& id);
+    // Touch for a kv_prefix `id` whose ancestors hold no state, under the
+    // shared lock; returns false (touching nothing) for any other `id`.
+    bool TouchShared(const std::string& id) const;
     // `request` keys are distinct and referenced; the parent exists.
     void Insert(const SnapshotCommitRequest& request, const TenantId& tenant);
     void AttachState(const std::string& id,
@@ -210,7 +220,7 @@ class SnapshotTable {
     size_t Clear(const std::string& ns, const TenantId& tenant,
                  Effects* effects);
     // Least recently used unleased node with state or kv_prefix leaf.
-    const std::string* LruVictim(int64_t now_ms) const;
+    const std::string* LruVictim(int64_t now_ms);
     // Leases `id`, a match's hit (so it has state or is kv_prefix), until
     // at least `until_ms`. Safe under the shared lock.
     void Lease(const std::string& id, int64_t until_ms) const;
@@ -259,7 +269,8 @@ class SnapshotTable {
                          std::string_view hashes, uint64_t offset, uint64_t top,
                          const Readable& readable,
                          SnapshotMatchResponse* response, bool* missed) const;
-    void TouchOne(const std::string& id);
+    // A use of `node` alone: a state's clock or a kv_prefix node's.
+    void TouchOne(Node& node);
     void FreeCascade(std::string id, Effects* effects);
     void FreeSubtree(const std::string& id, Effects* effects);
     void DropStateOnly(const std::string& id, Node& node, Effects* effects);
@@ -268,9 +279,11 @@ class SnapshotTable {
     void EraseTombstone(const std::string& id);
 
     std::unordered_map<std::string, Node> nodes_;
-    std::list<std::string> lru_;                 // front: most recently used
-    std::map<uint64_t, std::string> kv_leaves_;  // by last_used
-    uint64_t clock_{0};
+    std::list<std::string> lru_;  // front: most recently used
+    // By subtree_used when entered: a use since makes the key stale (lower),
+    // and LruVictim re-keys stale entries it reaches.
+    std::multimap<uint64_t, std::string> kv_leaves_;
+    mutable std::atomic<uint64_t> clock_{0};
     // alias -> live nodes listing it, in insertion order.
     std::unordered_map<std::string, std::vector<std::string>> aliases_;
     // Freed id -> parent id, for hint walks. Soft state, oldest first out.
