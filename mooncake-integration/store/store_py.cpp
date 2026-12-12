@@ -2686,6 +2686,125 @@ PYBIND11_MODULE(_store, m) {
             "LOCAL_DISK replicas. Returns list of results: 1 if "
             "exists, 0 if not exists, -1 if error")
         .def(
+            "snapshot_register",
+            [](MooncakeStorePyWrapper &self, const std::string &model_key,
+               const std::string &ns, uint32_t granularity,
+               uint32_t hash_block_size, uint32_t lookahead,
+               const std::string &resume, const std::string &hash_algo,
+               const py::bytes &none_hash,
+               const std::vector<std::string> &key_prefixes) {
+                SnapshotNamespaceSpec spec{.model_key = model_key,
+                                           .ns = ns,
+                                           .granularity = granularity,
+                                           .hash_block_size = hash_block_size,
+                                           .hash_algo = hash_algo,
+                                           .lookahead = lookahead,
+                                           .resume = resume,
+                                           .key_prefixes = key_prefixes};
+                AppendHex(spec.none_hash, std::string(none_hash));
+                py::gil_scoped_release release;
+                auto result = self.store_->snapshot_register(spec);
+                return result ? 0 : toInt(result.error());
+            },
+            py::arg("model_key"), py::arg("namespace"), py::arg("granularity"),
+            py::arg("hash_block_size"), py::arg("lookahead") = 0,
+            py::arg("resume") = "state", py::kw_only(), py::arg("hash_algo"),
+            py::arg("none_hash"),
+            py::arg("key_prefixes") = std::vector<std::string>{},
+            "Register a snapshot namespace for snapshot_match; idempotent. "
+            "Returns 0 or a negative ErrorCode.")
+        .def(
+            "snapshot_clear",
+            [](MooncakeStorePyWrapper &self, const std::string &ns) {
+                py::gil_scoped_release release;
+                auto result = self.store_->snapshot_clear(ns);
+                return result ? 0 : toInt(result.error());
+            },
+            py::arg("namespace"),
+            "Drop every snapshot this client's tenant committed under "
+            "`namespace`, so remove_all can remove the objects they "
+            "referenced. Returns 0 or a negative ErrorCode.")
+        .def(
+            "snapshot_commit_batch",
+            [](MooncakeStorePyWrapper &self, const py::list &commits) {
+                std::vector<SnapshotCommitRequest> requests;
+                for (const auto &item : commits) {
+                    const auto c = item.cast<py::dict>();
+                    auto get = [&](const char *name, auto fallback) {
+                        return c.contains(name)
+                                   ? c[name].cast<decltype(fallback)>()
+                                   : fallback;
+                    };
+                    requests.push_back(
+                        {.id = c["id"].cast<std::string>(),
+                         .parent = get("parent", std::string()),
+                         .keys = get("keys", std::vector<std::string>{}),
+                         .state_keys =
+                             get("state_keys", std::vector<std::string>{}),
+                         .aliases = get("aliases", std::vector<std::string>{}),
+                         .position = get("position", uint64_t{0})});
+                }
+                py::gil_scoped_release release;
+                auto result = self.store_->snapshot_commit_batch(requests);
+                std::vector<int> codes(requests.size(),
+                                       result ? 0 : toInt(result.error()));
+                for (size_t i = 0; result && i < result->size(); ++i) {
+                    codes[i] = toInt((*result)[i]);
+                }
+                return codes;
+            },
+            py::arg("commits"),
+            "Commit snapshot nodes, dicts with id, parent, keys, state_keys, "
+            "aliases and position, in order, in one RPC; each is atomic and "
+            "may name the previous one as its parent. Returns 0 or a "
+            "negative ErrorCode per commit.")
+        .def(
+            "snapshot_match",
+            [](MooncakeStorePyWrapper &self, const std::string &model_key,
+               const py::object &block_hashes, uint64_t num_tokens,
+               const std::string &hash_algo, uint32_t hash_block_size,
+               const py::bytes &none_hash, uint64_t hint_position,
+               uint64_t hash_offset, bool touch) {
+                SnapshotMatchRequest request{.model_key = model_key,
+                                             .hash_algo = hash_algo,
+                                             .hash_block_size = hash_block_size,
+                                             .num_tokens = num_tokens,
+                                             .hash_offset = hash_offset,
+                                             .hint_position = hint_position,
+                                             .touch = touch};
+                AppendHex(request.none_hash, std::string(none_hash));
+                const py::buffer packed =
+                    py::isinstance<py::buffer>(block_hashes)
+                        ? block_hashes
+                        : py::bytes().attr("join")(block_hashes);
+                const auto span = contiguous_buffer_span(packed.request());
+                request.block_hashes.assign(span.data(), span.size());
+                tl::expected<SnapshotMatchResponse, ErrorCode> result;
+                {
+                    py::gil_scoped_release release;
+                    result = self.store_->snapshot_match(request);
+                }
+                SnapshotMatchResponse r =
+                    result ? *result : SnapshotMatchResponse{};
+                if (!result) r.error = toInt(result.error());
+                py::dict out;
+                out["error"] = r.error;
+                out["m_tokens"] = r.m_tokens;
+                out["snapshot_id"] = r.snapshot_id;
+                out["namespace"] = r.ns;
+                out["epoch"] = r.epoch;
+                out["hint_used"] = r.hint_used;
+                return out;
+            },
+            py::arg("model_key"), py::arg("block_hashes"),
+            py::arg("num_tokens"), py::kw_only(), py::arg("hash_algo"),
+            py::arg("hash_block_size"), py::arg("none_hash"),
+            py::arg("hint_position") = 0, py::arg("hash_offset") = 0,
+            py::arg("touch") = false,
+            "Deepest resume point for a request's block hashes: one packed "
+            "bytes-like buffer (or a list of bytes). "
+            "Returns a dict; `error` is 0 or a negative ErrorCode.")
+        .def(
             "probe_key",
             [](MooncakeStorePyWrapper &self, const std::string &key) {
                 py::gil_scoped_release release;

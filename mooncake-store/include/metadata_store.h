@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "ha/oplog/oplog_types.h"
 #include "replica.h"
 #include "types.h"
 #include "weight_metadata_store.h"
@@ -231,6 +232,12 @@ class MetadataStore {
         const WeightResidencyOperation& operation) = 0;
     virtual std::optional<WeightResidencyOperation> GetWeightOperation(
         uint64_t operation_id) const = 0;
+    // A SNAPSHOT_* OpLog entry; stores that do not keep the snapshot tree
+    // drop it.
+    virtual bool ApplySnapshotOp(OpType, const std::string&,
+                                 const std::string&) {
+        return true;
+    }
 };
 
 }  // namespace mooncake

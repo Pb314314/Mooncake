@@ -21,6 +21,7 @@
 #include "segment.h"
 #include "types.h"
 #include "rpc_types.h"
+#include "snapshot_table.h"
 #include "master_metric_manager.h"
 #include "store_rpc_client_io_context.h"
 #include "task_manager.h"
@@ -142,6 +143,15 @@ class MasterClient {
      */
     [[nodiscard]] tl::expected<bool, ErrorCode> ProbeKey(
         const std::string& object_key);
+
+    [[nodiscard]] tl::expected<std::vector<ErrorCode>, ErrorCode>
+    SnapshotCommitBatch(const std::vector<SnapshotCommitRequest>& requests);
+    [[nodiscard]] tl::expected<bool, ErrorCode> SnapshotRegister(
+        const SnapshotNamespaceSpec& spec);
+    [[nodiscard]] tl::expected<uint64_t, ErrorCode> SnapshotClear(
+        const std::string& ns);
+    [[nodiscard]] tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotMatch(
+        const SnapshotMatchRequest& request);
 
     /**
      * @brief Checks if multiple objects exist

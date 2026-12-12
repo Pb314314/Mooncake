@@ -444,6 +444,12 @@ enum class ErrorCode : int32_t {
     TENANT_QUOTA_EXCEEDED = -1700,    ///< Tenant memory quota exceeded.
     TENANT_NOT_REGISTERED = -1701,    ///< Tenant has no quota policy.
     TENANT_NOT_EMPTY = -1702,         ///< Tenant still owns objects or quota.
+
+    // Snapshot tree errors (Range: -1800 to -1899)
+    SNAPSHOT_PARENT_NOT_FOUND = -1800,
+    SNAPSHOT_MODEL_NOT_REGISTERED = -1801,
+    SNAPSHOT_REGISTRY_CONFLICT = -1802,
+    SNAPSHOT_HASH_MISMATCH = -1803,
 };
 
 int32_t toInt(ErrorCode errorCode) noexcept;

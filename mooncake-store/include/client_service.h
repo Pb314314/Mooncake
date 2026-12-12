@@ -540,6 +540,22 @@ class Client {
      */
     tl::expected<bool, ErrorCode> ProbeKey(const std::string& key);
 
+    tl::expected<std::vector<ErrorCode>, ErrorCode> SnapshotCommitBatch(
+        const std::vector<SnapshotCommitRequest>& requests) {
+        return master_client_.SnapshotCommitBatch(requests);
+    }
+    tl::expected<bool, ErrorCode> SnapshotRegister(
+        const SnapshotNamespaceSpec& spec) {
+        return master_client_.SnapshotRegister(spec);
+    }
+    tl::expected<uint64_t, ErrorCode> SnapshotClear(const std::string& ns) {
+        return master_client_.SnapshotClear(ns);
+    }
+    tl::expected<SnapshotMatchResponse, ErrorCode> SnapshotMatch(
+        const SnapshotMatchRequest& request) {
+        return master_client_.SnapshotMatch(request);
+    }
+
     /**
      * @brief Checks if multiple objects exist
      * @param keys Vector of keys to check

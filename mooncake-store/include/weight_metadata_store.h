@@ -9,6 +9,7 @@
 
 #include <ylt/util/tl/expected.hpp>
 
+#include "snapshot_table.h"
 #include "weight_management.h"
 
 namespace mooncake {
@@ -48,12 +49,15 @@ struct WeightMetadataSnapshot {
     std::vector<WeightResidencyOperation> operations;
     uint64_t next_lease_id{1};
     uint64_t next_operation_id{1};
+    // Not weight metadata: the snapshot tree rides along every checkpoint
+    // and promotion path that carries this snapshot.
+    struct_pack::compatible<SnapshotTableImage, 1> snapshot_table;
 
     friend bool operator==(const WeightMetadataSnapshot&,
                            const WeightMetadataSnapshot&) = default;
 };
 YLT_REFL(WeightMetadataSnapshot, schema_version, metadata, leases, operations,
-         next_lease_id, next_operation_id);
+         next_lease_id, next_operation_id, snapshot_table);
 
 tl::expected<void, WeightManagementError> ValidateWeightMetadataSnapshot(
     const WeightMetadataSnapshot& snapshot);

@@ -33,6 +33,26 @@ struct RpcNameTraits<&WrappedMasterService::ProbeKey> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::SnapshotCommitBatch> {
+    static constexpr const char* value = "SnapshotCommitBatch";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::SnapshotRegister> {
+    static constexpr const char* value = "SnapshotRegister";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::SnapshotClear> {
+    static constexpr const char* value = "SnapshotClear";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::SnapshotMatch> {
+    static constexpr const char* value = "SnapshotMatch";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::BatchExistKey> {
     static constexpr const char* value = "BatchExistKey";
 };
@@ -616,6 +636,30 @@ tl::expected<bool, ErrorCode> MasterClient::ExistKey(
         object_key, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
+}
+
+tl::expected<std::vector<ErrorCode>, ErrorCode>
+MasterClient::SnapshotCommitBatch(
+    const std::vector<SnapshotCommitRequest>& requests) {
+    return invoke_rpc<&WrappedMasterService::SnapshotCommitBatch,
+                      std::vector<ErrorCode>>(requests, tenant_id_.value());
+}
+
+tl::expected<bool, ErrorCode> MasterClient::SnapshotRegister(
+    const SnapshotNamespaceSpec& spec) {
+    return invoke_rpc<&WrappedMasterService::SnapshotRegister, bool>(spec);
+}
+
+tl::expected<uint64_t, ErrorCode> MasterClient::SnapshotClear(
+    const std::string& ns) {
+    return invoke_rpc<&WrappedMasterService::SnapshotClear, uint64_t>(
+        ns, tenant_id_.value());
+}
+
+tl::expected<SnapshotMatchResponse, ErrorCode> MasterClient::SnapshotMatch(
+    const SnapshotMatchRequest& request) {
+    return invoke_rpc<&WrappedMasterService::SnapshotMatch,
+                      SnapshotMatchResponse>(request);
 }
 
 std::vector<tl::expected<bool, ErrorCode>> MasterClient::BatchExistKey(

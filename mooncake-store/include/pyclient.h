@@ -614,6 +614,24 @@ class PyClient {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
+    // Snapshot tree on the master (snapshot_table.h).
+    virtual tl::expected<std::vector<ErrorCode>, ErrorCode>
+    snapshot_commit_batch(const std::vector<SnapshotCommitRequest> &) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    virtual tl::expected<bool, ErrorCode> snapshot_register(
+        const SnapshotNamespaceSpec &) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    virtual tl::expected<uint64_t, ErrorCode> snapshot_clear(
+        const std::string &) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    virtual tl::expected<SnapshotMatchResponse, ErrorCode> snapshot_match(
+        const SnapshotMatchRequest &) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+
     // ExistOptions variants. The default implementation ignores the options
     // (prefetch unsupported); RealClient overrides them when
     // enable_ssd_prefetch is on. See docs/source/design/store/ssd-prefetch.md.
