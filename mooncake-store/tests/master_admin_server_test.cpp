@@ -1698,6 +1698,168 @@ TEST_F(MasterAdminServerTest, BatchQueryKeysReturnsLocalDiskReplicaInfo) {
     admin.Stop();
 }
 
+// POST /snapshot/match, the router's read-only match: one node at 32 over
+// block hashes 0 and 1 (31 bytes 0xaa, then the index).
+class MasterAdminSnapshotMatchTest : public ::testing::Test {
+   protected:
+    static constexpr uint64_t kBlock = 1024 * 1024;
+
+    void SetUp() override {
+        WrappedMasterServiceConfig config;
+        config.default_kv_lease_ttl = 60000;
+        config.enable_metric_reporting = false;
+        config.client_active_ttl_sec = 3600;
+        config.eviction_high_watermark_ratio = 0.5;
+        config.eviction_ratio = 0.05;
+        service_ = std::make_shared<WrappedMasterService>(config);
+        Segment segment;
+        segment.id = generate_uuid();
+        segment.name = "snapshot_http_segment";
+        segment.base = 0x300000000;
+        segment.size = 16 * kBlock;
+        ASSERT_TRUE(service_->MountSegment(segment, client_id_));
+        ASSERT_TRUE(service_->SnapshotRegister({.model_key = "m",
+                                                .ns = "st",
+                                                .granularity = 32,
+                                                .hash_block_size = 16,
+                                                .hash_algo = "sha256_cbor",
+                                                .none_hash = none_hash_,
+                                                .resume = "state",
+                                                .key_prefixes = {"eng@"}}));
+        ASSERT_TRUE(Put("a") && Put("sa"));
+        for (int i = 0; i < 2; ++i) {
+            hashes_ += std::string(31, '\xaa') + static_cast<char>(i);
+            hashes_hex_ += std::string(62, 'a') + "0" + std::to_string(i);
+        }
+        auto committed = service_->SnapshotCommitBatch(
+            {{.id = "st/" + hashes_hex_.substr(64),
+              .keys = {"a"},
+              .state_keys = {"sa"},
+              .position = 32}});
+        ASSERT_TRUE(committed.has_value());
+        ASSERT_EQ(committed->front(), ErrorCode::OK);
+
+        port_ = getFreeTcpPort();
+        admin_ = std::make_unique<MasterAdminServer>(
+            static_cast<uint16_t>(port_), false);
+        ASSERT_TRUE(admin_->Start());
+        admin_->SetRuntimeState(ha::MasterRuntimeState::kServing);
+        admin_->SetServiceDelegate(service_);
+        admin_->SetServiceAvailable(true);
+    }
+
+    void TearDown() override {
+        if (admin_) admin_->Stop();
+    }
+
+    bool Put(const std::string& key) {
+        ReplicateConfig cfg;
+        cfg.replica_num = 1;
+        return service_->PutStart(client_id_, key, kBlock, cfg).has_value() &&
+               service_
+                   ->PutEnd(client_id_, ObjectMeta{key, std::nullopt},
+                            ReplicaType::MEMORY)
+                   .has_value();
+    }
+
+    // The request's JSON fields, without braces.
+    std::string Fields(const std::string& model_key = "m",
+                       const std::string& hash_algo = "sha256_cbor") const {
+        return "\"model_key\":\"" + model_key + "\",\"hash_algo\":\"" +
+               hash_algo + "\",\"hash_block_size\":16,\"none_hash\":\"" +
+               none_hash_ + "\",\"num_tokens\":65";
+    }
+
+    struct Response {
+        int status;
+        std::string resp_body;  // owned: the client's buffer dies with it
+    };
+
+    Response Post(
+        const std::string& body,
+        coro_http::req_content_type type = coro_http::req_content_type::json) {
+        coro_http::coro_http_client client;
+        auto result = client.post(
+            "http://127.0.0.1:" + std::to_string(port_) + "/snapshot/match",
+            body, type);
+        return {result.status, std::string(result.resp_body)};
+    }
+
+    static bool Contains(const Response& result, const std::string& text) {
+        return result.resp_body.find(text) != std::string::npos;
+    }
+
+    const std::string none_hash_ = std::string(64, '0');
+    const UUID client_id_ = generate_uuid();
+    std::shared_ptr<WrappedMasterService> service_;
+    std::unique_ptr<MasterAdminServer> admin_;
+    std::string hashes_, hashes_hex_;
+    int port_ = 0;
+};
+
+// It never leases the hit, even when the body asks to, so the hit stays the
+// LRU victim.
+TEST_F(MasterAdminSnapshotMatchTest, HttpMatchDoesNotLease) {
+    auto result = Post("{" + Fields() + ",\"block_hashes\":\"" + hashes_hex_ +
+                       "\",\"touch\":true}");
+    ASSERT_EQ(result.status, 200) << result.resp_body;
+    EXPECT_TRUE(Contains(result, "\"m_tokens\":32")) << result.resp_body;
+
+    // Uncommitted puts past the watermark: only the snapshot LRU can free.
+    for (int i = 0; i < 7; ++i) ASSERT_TRUE(Put("eng@" + std::to_string(i)));
+    auto matched = [&] {
+        return service_
+            ->SnapshotMatch({.model_key = "m",
+                             .hash_algo = "sha256_cbor",
+                             .hash_block_size = 16,
+                             .none_hash = none_hash_,
+                             .block_hashes = hashes_,
+                             .num_tokens = 65})
+            .value()
+            .m_tokens;
+    };
+    for (int i = 0; i < 500 && matched() > 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(matched(), 0u);
+}
+
+// The router's contract: binary or hex hashes; 404 unknown model, 409 hash
+// identity mismatch, 400 bad body, 503 when the service plane is down.
+TEST_F(MasterAdminSnapshotMatchTest, HttpMatchStatusCodes) {
+    auto result = Post("{" + Fields() + "}\n" + hashes_,
+                       coro_http::req_content_type::octet_stream);
+    ASSERT_EQ(result.status, 200) << result.resp_body;
+    EXPECT_TRUE(Contains(result, "\"m_tokens\":32")) << result.resp_body;
+    EXPECT_TRUE(Contains(result, "\"ns\":\"st\"")) << result.resp_body;
+
+    result = Post("{" + Fields("other") + "}\n" + hashes_,
+                  coro_http::req_content_type::octet_stream);
+    EXPECT_EQ(result.status, 404) << result.resp_body;
+    EXPECT_TRUE(Contains(result, "\"error\":-1801")) << result.resp_body;
+    result = Post("{" + Fields("m", "sha256") + "}\n" + hashes_,
+                  coro_http::req_content_type::octet_stream);
+    EXPECT_EQ(result.status, 409) << result.resp_body;
+    EXPECT_TRUE(Contains(result, "\"error\":-1803")) << result.resp_body;
+
+    for (const std::string& body :
+         {"{" + Fields() + ",\"block_hashes\":\"zz\"}",  // bad hex
+          "{" + Fields() + ",\"block_hashes\":\"" + hashes_hex_ +
+              "aa\"}",  // not whole hashes
+          std::string("not json")}) {
+        result = Post(body);
+        EXPECT_EQ(result.status, 400) << body << " " << result.resp_body;
+    }
+    result = Post("{" + Fields() + "}",  // no newline before the hashes
+                  coro_http::req_content_type::octet_stream);
+    EXPECT_EQ(result.status, 400) << result.resp_body;
+
+    admin_->SetServiceAvailable(false);
+    result =
+        Post("{" + Fields() + ",\"block_hashes\":\"" + hashes_hex_ + "\"}");
+    EXPECT_EQ(result.status, 503) << result.resp_body;
+}
+
 }  // namespace test
 }  // namespace mooncake
 

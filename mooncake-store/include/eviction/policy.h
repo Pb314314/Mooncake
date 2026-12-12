@@ -53,6 +53,8 @@ enum class SkipReason : uint8_t {
     kSoftPinned,
     // Another component evicts it, such as a managed weight's lifecycle.
     kExternalEvict,
+    // Written for a snapshot not committed yet (ObjectMetadata).
+    kSnapshotPending,
     // No replica the policy would release.
     kNothingToRelease,
 };

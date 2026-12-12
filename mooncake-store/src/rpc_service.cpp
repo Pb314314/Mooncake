@@ -169,6 +169,41 @@ tl::expected<bool, ErrorCode> WrappedMasterService::ExistKey(
         [] { MasterMetricManager::instance().inc_exist_key_failures(); });
 }
 
+tl::expected<std::vector<ErrorCode>, ErrorCode>
+WrappedMasterService::SnapshotCommitBatch(
+    const std::vector<SnapshotCommitRequest>& requests,
+    const std::string& tenant_id) {
+    return WithRequestTenant(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        [&](const TenantId& resolved_tenant_id)
+            -> tl::expected<std::vector<ErrorCode>, ErrorCode> {
+            return master_service_.SnapshotCommitBatch(requests,
+                                                       resolved_tenant_id);
+        });
+}
+
+tl::expected<bool, ErrorCode> WrappedMasterService::SnapshotRegister(
+    const SnapshotNamespaceSpec& spec) {
+    return master_service_.SnapshotRegister(spec);
+}
+
+tl::expected<uint64_t, ErrorCode> WrappedMasterService::SnapshotClear(
+    const std::string& ns, const std::string& tenant_id) {
+    return WithRequestTenant(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        [&](const TenantId& resolved_tenant_id)
+            -> tl::expected<uint64_t, ErrorCode> {
+            return master_service_.SnapshotClear(ns, resolved_tenant_id);
+        });
+}
+
+tl::expected<SnapshotMatchResponse, ErrorCode>
+WrappedMasterService::SnapshotMatch(const SnapshotMatchRequest& request) {
+    return master_service_.SnapshotMatch(request);
+}
+
 std::vector<tl::expected<bool, ErrorCode>> WrappedMasterService::BatchExistKey(
     const std::vector<std::string>& keys, const std::string& tenant_id) {
     ScopedVLogTimer timer(1, "BatchExistKey");
@@ -2105,6 +2140,10 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::GetStorageConfig,
         &WrappedMasterService::BatchExistKey,
         &WrappedMasterService::BatchProbeKey,
+        &WrappedMasterService::SnapshotCommitBatch,
+        &WrappedMasterService::SnapshotRegister,
+        &WrappedMasterService::SnapshotClear,
+        &WrappedMasterService::SnapshotMatch,
         &WrappedMasterService::MountLocalDiskSegment,
         &WrappedMasterService::UnmountLocalDiskSegment,
         &WrappedMasterService::OffloadObjectHeartbeat,

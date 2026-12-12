@@ -1,5 +1,7 @@
 #include "ha/standby_metadata_store.h"
 
+#include <glog/logging.h>
+
 #include <algorithm>
 #include <limits>
 #include <unordered_set>
@@ -87,6 +89,61 @@ void StandbyMetadataStore::Clear() {
     weight_operations_.clear();
     next_weight_lease_id_ = 1;
     next_weight_operation_id_ = 1;
+    snapshot_nodes_.clear();
+    snapshot_registry_.clear();
+}
+
+bool StandbyMetadataStore::ApplySnapshotOp(OpType type, const std::string& key,
+                                           const std::string& payload) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    SnapshotNodeRecord record;
+    SnapshotNamespaceSpec spec;
+    if (type == OpType::SNAPSHOT_NODE_ERASE) {
+        snapshot_nodes_.erase(key);
+    } else if (type == OpType::SNAPSHOT_NODE_UPSERT &&
+               struct_pack::deserialize_to(record, payload) ==
+                   struct_pack::errc::ok &&
+               record.id == key) {
+        snapshot_nodes_[key] = {++snapshot_seq_, std::move(record)};
+    } else if (type == OpType::SNAPSHOT_NAMESPACE_REGISTER &&
+               struct_pack::deserialize_to(spec, payload) ==
+                   struct_pack::errc::ok &&
+               spec.ns == key) {
+        auto it = std::find_if(snapshot_registry_.begin(),
+                               snapshot_registry_.end(), [&](const auto& s) {
+                                   return s.model_key == spec.model_key &&
+                                          s.ns == spec.ns;
+                               });
+        if (it != snapshot_registry_.end()) {
+            *it = std::move(spec);
+        } else {
+            snapshot_registry_.push_back(std::move(spec));
+        }
+    } else {
+        // Skipped, not stalling replay: promotion validates the table.
+        LOG(ERROR) << "skipping bad snapshot oplog entry, key=" << key;
+    }
+    return true;
+}
+
+SnapshotTableImage StandbyMetadataStore::SnapshotNodesLocked() const {
+    std::vector<std::pair<uint64_t, const SnapshotNodeRecord*>> ordered;
+    for (const auto& [id, entry] : snapshot_nodes_) {
+        ordered.emplace_back(entry.first, &entry.second);
+    }
+    std::sort(ordered.begin(), ordered.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    SnapshotTableImage image{.registry = snapshot_registry_};
+    for (const auto& [seq, record] : ordered) {
+        image.nodes.push_back(*record);
+        if (record->has_state) image.lru.push_back(record->id);
+    }
+    return image;
+}
+
+SnapshotTableImage StandbyMetadataStore::SnapshotNodes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return SnapshotNodesLocked();
 }
 
 bool StandbyMetadataStore::PutWeightMetadata(
@@ -233,6 +290,17 @@ bool StandbyMetadataStore::RestoreWeightMetadata(
     weight_operations_ = std::move(operations);
     next_weight_lease_id_ = snapshot.next_lease_id;
     next_weight_operation_id_ = snapshot.next_operation_id;
+    // Structure first, then recency: lru ids get the latest sequences.
+    const auto image = snapshot.snapshot_table.value_or(SnapshotTableImage{});
+    snapshot_nodes_.clear();
+    snapshot_registry_ = image.registry;
+    for (const auto& record : image.nodes) {
+        snapshot_nodes_[record.id] = {++snapshot_seq_, record};
+    }
+    for (const auto& id : image.lru) {
+        auto it = snapshot_nodes_.find(id);
+        if (it != snapshot_nodes_.end()) it->second.first = ++snapshot_seq_;
+    }
     return true;
 }
 
@@ -269,6 +337,9 @@ WeightMetadataSnapshot StandbyMetadataStore::SnapshotWeightMetadata() const {
               [](const auto& lhs, const auto& rhs) {
                   return lhs.operation_id < rhs.operation_id;
               });
+    if (!snapshot_nodes_.empty() || !snapshot_registry_.empty()) {
+        snapshot.snapshot_table = SnapshotNodesLocked();
+    }
     return snapshot;
 }
 

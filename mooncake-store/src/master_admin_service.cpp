@@ -36,6 +36,22 @@ const uint64_t kMetricReportIntervalSeconds = 10;
 
 namespace {
 
+std::string FromHex(std::string_view hex) {
+    auto nibble = [](char c) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        throw std::invalid_argument("bad hex");
+    };
+    if (hex.size() % 2 != 0) throw std::invalid_argument("odd hex length");
+    std::string out(hex.size() / 2, '\0');
+    for (size_t i = 0; i < out.size(); ++i) {
+        out[i] =
+            static_cast<char>(nibble(hex[2 * i]) << 4 | nibble(hex[2 * i + 1]));
+    }
+    return out;
+}
+
 std::string AppendMetricSections(std::string primary, std::string secondary) {
     if (!primary.empty() && primary.back() != '\n') {
         primary.push_back('\n');
@@ -898,6 +914,58 @@ async_simple::coro::Lazy<void> MasterAdminServer::HandleExpandDfsShards(
                       HttpDfsShardCountResponse{true, *result});
 }
 
+// POST /snapshot/match -> SnapshotMatchResponse JSON; 404 unknown model, 409
+// hash mismatch, 400 bad input. Body: SnapshotMatchRequest as one line of
+// JSON, then (Content-Type: application/octet-stream) "\n" and the raw hashes
+// packed back to back, or (JSON) block_hashes as one hex string.
+void MasterAdminServer::HandleSnapshotMatch(
+    coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
+    SnapshotMatchRequest request;
+    std::string_view body = req.get_body();
+    const bool binary = req.get_header_value("content-type")
+                            .starts_with("application/octet-stream");
+    const size_t newline = binary ? body.find('\n') : body.size();
+    try {
+        if (newline == std::string_view::npos) {
+            throw std::invalid_argument("missing newline after JSON");
+        }
+        struct_json::from_json(request, body.substr(0, newline));
+        if (binary) {
+            request.block_hashes = body.substr(newline + 1);
+        } else {
+            request.block_hashes = FromHex(request.block_hashes);
+        }
+    } catch (const std::exception& e) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS,
+                           std::string("Invalid body: ") + e.what());
+        return;
+    }
+    std::transform(request.none_hash.begin(), request.none_hash.end(),
+                   request.none_hash.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    // Routers only: a lease is for the engine about to load the hit, which
+    // matches over RPC.
+    request.touch = false;
+    WithActiveService(resp, [&](auto service) {
+        auto result = service->SnapshotMatch(request);
+        if (!result) {
+            WriteErrorResponse(resp, ErrorCodeToHttpStatus(result.error()),
+                               result.error());
+            return;
+        }
+        const auto error = static_cast<ErrorCode>(result->error);
+        WriteJsonResponse(resp,
+                          error == ErrorCode::OK ? coro_http::status_type::ok
+                          : error == ErrorCode::SNAPSHOT_MODEL_NOT_REGISTERED
+                              ? coro_http::status_type::not_found
+                          : error == ErrorCode::SNAPSHOT_HASH_MISMATCH
+                              ? coro_http::status_type::conflict
+                              : ErrorCodeToHttpStatus(error),
+                          *result);
+    });
+}
+
 void MasterAdminServer::HandleCreateDrainJob(
     coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
     CreateDrainJobRequest request;
@@ -1432,6 +1500,11 @@ void MasterAdminServer::HandleRemoveAll(coro_http::coro_http_request& req,
 void MasterAdminServer::RegisterHandler() {
     using namespace coro_http;
 
+    http_server_.set_http_handler<POST>(
+        "/snapshot/match",
+        [this](coro_http_request& req, coro_http_response& resp) {
+            HandleSnapshotMatch(req, resp);
+        });
     http_server_.set_http_handler<POST>(
         "/api/v1/soft_pin",
         [this](coro_http_request& req, coro_http_response& resp) {

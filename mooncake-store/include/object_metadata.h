@@ -158,6 +158,15 @@ struct ObjectMetadata {
     // otherwise be distinguished from the current write.
     HeapOptional<PendingSoftPinAction> pending_soft_pin_action;
     const bool hard_pinned{false};  // immutable, set at creation
+    // Snapshot nodes listing this object (snapshot_table.h); a referenced
+    // object is hard-pinned. Not persisted: rebuilt from the table.
+    uint32_t snapshot_refs{0};
+    // PutEnd time (ms) of an uncommitted object under a registered snapshot
+    // key prefix; 0 = not pending. Soft state.
+    int64_t snapshot_pending_since_ms{0};
+    // The table released it but it is still in use (leased, a replica
+    // awaiting its segment, or an HA REMOVE not durable yet). Soft state.
+    bool snapshot_released{false};
     bool memory_cache_total_accounted{false};
     bool disk_cache_total_accounted{false};
 
@@ -481,7 +490,8 @@ struct ObjectMetadata {
         }
     }
 
-    bool IsHardPinned() const { return hard_pinned; }
+    bool IsHardPinned() const { return hard_pinned || snapshot_refs > 0; }
+    bool IsSnapshotReferenced() const { return snapshot_refs > 0; }
 
     bool IsGrouped() const { return !group_id.empty(); }
 

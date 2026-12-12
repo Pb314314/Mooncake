@@ -23,6 +23,11 @@ enum class OpType : uint8_t {
     WEIGHT_METADATA_DELETE = 9,
     WEIGHT_LEASE_UPSERT = 10,
     WEIGHT_LEASE_DELETE = 11,
+    // Snapshot tree (object_key: node id / namespace; payload: struct_pack
+    // SnapshotNodeRecord / SnapshotNamespaceSpec).
+    SNAPSHOT_NODE_UPSERT = 12,
+    SNAPSHOT_NODE_ERASE = 13,
+    SNAPSHOT_NAMESPACE_REGISTER = 14,
     OP_TYPE_MAX,
 };
 

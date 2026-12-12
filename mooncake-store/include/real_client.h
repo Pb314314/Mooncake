@@ -401,6 +401,15 @@ class RealClient : public PyClient {
      */
     std::vector<int> batchIsExist(const std::vector<std::string> &keys);
 
+    tl::expected<std::vector<ErrorCode>, ErrorCode> snapshot_commit_batch(
+        const std::vector<SnapshotCommitRequest> &requests) override;
+    tl::expected<bool, ErrorCode> snapshot_register(
+        const SnapshotNamespaceSpec &spec) override;
+    tl::expected<uint64_t, ErrorCode> snapshot_clear(
+        const std::string &ns) override;
+    tl::expected<SnapshotMatchResponse, ErrorCode> snapshot_match(
+        const SnapshotMatchRequest &request) override;
+
     WeightRpcResult<WeightRevisionMetadata> begin_weight_import(
         const BeginWeightImportRequest &request) override;
     WeightRpcResult<WeightRevisionMetadata> commit_weight_import(

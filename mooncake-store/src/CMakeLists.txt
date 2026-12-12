@@ -38,6 +38,8 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     eviction/offloading_reclaimer.cpp
     eviction/report_observers.cpp
     master_service.cpp
+    master_service_snapshot.cpp
+    snapshot_table.cpp
     promotion_candidate_tracker.cpp
     master_store_backend.cpp
     weight_store_manager.cpp

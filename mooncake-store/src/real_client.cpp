@@ -3159,6 +3159,31 @@ std::vector<int> RealClient::batchProbeKey(const std::vector<std::string> &keys,
     return results;
 }
 
+tl::expected<std::vector<ErrorCode>, ErrorCode>
+RealClient::snapshot_commit_batch(
+    const std::vector<SnapshotCommitRequest> &requests) {
+    if (!client_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    return client_->SnapshotCommitBatch(requests);
+}
+
+tl::expected<bool, ErrorCode> RealClient::snapshot_register(
+    const SnapshotNamespaceSpec &spec) {
+    if (!client_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    return client_->SnapshotRegister(spec);
+}
+
+tl::expected<uint64_t, ErrorCode> RealClient::snapshot_clear(
+    const std::string &ns) {
+    if (!client_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    return client_->SnapshotClear(ns);
+}
+
+tl::expected<SnapshotMatchResponse, ErrorCode> RealClient::snapshot_match(
+    const SnapshotMatchRequest &request) {
+    if (!client_) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    return client_->SnapshotMatch(request);
+}
+
 #define DEFINE_REAL_WEIGHT_METHOD(method, client_method, request_type, \
                                   result_type)                         \
     WeightRpcResult<result_type> RealClient::method(                   \

@@ -1,0 +1,262 @@
+# Snapshot Tree
+
+The snapshot tree lets an inference engine resume a request from the deepest
+stored prefix it can load, and lets a router ask the same question without
+touching the engine. A snapshot is a resume point: the KV objects of a prefix,
+plus, for hybrid (Mamba-style) models, the state objects at its end. The
+master keeps one node per snapshot over ordinary store objects and pins those
+objects by reference count, so a snapshot is matchable only while everything
+it needs is resident.
+
+With no namespace registered the master behaves exactly as without the
+feature: puts, eviction and removal take no snapshot path.
+
+## Model
+
+- **Namespace.** A client registers `(model_key, ns)` with a granularity `g`,
+  its block-hash identity (`hash_algo`, `hash_block_size`, `none_hash`), a
+  `lookahead` and a `resume` mode. `model_key` groups namespaces: a match
+  searches every namespace registered under it.
+- **Snapshot id.** `id(m) = ns + "/" + hex(block_hashes[m / hash_block_size - 1])`
+  for positive multiples `m` of `g`. The block hashes are the client's
+  chained prefix hashes, so equal ids mean equal prefixes, and anyone holding
+  the prompt's hashes (engine or router) can derive every candidate id.
+- **Node.** `parent` (`""` for a root), `keys` (KV objects added since the
+  parent), `state_keys`, `position` (tokens), and for `kv_prefix` the
+  `aliases`: ids of the inner positions the node's KV covers. A node exists
+  only while its own and all ancestors' KV objects are referenced.
+- **Resume modes.**
+  - `state`: only nodes with state are resume points. Eviction first drops an
+    interior node's state (the node stays for its children's KV); a node with
+    neither state nor children is freed, cascading up. A commit with empty
+    `state_keys` is still a resume point: a client whose resume needs state
+    must always send it.
+  - `kv_prefix` (full attention): every covered position resumes. Eviction
+    frees leaves only, so the resumable positions of a prefix are always one
+    run from 0.
+- **Eviction.** One LRU over all snapshots, run by the eviction thread under
+  memory pressure after ordinary object eviction. Freeing a node releases its
+  references; the objects then go through normal eviction. A freed id leaves
+  a tombstone `id -> parent` for hint walks.
+- **Recency.** A use touches the node and all its ancestors, the node newest:
+  an engine match (`touch=True`) its hit, a commit the committed node. A
+  shared prefix (e.g. a system prompt) is therefore refreshed by every request
+  that resumes deeper. vLLM's HBM snapshot cache uses the same rule for a
+  finished request's chain. A node that is not a victim candidate yet (a
+  `kv_prefix` node with children) is ordered, once it becomes one, by the
+  last use of it or of any descendant. So a `kv_prefix` use moves only the
+  used node's clock, and a freed node passes its clock to its parent: the
+  same victims, in the same order, as touching the whole chain. States on
+  the chain are moved at the use. `--snapshot_state_touch` chooses how a
+  use (engine match and commit alike) treats the states on the chain:
+  `chain` (default, the rule above), `deferred` (the same victims and
+  order; an engine match takes the clocks in its shared hold and queues
+  the states, and the next mutation of the table applies the queue first)
+  or `node` (only the used node is touched: a state that later turns only
+  pass through ages from its own last use, so fork points kept hot only by
+  their descendants' uses are evicted earlier, and more conversations fit).
+- **Pending objects.** An object put under a registered `key_prefixes` entry
+  is kept from ordinary eviction until a commit references it, or for
+  `--snapshot_pending_timeout_ms` after its PutEnd.
+
+## Python API (`MooncakeDistributedStore`)
+
+```python
+snapshot_register(model_key, namespace, granularity, hash_block_size,
+                  lookahead=0, resume="state", *, hash_algo: str,
+                  none_hash: bytes, key_prefixes: list[str] = []) -> int
+```
+
+Idempotent. Returns 0, `SNAPSHOT_REGISTRY_CONFLICT` if the namespace exists
+with another granularity, lookahead, resume mode, hash identity or set of
+`key_prefixes` (a namespace names one key layout: engines storing other keys
+under it would match snapshots they cannot load), or if the model key has
+another hash identity, or `INVALID_PARAMS` (empty names, a namespace
+containing `/`, `granularity` not a multiple of `hash_block_size`, unknown
+`resume`, more than 64 key prefixes, a name, hash field or key prefix over
+4096 bytes, more than 4096 namespaces).
+
+```python
+snapshot_commit_batch(commits: list[dict]) -> list[int]
+```
+
+Each dict has `id` (required), `parent`, `keys`, `state_keys`, `aliases`,
+`position` (defaults `""`, `[]`, `[]`, `[]`, `0`). Commits apply in order in
+one RPC; a commit may name an earlier one as its parent. Each is atomic: every
+key must be a readable object of the caller's tenant, else nothing changes.
+One code per commit:
+
+| Code | Meaning |
+|------|---------|
+| 0 | committed; an existing id with state is touched, a KV-only one gets `state_keys` as its state |
+| `SNAPSHOT_PARENT_NOT_FOUND` | parent unknown, another tenant's, or failed earlier in the batch |
+| `SNAPSHOT_MODEL_NOT_REGISTERED` | the id's namespace is not registered |
+| `OBJECT_NOT_FOUND` | a key is missing or not readable |
+| `OBJECT_ALREADY_EXISTS` | the id belongs to another tenant |
+| `INVALID_PARAMS` | empty id, id equal to parent, state keys on `kv_prefix`, id over 4096 bytes or node over 10 MiB |
+
+`position` 0 means unknown: such a node cannot answer a hint. A `kv_prefix`
+node lists as `aliases` the ids of the positions it covers below its own,
+oldest first, one granularity apart; a parent may be named by an alias.
+The master releases the snapshot lock between commits after
+`--snapshot_evict_hold_us`, so a long batch does not block matches.
+It references a batch's readable objects before it takes the snapshot lock
+(from then on eviction and `remove` leave them alone, as committed ones),
+only inserts under the exclusive lock, and drops the references a commit did
+not use after it. An object erased in between (unmounted segment, expired
+client) fails its commit with `OBJECT_NOT_FOUND`; one that has become
+unreadable but is not erased yet is dropped from the table once it is, as
+for any committed node.
+
+```python
+snapshot_clear(namespace) -> int
+```
+
+Drops every snapshot the caller's tenant committed under `namespace`, with
+any descendants, and releases their references, so `remove_all` (or eviction)
+can remove the objects. For an engine's cache reset: `remove_all(force=True)`
+alone keeps every object a snapshot references. Returns 0 or
+`INVALID_PARAMS` (empty namespace or one containing `/`). Holds the snapshot
+lock for the whole namespace.
+
+```python
+snapshot_match(model_key, block_hashes, num_tokens, *, hash_algo,
+               hash_block_size, none_hash: bytes, hint_position=0,
+               hash_offset=0, touch=False) -> dict
+```
+
+`block_hashes` is one packed bytes-like buffer (or a list of bytes), at most
+131072 hashes. Returns `{error, m_tokens, snapshot_id, namespace, epoch,
+hint_used}`:
+
+- `error`: 0, `SNAPSHOT_MODEL_NOT_REGISTERED`, `SNAPSHOT_HASH_MISMATCH` (the
+  request's hash identity differs from the registered one) or
+  `INVALID_PARAMS` (length not a multiple of the hash size, too many hashes).
+- `m_tokens`: the deepest resume point, 0 if none. It is at most
+  `top = floor(min(num_tokens - max(1, lookahead), hashed tokens) / g) * g`,
+  so the engine always computes at least one token (vLLM's
+  `vllm.v1.core.prefix_snapshot.snapshot_top`; the test
+  `test_shared_vectors` checks ids and top against vLLM's vectors).
+- `snapshot_id`, `namespace`: the hit.
+- `epoch`: changes when a master starts or is promoted.
+- `touch=True` (engines) touches the hit and its ancestors in the LRU and
+  leases the hit for `--default_kv_lease_ttl`, so eviction skips it while it
+  is loaded.
+  `touch=False` (routers) is read-only. Both search under a shared lock,
+  and an engine match leases its hit in that same hold, so LRU eviction
+  (exclusive) cannot take a hit before it is leased. A `kv_prefix` hit with
+  no state above it is touched in that hold too: the match takes no
+  exclusive lock. With `--snapshot_state_touch=deferred` so is any hit
+  (while the queue, 4096 states, has room), and with `node` any
+  `kv_prefix` hit. Otherwise the touch takes the exclusive lock (it moves
+  states in the LRU list), and searches again if the hit was freed in
+  between by a lost object, a clear or a restore.
+
+Search: `state` namespaces scan candidates from `top` down and stop at the
+first hit; `kv_prefix` namespaces binary search, since their positions are
+downward closed.
+
+### Hints
+
+`hint_position` is the position an earlier match of the session returned. The
+master derives the anchor id from this request's own hash at block
+`hint_position / hash_block_size - 1`, so an edited prompt simply misses. The
+hint is used only if `hint_position` is a multiple of the granularity and its
+hash was sent (`hash_offset < hint_position / hash_block_size`).
+
+- `resolved`: the anchor is a resume point; the search continues above it.
+- `walked`: the anchor is gone; the master followed parents and tombstones
+  (up to 256 steps) to the nearest usable ancestor, then searched above it.
+  The ancestor must be this request's own id at its position, so its hash
+  must have been sent; otherwise the walk stops (a parent named by an alias
+  links to a node that may sit on another prompt).
+- `deeper`: a resolved or walked hint, and a deeper hit was found.
+- `fallback`: the hint was unusable or its chain is broken.
+- `""`: no hint sent.
+
+On a `kv_prefix` namespace a missed anchor is also an upper bound: the search
+runs between the walked-back ancestor (or 0) and the hint.
+
+`hash_offset` lets a client skip sending the hashes below the hint. Positions
+below the first sent hash are then neither searched nor walked to, so
+`m_tokens` is the deepest match only when `hint_used` is `resolved` or
+`deeper`. Otherwise it may be short: resend with `hash_offset=0`.
+
+### Errors and guarantees
+
+`SNAPSHOT_PARENT_NOT_FOUND` -1800, `SNAPSHOT_MODEL_NOT_REGISTERED` -1801,
+`SNAPSHOT_REGISTRY_CONFLICT` -1802, `SNAPSHOT_HASH_MISMATCH` -1803; other
+codes are the store's (`INVALID_PARAMS` -600, `OBJECT_NOT_FOUND` -704,
+`OBJECT_ALREADY_EXISTS` -705).
+
+A hit's objects can still be lost after the match: an unmounted segment or an
+expired client is applied to the table at its next commit or eviction round,
+and can happen at any time after the reply. A failed load of a hit must be
+treated as a miss.
+
+## HTTP: `POST /snapshot/match`
+
+Served on the master's metrics port for routers. The body is the match
+request as one line of JSON (`model_key`, `hash_algo`, `hash_block_size`,
+`none_hash` as hex, `num_tokens`, optional `hint_position`, `hash_offset`),
+then either:
+
+- `Content-Type: application/octet-stream`: `"\n"` and the raw hashes packed
+  back to back, or
+- `Content-Type: application/json`: `block_hashes` in the JSON as one hex
+  string.
+
+```python
+body = json.dumps(meta).encode() + b"\n" + b"".join(hashes)
+```
+
+The response is the match result as JSON (namespace key `ns`). The endpoint
+never touches or leases: `touch` in the body is ignored.
+
+| Status | Meaning |
+|--------|---------|
+| 200 | matched (`m_tokens` may be 0) |
+| 400 | bad JSON, bad hex, missing newline, hashes not a whole number |
+| 404 | model key not registered (`error` -1801) |
+| 409 | hash identity mismatch (`error` -1803) |
+| 503 | the master's service plane is not active (standby) |
+
+## Locking
+
+One reader-writer lock guards the table of every namespace.
+
+| Path | Lock |
+|------|------|
+| router match (`touch=False`, HTTP) | shared |
+| engine match (`touch=True`) | shared for the search, the lease (an atomic raised to now + `--default_kv_lease_ttl`) and the touch of a `kv_prefix` hit with no state above it; moving states takes the exclusive lock, except with `deferred` (queued in the shared hold; exclusive only when the queue is full) |
+| commit, commit batch | objects referenced before and released after the lock; exclusive only to insert and touch; a batch lets the lock go every `--snapshot_evict_hold_us` |
+| eviction | exclusive in chunks of `--snapshot_evict_hold_us`; object releases after each chunk |
+| register, clear, HA export and restore | exclusive |
+
+A `kv_prefix` touch only raises the node's clock. The leaf index is kept in
+the order of the clocks the leaves had when indexed, and the eviction thread
+re-sorts a leaf when it reaches one whose clock has moved since. Queued
+`deferred` touches are applied in clock order before the next change to the
+table or export. The lock prefers readers: routers matching in a tight
+loop can hold off commits and eviction.
+
+## Master flags
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--snapshot_pending_timeout_ms` | 10000 | how long an uncommitted object under a registered key prefix is kept from eviction |
+| `--snapshot_tombstone_cap` | 1000000 | freed ids kept for hint walks, oldest dropped first; 0 disables. Each holds its id twice plus its parent id; the first registration reserves this many hash buckets |
+| `--snapshot_evict_hold_us` | 500 | snapshot eviction and batch commits release the lock after about this long |
+| `--default_kv_lease_ttl` | 10000 (ms) | the store's read lease, also the lease of a `touch=True` hit |
+| `--snapshot_state_touch` | `chain` | how a use refreshes the states on its chain: `chain`, `deferred` (same order, engine matches off the exclusive lock) or `node` (the used node only); see Recency |
+
+## High availability
+
+With the OpLog enabled, node upserts, node erases and namespace registrations
+are replicated, and checkpoints carry the table. A promoted master restores
+it, re-takes the object references, drops nodes whose objects are missing,
+and matches a restored node only once its objects are readable. Leases and
+tombstones are soft state and are not replicated: after a failover a stale
+hint falls back to a plain search, and LRU order (updated on standbys by
+mutations only, not by matches) is approximate. A checkpoint applies queued
+`deferred` touches before it exports the order.

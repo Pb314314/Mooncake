@@ -60,6 +60,7 @@
 #include "ha/oplog/ordered_oplog_writer.h"
 #include "allocator.h"
 #include "metadata_store.h"
+#include "snapshot_table.h"
 
 namespace mooncake {
 
@@ -83,6 +84,7 @@ class PrefetchTaskMasterTest;
 /*
  * @brief MasterService is the main class for the master server.
  * Lock order: To avoid deadlocks, the following lock order should be followed:
+ * 0. snapshot_mutex_
  * 1. client_mutex_
  * 2. the namespace policy's admission token (NamespacePolicy::AdmitWrite;
  *    the tenant quota policy's policy lock)
@@ -91,6 +93,11 @@ class PrefetchTaskMasterTest;
  * 5. the tenant quota policy's recompute lock
  * 6. the quota table's shard locks or segment_mutex_
  * 7. soft_pin_deadline_index_ mutex
+ *
+ * snapshot_evict_mutex_ comes before 0. The snapshot leaf locks
+ * (snapshot_lost_mutex_, snapshot_prefix_mutex_) are taken under any of
+ * these and take nothing. A snapshot commit pins its objects (3, 4) before
+ * it takes 0 and settles them after it lets 0 go.
  *
  * Strict tenant admission and policy mutation paths that need both the
  * quota policy lock and master_state_mutex_ must acquire the policy lock
@@ -242,6 +249,28 @@ class MasterService {
      */
     auto ExistKey(const std::string& key, const TenantId& tenant_id)
         -> tl::expected<bool, ErrorCode>;
+
+    // Snapshot tree (snapshot_table.h). Commits in order, releasing the
+    // snapshot lock between commits after --snapshot_evict_hold_us. Each is
+    // atomic: every key must be a readable object of `tenant_id`, else
+    // nothing changes, and a failure fails only the requests below it
+    // (their parent is missing). An id outside the registered namespaces
+    // gets SNAPSHOT_MODEL_NOT_REGISTERED. An existing id is touched if it
+    // has state, or gets `state_keys` as its state.
+    std::vector<ErrorCode> SnapshotCommitBatch(
+        std::vector<SnapshotCommitRequest> requests, const TenantId& tenant_id);
+    tl::expected<bool, ErrorCode> SnapshotRegister(
+        const SnapshotNamespaceSpec& spec);
+    // Drops every snapshot of namespace `ns` that `tenant_id` committed
+    // (an engine's cache reset), releasing their objects to ordinary
+    // removal. Returns the number of nodes dropped.
+    tl::expected<uint64_t, ErrorCode> SnapshotClear(const std::string& ns,
+                                                    const TenantId& tenant_id);
+    // A hit's objects can be lost after the match (a segment or client
+    // goes; the table drops dependents at its next mutation), so a failed
+    // load of a hit is a miss.
+    SnapshotMatchResponse SnapshotMatch(const SnapshotMatchRequest& request);
+    SnapshotTableImage ExportSnapshotTable();
 
     std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
         const std::vector<std::string>& keys, const TenantId& tenant_id);
@@ -1150,7 +1179,8 @@ class MasterService {
     // `evict_ratio_lowerbound`. It consumes the allocation-pressure signal and
     // raises it again when the round could free nothing that was there to
     // free.
-    void BatchEvict(double evict_ratio_target, double evict_ratio_lowerbound);
+    void BatchEvict(double evict_ratio_target, double evict_ratio_lowerbound,
+                    uint64_t* released_bytes = nullptr);
     void NoFBatchEvict(double evict_ratio_target,
                        double evict_ratio_lowerbound);
     using NamespaceEvictionResult = StoreControl::EvictionResult;
@@ -1624,6 +1654,134 @@ class MasterService {
         const std::vector<ReplicaID>& removed_replica_ids)
         NO_THREAD_SAFETY_ANALYSIS;
 
+    // Snapshot tree. Helpers named *Locked run under snapshot_mutex_.
+    //
+    // A commit references its objects before it takes snapshot_mutex_
+    // (PinSnapshotCommits), hands the references the node needs to the
+    // table under it (SnapshotCommitLocked) and drops the rest after it
+    // (SettleSnapshotCommitPins).
+    struct SnapshotCommitPin {
+        // Referenced prefixes of the request's keys and state_keys, and
+        // whether each list was referenced whole.
+        size_t keys = 0, state_keys = 0;
+        bool keys_ok = false, state_ok = false;
+        // A list stopped at a key whose loss was not drained yet.
+        bool lost_pending = false;
+        // The lists whose references the table took.
+        bool took_keys = false, took_state_keys = false;
+        // Under snapshot_lost_mutex_: tenant-scoped keys of pinned objects
+        // erased since.
+        std::unordered_set<std::string> lost;
+    };
+    // Without snapshot_mutex_: normalizes the requests and references their
+    // readable objects, each list up to its first unreadable or lost key.
+    void PinSnapshotCommits(std::vector<SnapshotCommitRequest>& requests,
+                            const TenantId& tenant,
+                            std::vector<SnapshotCommitPin>& pins);
+    size_t PinSnapshotObjects(const TenantId& tenant_id,
+                              const std::vector<std::string>& keys,
+                              SnapshotCommitPin& pin);
+    // Commits pinned requests in order, then settles their pins.
+    std::vector<ErrorCode> CommitPinnedSnapshots(
+        std::vector<SnapshotCommitRequest>& requests, const TenantId& tenant,
+        std::vector<SnapshotCommitPin>& pins);
+    tl::expected<void, ErrorCode> SnapshotCommitLocked(
+        SnapshotCommitRequest& request, const TenantId& tenant,
+        SnapshotCommitPin& pin);
+    // Gives the table the pinned references of the state keys (and the KV
+    // keys if `with_keys`): false if a list is not pinned whole or one of
+    // its objects was erased since. A list stopped at an undrained loss is
+    // referenced here instead, as without pins.
+    bool TakeSnapshotPinsLocked(const TenantId& tenant,
+                                const SnapshotCommitRequest& request,
+                                SnapshotCommitPin& pin, bool with_keys);
+    // Without snapshot_mutex_: unregisters the pins; drops the references
+    // the table did not take and clears the pending and released marks of
+    // the objects it did.
+    void SettleSnapshotCommitPins(
+        const std::vector<SnapshotCommitRequest>& requests,
+        const TenantId& tenant, std::vector<SnapshotCommitPin>& pins);
+    // References `keys` (all or none; readable or, on restore, present).
+    bool AcquireSnapshotRefsLocked(const TenantId& tenant_id,
+                                   const std::vector<std::string>& keys,
+                                   bool require_readable);
+    // Drops the references on the first `count` keys; deletes nothing.
+    void UnrefSnapshotObjectsLocked(const TenantId& tenant_id,
+                                    const std::vector<std::string>& keys,
+                                    size_t count);
+    void RefreshSnapshotKeyPrefixesLocked();
+    // A use of `id` by --snapshot_state_touch: under the exclusive lock, or
+    // (returns whether it did) under the shared lock.
+    void TouchSnapshotLocked(const std::string& id);
+    bool TouchSnapshotShared(const std::string& id) const;
+    // Releases references, deletes objects left unreferenced (skipping keys
+    // in `lost`) and logs the changed nodes; returns the bytes freed.
+    uint64_t ApplySnapshotEffectsLocked(
+        const SnapshotTable::Effects& effects,
+        const std::unordered_set<std::string>& lost = {});
+    // The releases alone. `evicting`: the eviction thread's batch, run
+    // without snapshot_mutex_; skips keys erased since the table update.
+    uint64_t ReleaseSnapshotRefs(
+        const std::vector<std::pair<TenantId, std::string>>& released,
+        const std::unordered_set<std::string>& lost, bool evicting);
+    // Records an eviction batch's releases before they run without
+    // snapshot_mutex_ (see snapshot_releasing_).
+    void BeginSnapshotReleasesLocked(
+        const std::vector<std::pair<TenantId, std::string>>& released);
+    void PersistSnapshotNodesLocked(const std::vector<std::string>& ids);
+    void DrainLostSnapshotObjectsLocked();
+    bool SnapshotObjectReadable(const TenantId& tenant_id,
+                                const std::string& key);
+    void RestoreSnapshotTable(const SnapshotTableImage& image);
+    // Under the object's key lock.
+    void NoteSnapshotObjectErased(const TenantId& tenant_id,
+                                  const std::string& key,
+                                  ObjectMetadata& metadata);
+    void MarkSnapshotPending(ObjectMetadata& metadata, const std::string& key);
+    void ClearSnapshotPending(ObjectMetadata& metadata);
+    void ClearSnapshotReleased(ObjectMetadata& metadata);
+    bool SnapshotPendingProtects(
+        const ObjectMetadata& metadata,
+        std::chrono::system_clock::time_point now) const;
+    // Eviction thread: snapshot LRU eviction after ordinary object eviction,
+    // in chunks bounded in time so matches wait at most one chunk; object
+    // releases run after each chunk, outside the lock. Returns the bytes
+    // it released.
+    uint64_t SnapshotLruEvict(bool allocation_pressure,
+                              uint64_t object_released_bytes);
+
+    std::shared_mutex snapshot_mutex_;  // shared: match only
+    // Some namespace is registered. Until then the snapshot code stays off
+    // the put and eviction paths.
+    std::atomic<bool> snapshot_registered_{false};
+    static size_t SnapshotTombstoneCap();
+    enum class SnapshotStateTouch { kChain, kDeferred, kNode };
+    static SnapshotStateTouch SnapshotStateTouchFlag();
+    const SnapshotStateTouch snapshot_state_touch_{SnapshotStateTouchFlag()};
+    size_t SnapshotDeferredTouches() const;
+    SnapshotTable snapshot_table_{
+        SnapshotTombstoneCap(), SnapshotDeferredTouches()};  // snapshot_mutex_
+    // Bytes of referenced / pending objects.
+    std::atomic<uint64_t> snapshot_referenced_bytes_{0};
+    std::atomic<uint64_t> snapshot_pending_bytes_{0};
+    // Bytes of objects marked snapshot_released.
+    std::atomic<uint64_t> snapshot_released_bytes_{0};
+    // Registered key prefixes; a leaf lock.
+    mutable std::shared_mutex snapshot_prefix_mutex_;
+    std::vector<std::string> snapshot_key_prefixes_;
+    // Tenant-scoped keys of referenced objects erased underneath; a leaf
+    // lock.
+    std::mutex snapshot_lost_mutex_;
+    std::unordered_set<std::string> snapshot_lost_;
+    // Under snapshot_lost_mutex_: the objects commits in flight pinned, by
+    // tenant-scoped key (see SnapshotCommitPin::lost).
+    std::unordered_multimap<std::string, SnapshotCommitPin*> snapshot_pins_;
+    // Under snapshot_lost_mutex_: keys of the eviction batch whose releases
+    // run outside snapshot_mutex_, and those erased meanwhile.
+    std::unordered_set<std::string> snapshot_releasing_;
+    std::unordered_set<std::string> snapshot_release_void_;
+    std::mutex snapshot_evict_mutex_;  // one eviction batch at a time
+
     // Lease related members
     const uint64_t default_kv_lease_ttl_;     // in milliseconds
     const uint64_t default_kv_soft_pin_ttl_;  // in milliseconds
@@ -1635,9 +1793,9 @@ class MasterService {
         false};  // Set to trigger memory eviction when allocation fails
     std::atomic<bool> need_nof_eviction_{
         false};  // Set to trigger NoF eviction when allocation fails
-    const double eviction_ratio_;                 // in range [0.0, 1.0]
-    const double eviction_high_watermark_ratio_;  // in range [0.0, 1.0]
-    const double nof_eviction_ratio_;             // in range [0.0, 1.0]
+    const double eviction_ratio_;                     // in range [0.0, 1.0]
+    const double eviction_high_watermark_ratio_;      // in range [0.0, 1.0]
+    const double nof_eviction_ratio_;                 // in range [0.0, 1.0]
     const double nof_eviction_high_watermark_ratio_;  // in range [0.0, 1.0]
 
     // Memory eviction (see eviction::Evictor) and what it is built from: the

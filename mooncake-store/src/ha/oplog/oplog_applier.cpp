@@ -114,6 +114,12 @@ bool OpLogApplier::ApplyOpLogEntry(const OpLogEntry& entry) {
         case OpType::WEIGHT_LEASE_DELETE:
             applied = ApplyWeightLeaseDelete(entry);
             break;
+        case OpType::SNAPSHOT_NODE_UPSERT:
+        case OpType::SNAPSHOT_NODE_ERASE:
+        case OpType::SNAPSHOT_NAMESPACE_REGISTER:
+            applied = metadata_store_->ApplySnapshotOp(
+                entry.op_type, entry.object_key, entry.payload);
+            break;
         default:
             LOG(ERROR) << "OpLogApplier: unsupported op_type="
                        << static_cast<int>(entry.op_type)

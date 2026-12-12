@@ -69,3 +69,9 @@ target_link_libraries(uring_batch_read_bench PRIVATE mooncake_store)
 # Add group index write path benchmark executable
 add_executable(group_index_contention_bench group_index_contention_bench.cpp)
 target_link_libraries(group_index_contention_bench PRIVATE mooncake_store)
+
+# Snapshot tree lock microbench (snapshot_mutex_ wait/hold, match latency)
+add_executable(snapshot_lock_bench snapshot_lock_bench.cpp)
+target_link_libraries(
+  snapshot_lock_bench PRIVATE master_service_test_peer cachelib_memory_allocator
+                              gflags::gflags glog::glog pthread ${CMAKE_DL_LIBS})
