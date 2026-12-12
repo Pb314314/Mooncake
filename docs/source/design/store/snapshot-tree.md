@@ -103,10 +103,14 @@ The master releases the snapshot lock between commits after
 It references a batch's readable objects before it takes the snapshot lock
 (from then on eviction and `remove` leave them alone, as committed ones),
 only inserts under the exclusive lock, and drops the references a commit did
-not use after it. An object erased in between (unmounted segment, expired
-client) fails its commit with `OBJECT_NOT_FOUND`; one that has become
+not use after it. Readability is checked at that reference: an object not
+readable then fails its commit with `OBJECT_NOT_FOUND`, even if it is by the
+time the lock is taken. An object erased in between (unmounted segment,
+expired client) fails its commit with `OBJECT_NOT_FOUND`; one that has become
 unreadable but is not erased yet is dropped from the table once it is, as
-for any committed node.
+for any committed node. A commit that names a key lost earlier and put again
+before the master processed the loss instead references its objects under
+the lock, whichever objects its keys hold then.
 
 ```python
 snapshot_clear(namespace) -> int

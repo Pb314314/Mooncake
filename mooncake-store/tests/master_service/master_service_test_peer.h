@@ -389,6 +389,10 @@ class MasterServiceTestPeer {
         return service.CommitPinnedSnapshots(pinned.requests,
                                              TenantId::Default(), pinned.pins);
     }
+    static void SetSnapshotCommitFaultHook(MasterService& service,
+                                           std::function<void()> hook) {
+        service.snapshot_commit_fault_hook_ = std::move(hook);
+    }
     // Commit pins not settled yet.
     static size_t SnapshotPinsInFlight(MasterService& service) {
         std::lock_guard<std::mutex> lock(service.snapshot_lost_mutex_);
