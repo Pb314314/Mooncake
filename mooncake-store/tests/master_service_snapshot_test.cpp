@@ -559,6 +559,85 @@ TEST_F(MasterServiceSnapshotTest, ObjectLostAfterItsPinFailsTheCommit) {
     }
 }
 
+// A commit batch that throws (an allocation) at any point after it pinned
+// an object leaves no pin registered, since the pins live in the batch, and
+// no reference the table does not hold.
+TEST_F(MasterServiceSnapshotTest, CommitThrowLeavesNoPinOrReference) {
+    struct Fault {};
+    const std::vector<std::string> keys = {"k0",  "s0", "k1",  "s1", "k2",
+                                           "k2b", "s2", "s0b", "k3", "s3"};
+    for (int fail_at = 1;; ++fail_at) {
+        SCOPED_TRACE(fail_at);
+        // Two 16 MiB segments: an eviction round takes 1 MiB.
+        auto service = MakeService(0.95, 1.0 / 32);
+        auto lost = PrepareSimpleSegment(
+            *service, "lost", kDefaultSegmentBase + 64 * kBlock, 16 * kBlock);
+        for (int i = 0; i < 4; ++i) {
+            ASSERT_TRUE(Put(*service, keys[i], kBlock, "snap"));
+        }
+        for (size_t i = 4; i < keys.size(); ++i) {
+            ASSERT_TRUE(Put(*service, keys[i], kBlock, "lost"));
+        }
+        ASSERT_TRUE(Commit(*service, "t/n0", "", {"k0"}, {"s0"}));
+        ASSERT_TRUE(Commit(*service, "t/n1", "t/n0", {"k1"}, {"s1"}));
+        Evict(*service);  // n0 -> KV only
+        // Fault points in order: before each of the 7 pins, before each
+        // commit's insert (n2, n0's state, n3), before each of the 7
+        // settles. n0 pins k0 again, which it holds: a settle run twice
+        // would drop the table's reference.
+        int calls = 0;
+        MasterServiceTestPeer::SetSnapshotCommitFaultHook(*service, [&] {
+            if (++calls == fail_at) throw Fault{};
+        });
+        bool threw = false;
+        try {
+            EXPECT_EQ(
+                service->SnapshotCommitBatch(
+                    {{.id = "t/n2",
+                      .parent = "t/n1",
+                      .keys = {"k2", "k2b"},
+                      .state_keys = {"s2"}},
+                     {.id = "t/n0", .keys = {"k0"}, .state_keys = {"s0b"}},
+                     {.id = "t/n3",
+                      .parent = "t/n2",
+                      .keys = {"k3"},
+                      .state_keys = {"s3"}}},
+                    TenantId::Default()),
+                std::vector<ErrorCode>(3, ErrorCode::OK));
+        } catch (const Fault&) {
+            threw = true;
+        }
+        MasterServiceTestPeer::SetSnapshotCommitFaultHook(*service, nullptr);
+        EXPECT_EQ(MasterServiceTestPeer::SnapshotPinsInFlight(*service), 0u);
+        // Each object is referenced once per record naming it.
+        std::map<std::string, int64_t> named;
+        for (const auto& record : service->ExportSnapshotTable().nodes) {
+            for (const auto& key : record.keys) ++named[key];
+            for (const auto& key : record.state_keys) ++named[key];
+        }
+        uint64_t referenced = 0;
+        for (const auto& key : keys) {
+            // -1: no object (s0, released by the eviction).
+            EXPECT_EQ(
+                std::max<int64_t>(
+                    MasterServiceTestPeer::SnapshotRefs(*service, key), 0),
+                named[key])
+                << key;
+            if (named[key] > 0) referenced += kBlock;
+        }
+        EXPECT_EQ(MasterServiceTestPeer::SnapshotBytes(*service)[0],
+                  referenced);
+        // Erasing the batch's objects marks no pin of the finished batch.
+        ASSERT_TRUE(service->UnmountSegment(lost.segment_id, lost.client_id));
+        Erase(*service, std::vector<std::string>(keys.begin() + 4, keys.end()));
+        ExpectInvariant(*service);
+        if (!threw) {
+            EXPECT_EQ(fail_at, 18);
+            break;
+        }
+    }
+}
+
 // A snapshot eviction or clear between the pin and the insert: the parent
 // is gone, so the commit fails and drops its pins; a node evicted meanwhile
 // is inserted again with the objects its commit pinned.

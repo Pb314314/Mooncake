@@ -283,8 +283,15 @@ std::vector<ErrorCode> MasterService::SnapshotCommitBatch(
     std::vector<SnapshotCommitRequest> requests, const TenantId& tenant_id) {
     const TenantId& tenant = ResolveRequestTenantId(tenant_id);
     std::vector<SnapshotCommitPin> pins(requests.size());
-    PinSnapshotCommits(requests, tenant, pins);
-    return CommitPinnedSnapshots(requests, tenant, pins);
+    try {
+        PinSnapshotCommits(requests, tenant, pins);
+        return CommitPinnedSnapshots(requests, tenant, pins);
+    } catch (...) {
+        // snapshot_pins_ points into `pins`: a pin left registered would be
+        // written to after `pins` is gone, so failing here terminates.
+        [&]() noexcept { SettleSnapshotCommitPins(requests, tenant, pins); }();
+        throw;
+    }
 }
 
 void MasterService::PinSnapshotCommits(
@@ -300,18 +307,18 @@ void MasterService::PinSnapshotCommits(
         if (request.id.empty() || request.id == request.parent) continue;
         // Both lists: only the table says which one the commit needs.
         std::shared_lock<std::shared_mutex> state_lock(master_state_mutex_);
-        pin.keys = PinSnapshotObjects(tenant, request.keys, pin);
+        PinSnapshotObjects(tenant, request.keys, pin, pin.keys);
         pin.keys_ok = pin.keys == request.keys.size();
-        pin.state_keys = PinSnapshotObjects(tenant, request.state_keys, pin);
+        PinSnapshotObjects(tenant, request.state_keys, pin, pin.state_keys);
         pin.state_ok = pin.state_keys == request.state_keys.size();
     }
 }
 
-size_t MasterService::PinSnapshotObjects(const TenantId& tenant_id,
-                                         const std::vector<std::string>& keys,
-                                         SnapshotCommitPin& pin) {
-    size_t pinned = 0;
+void MasterService::PinSnapshotObjects(const TenantId& tenant_id,
+                                       const std::vector<std::string>& keys,
+                                       SnapshotCommitPin& pin, size_t& pinned) {
     for (; pinned < keys.size(); ++pinned) {
+        if (snapshot_commit_fault_hook_) snapshot_commit_fault_hook_();
         MetadataAccessorRW accessor(this,
                                     ObjectIdentity{tenant_id, keys[pinned]});
         if (!accessor.Exists() || !HasReadableReplica(accessor.Get())) break;
@@ -333,7 +340,6 @@ size_t MasterService::PinSnapshotObjects(const TenantId& tenant_id,
             snapshot_referenced_bytes_ += metadata.TotalLength();
         }
     }
-    return pinned;
 }
 
 std::vector<ErrorCode> MasterService::CommitPinnedSnapshots(
@@ -396,8 +402,6 @@ bool MasterService::TakeSnapshotPinsLocked(const TenantId& tenant,
         (lost(request.state_keys) || (with_keys && lost(request.keys)))) {
         return false;
     }
-    pin.took_keys = with_keys;
-    pin.took_state_keys = true;
     return true;
 }
 
@@ -435,7 +439,9 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommitLocked(
         if (!TakeSnapshotPinsLocked(tenant, request, pin, false)) {
             return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
         }
+        if (snapshot_commit_fault_hook_) snapshot_commit_fault_hook_();
         snapshot_table_.AttachState(id, request.state_keys);
+        pin.took_state_keys = pin.state_ok;
         TouchSnapshotLocked(id);
         PersistSnapshotNodesLocked({id});
         return {};
@@ -467,7 +473,10 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommitLocked(
     if (!TakeSnapshotPinsLocked(tenant, request, pin, true)) {
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
+    if (snapshot_commit_fault_hook_) snapshot_commit_fault_hook_();
     snapshot_table_.Insert(request, tenant);
+    // Not taken if the lists were referenced under the lock instead.
+    pin.took_keys = pin.took_state_keys = pin.keys_ok && pin.state_ok;
     TouchSnapshotLocked(id);
     PersistSnapshotNodesLocked({id});
     return {};
@@ -476,11 +485,15 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommitLocked(
 void MasterService::SettleSnapshotCommitPins(
     const std::vector<SnapshotCommitRequest>& requests, const TenantId& tenant,
     std::vector<SnapshotCommitPin>& pins) {
-    auto settle = [&](const std::vector<std::string>& keys, size_t count,
+    // Counts the pins down, so settling again after a throw (an allocation,
+    // before the key's pin is touched) skips those settled.
+    auto settle = [&](const std::vector<std::string>& keys, size_t& count,
                       bool taken, SnapshotCommitPin& pin) {
-        for (size_t i = 0; i < count; ++i) {
-            MetadataAccessorRW accessor(this, ObjectIdentity{tenant, keys[i]});
-            const std::string scoped = tenant.MakeScopedKey(keys[i]);
+        for (; count > 0; --count) {
+            if (snapshot_commit_fault_hook_) snapshot_commit_fault_hook_();
+            const std::string& key = keys[count - 1];
+            MetadataAccessorRW accessor(this, ObjectIdentity{tenant, key});
+            const std::string scoped = tenant.MakeScopedKey(key);
             bool lost;
             {
                 std::lock_guard<std::mutex> lost_lock(snapshot_lost_mutex_);
