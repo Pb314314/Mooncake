@@ -196,9 +196,10 @@ class SnapshotTable {
                         const std::string** node_id = nullptr) const;
     std::optional<SnapshotNodeRecord> RecordOf(const std::string& id) const;
     // Marks `id` and its ancestors recently used, `id` newest (vLLM's HBM
-    // snapshot cache does the same for a finished request's chain).
+    // snapshot cache does the same for a finished full-attention request).
     void Touch(const std::string& id);
-    // Marks `id` alone recently used.
+    // Marks `id` alone recently used (vLLM's HBM snapshot cache does the
+    // same for a hybrid state).
     void TouchNode(const std::string& id);
     // Touch (TouchNode if `node_only`) of a kv_prefix `id` whose ancestors
     // hold no state (any kv_prefix `id` if `node_only`), under the shared

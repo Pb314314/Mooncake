@@ -48,11 +48,11 @@ feature: puts, eviction and removal take no snapshot path.
   alike) treats the states on the chain: `node` (default: only the used
   node is touched; a state that later turns only pass through ages from its
   own last use, so superseded states and fork points kept hot only by their
-  descendants' uses are evicted earlier, and more conversations fit),
-  `chain` (every state on the chain is moved at the use, the node newest,
-  so a shared prefix such as a system prompt is refreshed by every request
-  that resumes deeper; vLLM's HBM snapshot cache uses this rule for a
-  finished request's chain) or `deferred` (the same victims and order as
+  descendants' uses are evicted earlier, and more conversations fit; vLLM's
+  HBM snapshot cache ranks hybrid states the same way, as vLLM's block mode
+  does), `chain` (every state on the chain is moved at the use, the node
+  newest, so a shared prefix such as a system prompt is refreshed by every
+  request that resumes deeper) or `deferred` (the same victims and order as
   `chain`; an engine match takes the clocks in its shared hold and queues
   the states, and the next mutation of the table applies the queue first).
 - **Pending objects.** An object put under a registered `key_prefixes` entry
