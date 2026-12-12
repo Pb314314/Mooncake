@@ -1661,6 +1661,10 @@ class MasterService {
                                     const std::vector<std::string>& keys,
                                     size_t count);
     void RefreshSnapshotKeyPrefixesLocked();
+    // A use of `id` by --snapshot_state_touch: under the exclusive lock, or
+    // (returns whether it did) under the shared lock.
+    void TouchSnapshotLocked(const std::string& id);
+    bool TouchSnapshotShared(const std::string& id) const;
     // Releases references, deletes objects left unreferenced (skipping keys
     // in `lost`) and logs the changed nodes; returns the bytes freed.
     uint64_t ApplySnapshotEffectsLocked(
@@ -1702,7 +1706,12 @@ class MasterService {
     // the put and eviction paths.
     std::atomic<bool> snapshot_registered_{false};
     static size_t SnapshotTombstoneCap();
-    SnapshotTable snapshot_table_{SnapshotTombstoneCap()};  // snapshot_mutex_
+    enum class SnapshotStateTouch { kChain, kDeferred, kNode };
+    static SnapshotStateTouch SnapshotStateTouchFlag();
+    const SnapshotStateTouch snapshot_state_touch_{SnapshotStateTouchFlag()};
+    size_t SnapshotDeferredTouches() const;
+    SnapshotTable snapshot_table_{
+        SnapshotTombstoneCap(), SnapshotDeferredTouches()};  // snapshot_mutex_
     // Bytes of referenced / pending objects.
     std::atomic<uint64_t> snapshot_referenced_bytes_{0};
     std::atomic<uint64_t> snapshot_pending_bytes_{0};

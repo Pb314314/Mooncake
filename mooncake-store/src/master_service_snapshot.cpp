@@ -23,6 +23,17 @@ DEFINE_uint64(snapshot_evict_hold_us, 500,
               "Snapshot LRU eviction and batch commits release the snapshot "
               "lock after about this long (at least one node), so matches "
               "wait at most that.");
+DEFINE_string(snapshot_state_touch, "chain",
+              "How a use (engine match, commit) refreshes the states on the "
+              "used node's chain: chain (every state on the chain, the node "
+              "newest; an engine match moves them under the exclusive "
+              "lock), deferred (the same victims and order; an engine match "
+              "queues the states under the shared lock and the next "
+              "mutation applies them), node (the used node alone).");
+DEFINE_validator(snapshot_state_touch, [](const char*,
+                                          const std::string& value) {
+    return value == "chain" || value == "deferred" || value == "node";
+});
 
 namespace mooncake {
 
@@ -30,6 +41,10 @@ namespace {
 
 constexpr auto kSnapshotEvictYield = std::chrono::microseconds(50);
 constexpr size_t kSnapshotFreeStep = 64;  // FreeSome budget per time check
+// TouchDeferred queue slots, one per state touched. Applying a full queue
+// takes about half the default --snapshot_evict_hold_us; a match that finds
+// it full touches under the exclusive lock.
+constexpr size_t kSnapshotDeferredTouches = 4096;
 
 std::vector<std::string> Unique(std::vector<std::string> keys) {
     std::unordered_set<std::string> seen;
@@ -54,6 +69,39 @@ int64_t ToMs(std::chrono::system_clock::time_point t) {
 
 size_t MasterService::SnapshotTombstoneCap() {
     return FLAGS_snapshot_tombstone_cap;
+}
+
+MasterService::SnapshotStateTouch MasterService::SnapshotStateTouchFlag() {
+    return FLAGS_snapshot_state_touch == "deferred"
+               ? SnapshotStateTouch::kDeferred
+           : FLAGS_snapshot_state_touch == "node" ? SnapshotStateTouch::kNode
+                                                  : SnapshotStateTouch::kChain;
+}
+
+size_t MasterService::SnapshotDeferredTouches() const {
+    return snapshot_state_touch_ == SnapshotStateTouch::kDeferred
+               ? kSnapshotDeferredTouches
+               : 0;
+}
+
+void MasterService::TouchSnapshotLocked(const std::string& id) {
+    if (snapshot_state_touch_ == SnapshotStateTouch::kNode) {
+        snapshot_table_.TouchNode(id);
+    } else {
+        snapshot_table_.Touch(id);
+    }
+}
+
+bool MasterService::TouchSnapshotShared(const std::string& id) const {
+    switch (snapshot_state_touch_) {
+        case SnapshotStateTouch::kChain:
+            return snapshot_table_.TouchShared(id);
+        case SnapshotStateTouch::kDeferred:
+            return snapshot_table_.TouchDeferred(id);
+        case SnapshotStateTouch::kNode:
+            return snapshot_table_.TouchShared(id, /*node_only=*/true);
+    }
+    return false;
 }
 
 bool MasterService::AcquireSnapshotRefsLocked(
@@ -276,7 +324,7 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommitLocked(
             return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
         }
         if (node->has_state) {
-            snapshot_table_.Touch(id);
+            TouchSnapshotLocked(id);
             return {};
         }
         auto record = *snapshot_table_.RecordOf(id);
@@ -287,7 +335,7 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommitLocked(
             return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
         }
         snapshot_table_.AttachState(id, request.state_keys);
-        snapshot_table_.Touch(id);
+        TouchSnapshotLocked(id);
         PersistSnapshotNodesLocked({id});
         return {};
     }
@@ -323,7 +371,7 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommitLocked(
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
     snapshot_table_.Insert(request, tenant);
-    snapshot_table_.Touch(id);
+    TouchSnapshotLocked(id);
     PersistSnapshotNodesLocked({id});
     return {};
 }
@@ -393,12 +441,14 @@ SnapshotMatchResponse MasterService::SnapshotMatch(
         // batch_is_exist (its ancestors' KV is pinned by refcounts), in the
         // same shared hold as the search. LRU eviction runs under the
         // exclusive lock, so no victim is chosen between the two. A
-        // kv_prefix hit without state above it is touched here too.
+        // kv_prefix hit without state above it (with
+        // --snapshot_state_touch=deferred any hit the queue has room for;
+        // with node any kv_prefix hit) is touched here too.
         if (request.touch && response.m_tokens > 0 &&
             resume_point(response.snapshot_id, &node_id)) {
             until_ms = SteadyMs() + default_kv_lease_ttl_;
             snapshot_table_.Lease(*node_id, until_ms);
-            if (snapshot_table_.TouchShared(*node_id)) until_ms = 0;
+            if (TouchSnapshotShared(*node_id)) until_ms = 0;
         }
     }
     if (until_ms > 0) {
@@ -412,7 +462,7 @@ SnapshotMatchResponse MasterService::SnapshotMatch(
         if (response.m_tokens > 0 &&
             resume_point(response.snapshot_id, &node_id)) {
             snapshot_table_.Lease(*node_id, until_ms);
-            snapshot_table_.Touch(*node_id);
+            TouchSnapshotLocked(*node_id);
         }
     }
     timer.LogResponse("error=", response.error,

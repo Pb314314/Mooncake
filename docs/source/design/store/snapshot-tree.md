@@ -47,7 +47,14 @@ feature: puts, eviction and removal take no snapshot path.
   last use of it or of any descendant. So a `kv_prefix` use moves only the
   used node's clock, and a freed node passes its clock to its parent: the
   same victims, in the same order, as touching the whole chain. States on
-  the chain are moved at the use.
+  the chain are moved at the use. `--snapshot_state_touch` chooses how a
+  use (engine match and commit alike) treats the states on the chain:
+  `chain` (default, the rule above), `deferred` (the same victims and
+  order; an engine match takes the clocks in its shared hold and queues
+  the states, and the next mutation of the table applies the queue first)
+  or `node` (only the used node is touched: a state that later turns only
+  pass through ages from its own last use, so fork points kept hot only by
+  their descendants' uses are evicted earlier, and more conversations fit).
 - **Pending objects.** An object put under a registered `key_prefixes` entry
   is kept from ordinary eviction until a commit references it, or for
   `--snapshot_pending_timeout_ms` after its PutEnd.
@@ -132,7 +139,9 @@ hint_used}`:
   and an engine match leases its hit in that same hold, so LRU eviction
   (exclusive) cannot take a hit before it is leased. A `kv_prefix` hit with
   no state above it is touched in that hold too: the match takes no
-  exclusive lock. Otherwise the touch takes the exclusive lock (it moves
+  exclusive lock. With `--snapshot_state_touch=deferred` so is any hit
+  (while the queue, 4096 states, has room), and with `node` any
+  `kv_prefix` hit. Otherwise the touch takes the exclusive lock (it moves
   states in the LRU list), and searches again if the hit was freed in
   between by a lost object, a clear or a restore.
 
@@ -213,6 +222,7 @@ never touches or leases: `touch` in the body is ignored.
 | `--snapshot_tombstone_cap` | 1000000 | freed ids kept for hint walks, oldest dropped first; 0 disables. Each holds its id twice plus its parent id; the first registration reserves this many hash buckets |
 | `--snapshot_evict_hold_us` | 500 | snapshot eviction and batch commits release the lock after about this long |
 | `--default_kv_lease_ttl` | 10000 (ms) | the store's read lease, also the lease of a `touch=True` hit |
+| `--snapshot_state_touch` | `chain` | how a use refreshes the states on its chain: `chain`, `deferred` (same order, engine matches off the exclusive lock) or `node` (the used node only); see Recency |
 
 ## High availability
 
@@ -222,4 +232,5 @@ it, re-takes the object references, drops nodes whose objects are missing,
 and matches a restored node only once its objects are readable. Leases and
 tombstones are soft state and are not replicated: after a failover a stale
 hint falls back to a plain search, and LRU order (updated on standbys by
-mutations only, not by matches) is approximate.
+mutations only, not by matches) is approximate. A checkpoint applies queued
+`deferred` touches before it exports the order.

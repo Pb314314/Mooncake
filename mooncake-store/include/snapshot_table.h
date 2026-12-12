@@ -11,7 +11,9 @@
 // at a time, and never cascades into a kv_prefix parent. A use of a
 // kv_prefix node moves only its own clock; a freed node passes its clock to
 // its parent, so a kv_prefix node that becomes a leaf is ordered as if every
-// use had touched its whole chain.
+// use had touched its whole chain. TouchDeferred moves states the same way
+// from the shared lock: it takes their clocks and queues them, and the next
+// mutation applies the queue first.
 // MasterService keeps the per-object refcounts (ObjectMetadata) and
 // serializes mutations; const methods may run under a shared lock.
 
@@ -185,7 +187,8 @@ class SnapshotTable {
     using Readable =
         std::function<bool(const TenantId&, const std::string& key)>;
 
-    explicit SnapshotTable(size_t tombstone_cap);
+    // `deferred_touches`: queue slots of TouchDeferred (0: none).
+    explicit SnapshotTable(size_t tombstone_cap, size_t deferred_touches = 0);
 
     const Node* Find(const std::string& id) const;
     // The node `id` or, for an alias, the first live node listing it.
@@ -195,9 +198,17 @@ class SnapshotTable {
     // Marks `id` and its ancestors recently used, `id` newest (vLLM's HBM
     // snapshot cache does the same for a finished request's chain).
     void Touch(const std::string& id);
-    // Touch for a kv_prefix `id` whose ancestors hold no state, under the
-    // shared lock; returns false (touching nothing) for any other `id`.
-    bool TouchShared(const std::string& id) const;
+    // Marks `id` alone recently used.
+    void TouchNode(const std::string& id);
+    // Touch (TouchNode if `node_only`) of a kv_prefix `id` whose ancestors
+    // hold no state (any kv_prefix `id` if `node_only`), under the shared
+    // lock; returns false (touching nothing) for any other `id`.
+    bool TouchShared(const std::string& id, bool node_only = false) const;
+    // Touch under the shared lock: the clocks are taken now, and the states
+    // they move are queued until the next mutation or Export, which applies
+    // them first, so victims and their order are Touch's. Returns false
+    // (touching nothing) if the queue has no room for the chain's states.
+    bool TouchDeferred(const std::string& id) const;
     // `request` keys are distinct and referenced; the parent exists.
     void Insert(const SnapshotCommitRequest& request, const TenantId& tenant);
     void AttachState(const std::string& id,
@@ -228,7 +239,7 @@ class SnapshotTable {
     size_t NodesWithState() const { return lru_.size(); }
     size_t Tombstones() const { return tombstones_.size(); }
 
-    SnapshotTableImage Export() const;
+    SnapshotTableImage Export();
     // Replaces the table with `image`. `acquire` references a node's
     // objects all or none; a node whose namespace, parent or KV is missing
     // is dropped, one whose state is missing loses it. Restored nodes answer
@@ -271,6 +282,9 @@ class SnapshotTable {
                          SnapshotMatchResponse* response, bool* missed) const;
     // A use of `node` alone: a state's clock or a kv_prefix node's.
     void TouchOne(Node& node);
+    // Applies TouchDeferred's queue, oldest clock first. Every mutation
+    // calls it first, so a queued node is alive and has state.
+    void ApplyDeferredTouches();
     void FreeCascade(std::string id, Effects* effects);
     void FreeSubtree(const std::string& id, Effects* effects);
     void DropStateOnly(const std::string& id, Node& node, Effects* effects);
@@ -296,6 +310,17 @@ class SnapshotTable {
     std::vector<SnapshotNamespaceSpec> registry_;
     uint64_t epoch_;
     mutable std::atomic<size_t> restored_{0};
+    // TouchDeferred's queue: a state and the clock of its touch. Holders of
+    // the shared lock claim slots through deferred_size_ and fill them;
+    // ApplyDeferredTouches reads and empties them under the exclusive lock.
+    // A slot claimed past the end, or by a chain that did not fit, stays
+    // empty (null).
+    struct DeferredTouch {
+        const Node* node{nullptr};
+        uint64_t clock{0};
+    };
+    mutable std::vector<DeferredTouch> deferred_;
+    mutable std::atomic<size_t> deferred_size_{0};
 };
 
 }  // namespace mooncake

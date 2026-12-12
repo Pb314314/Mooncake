@@ -14,6 +14,9 @@
 // (commits or engine matches of existing nodes): writer wait as R grows.
 // --mode=rwlock: the same with bare locks (std::shared_mutex and pthread
 // rwlocks of each kind), to attribute what --mode=starve shows.
+// --mode=hitsim: hit rate and pool composition of a `state` namespace under
+// each --snapshot_state_touch rule, replaying one conversation trace on
+// SnapshotTable alone (no locks, no MasterService).
 //
 // Lock times are measured by interposing pthread_rwlock_* in this binary
 // only (mooncake_store is linked statically, so its calls bind here): the
@@ -33,6 +36,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <queue>
 #include <random>
 #include <shared_mutex>
 #include <sstream>
@@ -57,7 +61,7 @@
 #define SNAPSHOT_BENCH_TSAN 0
 #endif
 
-DEFINE_string(mode, "mixed", "mixed | starve | rwlock");
+DEFINE_string(mode, "mixed", "mixed | starve | rwlock | hitsim");
 DEFINE_uint64(seed, 1, "RNG seed");
 // Tree.
 DEFINE_uint32(sessions, 300, "Sessions per namespace");
@@ -112,7 +116,34 @@ DEFINE_uint32(writer_period_us, 1000,
               "starve/rwlock: a writer's pause between operations");
 DEFINE_uint32(reader_hold_ns, 2000, "rwlock: reader hold time");
 DEFINE_uint32(reader_gap_ns, 200, "rwlock: reader pause between holds");
+DEFINE_uint32(sim_conversations, 128, "hitsim: conversations in flight");
+DEFINE_double(sim_hours, 4, "hitsim: simulated hours");
+DEFINE_uint32(sim_min_turns, 5, "hitsim: turns per conversation, at least");
+DEFINE_uint32(sim_max_turns, 30, "hitsim: turns per conversation, at most");
+DEFINE_uint32(sim_system_blocks, 2, "hitsim: blocks of a system prompt");
+DEFINE_uint32(sim_first_blocks_max, 6,
+              "hitsim: blocks a first turn adds to the system prompt, 1..");
+DEFINE_uint32(sim_turn_blocks_max, 3, "hitsim: blocks a later turn adds, 1..");
+DEFINE_uint32(sim_groups, 8, "hitsim: system prompts");
+DEFINE_bool(sim_junction, false,
+            "hitsim: the system prompt's end is a save point (a node with "
+            "state that its conversations share)");
+DEFINE_double(sim_fork_frac, 0,
+              "hitsim: share of new conversations branching off a turn of "
+              "a recent one");
+DEFINE_double(sim_fork_window_s, 600,
+              "hitsim: a branch's source started at most this long ago");
+DEFINE_double(sim_commit_delay_s, 5,
+              "hitsim: a turn's commit follows its match after this long; "
+              "the next turn comes this long plus a pause later");
+DEFINE_double(sim_gap_s, 20, "hitsim: mean pause between turns (exponential)");
+DEFINE_double(sim_long_gap_frac, 0.1, "hitsim: share of long pauses");
+DEFINE_double(sim_long_gap_s, 120, "hitsim: mean long pause");
+DEFINE_double(sim_kv_mb, 15, "hitsim: MB of KV per block");
+DEFINE_double(sim_state_mb, 150, "hitsim: MB of a state");
+DEFINE_double(sim_capacity_gb, 200, "hitsim: pool size");
 DECLARE_uint64(snapshot_evict_hold_us);
+DECLARE_string(snapshot_state_touch);
 
 namespace {
 
@@ -631,12 +662,14 @@ int RunMixed() {
     printf("mode=mixed loadavg_start=%s objects_gen1=%" PRIu64
            " capacity_mb=%" PRIu64
            " sessions=%u/ns turns=%u..%u N=%u M=%u "
-           "K=%u think_us=%u/%u/%u evict_hold_us=%" PRIu64 " lock_stats=%s\n",
+           "K=%u think_us=%u/%u/%u evict_hold_us=%" PRIu64
+           " state_touch=%s lock_stats=%s\n",
            LoadAvg().c_str(), objects, capacity >> 20, FLAGS_sessions,
            FLAGS_min_turns, FLAGS_max_turns, FLAGS_router_threads,
            FLAGS_engine_threads, FLAGS_commit_threads, FLAGS_router_think_us,
            FLAGS_engine_think_us, FLAGS_commit_think_us,
            static_cast<uint64_t>(FLAGS_snapshot_evict_hold_us),
+           FLAGS_snapshot_state_touch.c_str(),
            SNAPSHOT_BENCH_TSAN ? "off(tsan)" : "on");
 
     // Committer k owns the slots i with i % K == k of both namespaces and
@@ -1078,6 +1111,407 @@ int RunRwlock() {
     return 0;
 }
 
+// --mode=hitsim: a trace-driven, single-threaded simulation of a `state`
+// namespace's hit rate under each touch rule, on SnapshotTable alone.
+// --sim_conversations slots each run conversations back to back; a turn
+// matches its prompt (the deepest node with state among the earlier turns'
+// ends, and the system prompt's end with --sim_junction), then commits a node
+// with state at its prompt end under the deepest node left on its path.
+// --sim_fork_frac of the new conversations branch off a recent conversation
+// after one of its turns. The pool evicts LRU victims while its bytes exceed
+// --sim_capacity_gb. Every rule replays the same trace.
+struct SimConversation {
+    std::vector<uint64_t> blocks;  // block contents
+    std::vector<uint32_t> ends;    // turn ends, in blocks
+    std::vector<double> times;     // turn arrivals
+    uint32_t first_turn{0};        // earlier turns are its source's
+    uint32_t group{0};
+};
+
+struct SimTrace {
+    std::vector<SimConversation> conversations;
+    // (conversation, turn, commit): a turn's match, then its commit.
+    std::vector<std::tuple<uint32_t, uint32_t, bool>> events;
+    std::vector<std::vector<uint64_t>> system_prompts;
+};
+
+SimTrace MakeSimTrace() {
+    std::mt19937_64 rng(FLAGS_seed);
+    std::uniform_real_distribution<double> u(0, 1);
+    auto gap = [&] {
+        const double mean = u(rng) < FLAGS_sim_long_gap_frac
+                                ? FLAGS_sim_long_gap_s
+                                : FLAGS_sim_gap_s;
+        return FLAGS_sim_commit_delay_s +
+               std::exponential_distribution<double>(1 / mean)(rng);
+    };
+    auto between = [&](uint32_t lo, uint32_t hi) {
+        return std::uniform_int_distribution<uint32_t>(lo,
+                                                       std::max(lo, hi))(rng);
+    };
+    uint64_t next_block = 1;
+    SimTrace trace;
+    for (uint32_t g = 0; g < std::max<uint32_t>(1, FLAGS_sim_groups); ++g) {
+        std::vector<uint64_t> prompt;
+        for (uint32_t b = 0; b < FLAGS_sim_system_blocks; ++b) {
+            prompt.push_back(next_block++);
+        }
+        trace.system_prompts.push_back(std::move(prompt));
+    }
+    const double end = FLAGS_sim_hours * 3600;
+    std::vector<std::tuple<double, uint32_t, uint32_t, bool>> events;
+    // (start, slot): the slots' next conversations, earliest first, so a
+    // branch sees every conversation started before it.
+    std::priority_queue<std::pair<double, uint32_t>,
+                        std::vector<std::pair<double, uint32_t>>,
+                        std::greater<>>
+        starts;
+    for (uint32_t slot = 0; slot < FLAGS_sim_conversations; ++slot) {
+        starts.emplace(u(rng) * FLAGS_sim_gap_s, slot);
+    }
+    while (!starts.empty()) {
+        auto [t, slot] = starts.top();
+        starts.pop();
+        if (t >= end) continue;
+        SimConversation c;
+        // A branch: after a turn that a conversation started in the
+        // window has already committed.
+        std::vector<std::pair<uint32_t, uint32_t>> sources;
+        if (u(rng) < FLAGS_sim_fork_frac) {
+            for (uint32_t i = 0; i < trace.conversations.size(); ++i) {
+                const auto& s = trace.conversations[i];
+                if (s.times.front() < t - FLAGS_sim_fork_window_s) continue;
+                for (uint32_t k = 0; k < s.times.size(); ++k) {
+                    if (s.times[k] + FLAGS_sim_commit_delay_s < t) {
+                        sources.emplace_back(i, k);
+                    }
+                }
+            }
+        }
+        if (!sources.empty()) {
+            const auto [i, k] = sources[std::uniform_int_distribution<size_t>(
+                0, sources.size() - 1)(rng)];
+            const auto& s = trace.conversations[i];
+            c.blocks.assign(s.blocks.begin(), s.blocks.begin() + s.ends[k]);
+            c.ends.assign(s.ends.begin(), s.ends.begin() + k + 1);
+            c.times.assign(s.times.begin(), s.times.begin() + k + 1);
+            c.first_turn = k + 1;
+            c.group = s.group;
+        } else {
+            c.group = between(0, trace.system_prompts.size() - 1);
+            c.blocks = trace.system_prompts[c.group];
+            for (uint32_t b = between(1, FLAGS_sim_first_blocks_max); b > 0;
+                 --b) {
+                c.blocks.push_back(next_block++);
+            }
+            c.ends.push_back(c.blocks.size());
+            c.times.push_back(t);
+        }
+        for (uint32_t turns = between(FLAGS_sim_min_turns, FLAGS_sim_max_turns);
+             c.ends.size() < c.first_turn + turns;) {
+            if (c.ends.size() > c.first_turn) t += gap();
+            for (uint32_t b = between(1, FLAGS_sim_turn_blocks_max); b > 0;
+                 --b) {
+                c.blocks.push_back(next_block++);
+            }
+            c.ends.push_back(c.blocks.size());
+            c.times.push_back(t);
+        }
+        const uint32_t id = trace.conversations.size();
+        for (uint32_t k = c.first_turn; k < c.ends.size(); ++k) {
+            events.emplace_back(c.times[k], id, k, false);
+            events.emplace_back(c.times[k] + FLAGS_sim_commit_delay_s, id, k,
+                                true);
+        }
+        trace.conversations.push_back(std::move(c));
+        starts.emplace(t + gap(), slot);
+    }
+    std::sort(events.begin(), events.end());
+    for (const auto& [time, c, k, commit] : events) {
+        trace.events.emplace_back(c, k, commit);
+    }
+    return trace;
+}
+
+// Touch rules at the two sites: an engine match's hit and a commit.
+enum class SimTouch { kChain, kDeferred, kNode };
+
+struct SimResult {
+    // Per kind of match (0 follow-up turn, 1 branch's first turn, 2 new
+    // conversation's first turn): matches, hit, best possible hit (the
+    // deepest position ever committed on the path), prompt; full and zero
+    // hits among matches with something to hit.
+    struct Kind {
+        uint64_t n{0}, full{0}, zero{0}, reusable{0};
+        double m{0}, best{0}, top{0};
+    } kind[3];
+    // Follow-ups by the time since the conversation's previous turn.
+    static constexpr double kAgeEdges[] = {30, 60, 120, 300, 1e18};
+    Kind age[5];
+    // Time averages over samples.
+    double samples{0}, nodes{0}, leaf_state_gb{0}, superseded_state_gb{0},
+        fork_state_gb{0}, kv_gb{0}, resident{0}, in_flight{0};
+    std::vector<std::string> victims;
+};
+
+SimResult RunSim(const SimTrace& trace, SimTouch match_touch,
+                 SimTouch commit_touch) {
+    SnapshotTable table(0, match_touch == SimTouch::kDeferred ? 4096 : 0);
+    CHECK(table
+              .Register({.model_key = "m",
+                         .ns = "st",
+                         .granularity = 1,
+                         .hash_block_size = 1,
+                         .hash_algo = "sha256_cbor",
+                         .none_hash = "00",
+                         .resume = "state"})
+              .has_value());
+    const uint64_t kMb = 1 << 20;
+    const auto kv_bytes = static_cast<uint64_t>(FLAGS_sim_kv_mb * kMb);
+    const auto state_bytes = static_cast<uint64_t>(FLAGS_sim_state_mb * kMb);
+    const auto capacity =
+        static_cast<uint64_t>(FLAGS_sim_capacity_gb * 1024 * double(kMb));
+    std::unordered_map<std::string, uint64_t> bytes;  // referenced keys
+    uint64_t used = 0;
+    SimResult r;
+    auto id_at = [](const SimConversation& c, uint32_t position) {
+        return "st/" + std::to_string(c.blocks[position - 1]);
+    };
+    auto touch = [&](const std::string& id, SimTouch rule) {
+        if (rule == SimTouch::kNode) {
+            table.TouchNode(id);
+        } else if (rule == SimTouch::kChain || !table.TouchDeferred(id)) {
+            table.Touch(id);
+        }
+    };
+    auto release = [&](const SnapshotTable::Effects& effects) {
+        for (const auto& [tenant, key] : effects.released) {
+            used -= bytes.at(key);
+            bytes.erase(key);
+        }
+    };
+    // Commits `id` at `position` with state under the deepest node of
+    // `path` left.
+    auto commit = [&](const SimConversation& c, uint32_t position,
+                      const std::vector<uint32_t>& path) {
+        const std::string id = id_at(c, position);
+        if (const auto* node = table.Find(id)) {
+            if (!node->has_state) {
+                bytes["s" + id] = state_bytes;
+                used += state_bytes;
+                table.AttachState(id, {"s" + id});
+            }
+            touch(id, commit_touch);
+            return;
+        }
+        uint32_t parent = 0;
+        for (auto it = path.rbegin(); it != path.rend(); ++it) {
+            if (*it < position && table.Find(id_at(c, *it)) != nullptr) {
+                parent = *it;
+                break;
+            }
+        }
+        bytes["k" + id] = (position - parent) * kv_bytes;
+        bytes["s" + id] = state_bytes;
+        used += (position - parent) * kv_bytes + state_bytes;
+        table.Insert({.id = id,
+                      .parent = parent == 0 ? "" : id_at(c, parent),
+                      .keys = {"k" + id},
+                      .state_keys = {"s" + id},
+                      .position = position},
+                     TenantId::Default());
+        touch(id, commit_touch);
+        while (used > capacity) {
+            const std::string* victim = table.LruVictim(0);
+            if (victim == nullptr) break;
+            r.victims.push_back(*victim);
+            SnapshotTable::Effects effects;
+            table.EvictState(r.victims.back(), &effects);
+            while (table.FreeSome(64, &effects)) {
+            }
+            release(effects);
+        }
+    };
+    // The turn each conversation has sent last, for residency.
+    std::vector<int64_t> sent(trace.conversations.size(), -1);
+    std::vector<uint32_t> in_flight;
+    auto sample = [&] {
+        const auto image = table.Export();
+        std::unordered_map<std::string, uint32_t> children;
+        for (const auto& n : image.nodes) {
+            if (!n.parent.empty()) ++children[n.parent];
+        }
+        const double gb = 1024.0 * kMb;
+        for (const auto& n : image.nodes) {
+            r.kv_gb +=
+                bytes.count(n.keys.front()) ? bytes[n.keys.front()] / gb : 0;
+            if (!n.has_state) continue;
+            const uint32_t k = children.count(n.id) ? children[n.id] : 0;
+            (k == 0   ? r.leaf_state_gb
+             : k == 1 ? r.superseded_state_gb
+                      : r.fork_state_gb) += state_bytes / gb;
+        }
+        r.nodes += image.nodes.size();
+        std::erase_if(in_flight, [&](uint32_t i) {
+            return sent[i] + 1 >= int64_t(trace.conversations[i].ends.size());
+        });
+        for (uint32_t i : in_flight) {
+            const auto& c = trace.conversations[i];
+            const auto* node = table.Find(id_at(c, c.ends[sent[i]]));
+            r.resident += node != nullptr && node->has_state;
+        }
+        r.in_flight += in_flight.size();
+        ++r.samples;
+    };
+    size_t event = 0;
+    std::vector<uint32_t> hit(trace.conversations.size());  // pending commit
+    for (const auto& [ci, turn, is_commit] : trace.events) {
+        const SimConversation& c = trace.conversations[ci];
+        std::vector<uint32_t> path;  // earlier commit points, shallow first
+        const uint32_t system = trace.system_prompts[c.group].size();
+        if (FLAGS_sim_junction) path.push_back(system);
+        for (uint32_t k = 0; k < turn; ++k) path.push_back(c.ends[k]);
+        if (is_commit) {
+            // The engine computed the rest and commits the save points it
+            // passed (the system prompt's end) and the prompt's end.
+            if (FLAGS_sim_junction && hit[ci] < system) {
+                commit(c, system, {});
+            }
+            commit(c, c.ends[turn], path);
+            if (++event % 500 == 0) sample();
+            continue;
+        }
+        uint32_t m = 0;
+        for (auto it = path.rbegin(); it != path.rend() && m == 0; ++it) {
+            const auto* node = table.Find(id_at(c, *it));
+            if (node != nullptr && node->has_state) m = *it;
+        }
+        if (m > 0) touch(id_at(c, m), match_touch);
+        const uint32_t best = path.empty() ? 0 : path.back();
+        const int kind = turn > c.first_turn ? 0 : c.first_turn > 0 ? 1 : 2;
+        auto count = [&](SimResult::Kind& s) {
+            ++s.n;
+            s.m += m;
+            s.best += best;
+            s.top += c.ends[turn];
+            if (best > 0) {
+                ++s.reusable;
+                s.full += m == best;
+                s.zero += m == 0;
+            }
+        };
+        count(r.kind[kind]);
+        if (kind == 0) {
+            const double age = c.times[turn] - c.times[turn - 1];
+            int b = 0;
+            while (age >= SimResult::kAgeEdges[b]) ++b;
+            count(r.age[b]);
+        }
+        hit[ci] = m;
+        if (sent[ci] < 0 && turn == c.first_turn) in_flight.push_back(ci);
+        sent[ci] = turn;
+        if (++event % 500 == 0) sample();
+    }
+    return r;
+}
+
+int RunHitSim() {
+    const SimTrace trace = MakeSimTrace();
+    uint64_t turns = 0, branches = 0;
+    for (const auto& c : trace.conversations) {
+        turns += c.ends.size() - c.first_turn;
+        branches += c.first_turn > 0;
+    }
+    printf("mode=hitsim conversations=%zu (branches %" PRIu64 ") turns=%" PRIu64
+           " slots=%u hours=%.1f groups=%u junction=%d fork_frac=%.2f "
+           "gap_s=%.0f long_gap=%.2fx%.0fs kv_mb/block=%.1f state_mb=%.1f "
+           "capacity_gb=%.0f\n",
+           trace.conversations.size(), branches, turns, FLAGS_sim_conversations,
+           FLAGS_sim_hours, FLAGS_sim_groups, FLAGS_sim_junction ? 1 : 0,
+           FLAGS_sim_fork_frac, FLAGS_sim_gap_s, FLAGS_sim_long_gap_frac,
+           FLAGS_sim_long_gap_s, FLAGS_sim_kv_mb, FLAGS_sim_state_mb,
+           FLAGS_sim_capacity_gb);
+    const std::vector<std::tuple<const char*, SimTouch, SimTouch>> rules = {
+        {"chain", SimTouch::kChain, SimTouch::kChain},
+        {"deferred", SimTouch::kDeferred, SimTouch::kChain},
+        {"node", SimTouch::kNode, SimTouch::kNode},
+        {"node@match", SimTouch::kNode, SimTouch::kChain},
+        {"node@commit", SimTouch::kChain, SimTouch::kNode},
+    };
+    std::vector<SimResult> results;
+    auto pct = [](double a, double b) { return b > 0 ? 100 * a / b : 0.0; };
+    printf(
+        "%-12s %7s %7s | %6s %6s %6s | %6s %6s | %6s %6s | %6s %6s %6s %6s "
+        "| %9s %5s | %8s\n",
+        "rule", "hit%", "reuse%", "fu_hit", "full%", "zero%", "br_hit", "full%",
+        "new", "full%", "leafGB", "supGB", "forkGB", "kvGB", "resident",
+        "nodes", "victims");
+    for (const auto& [name, match_touch, commit_touch] : rules) {
+        results.push_back(RunSim(trace, match_touch, commit_touch));
+        const SimResult& r = results.back();
+        double m = 0, best = 0, top = 0;
+        for (const auto& k : r.kind) {
+            m += k.m;
+            best += k.best;
+            top += k.top;
+        }
+        const double s = std::max(1.0, r.samples);
+        printf(
+            "%-12s %7.2f %7.2f | %6.2f %6.2f %6.2f | %6.2f %6.2f | %6.2f "
+            "%6.2f | %6.1f %6.1f %6.1f %6.1f | %4.0f/%-4.0f %5.0f | %8zu\n",
+            name, pct(m, top), pct(m, best), pct(r.kind[0].m, r.kind[0].best),
+            pct(r.kind[0].full, r.kind[0].reusable),
+            pct(r.kind[0].zero, r.kind[0].reusable),
+            pct(r.kind[1].m, r.kind[1].best),
+            pct(r.kind[1].full, r.kind[1].reusable),
+            pct(r.kind[2].m, r.kind[2].best),
+            pct(r.kind[2].full, r.kind[2].reusable), r.leaf_state_gb / s,
+            r.superseded_state_gb / s, r.fork_state_gb / s, r.kv_gb / s,
+            r.resident / s, r.in_flight / s, r.nodes / s, r.victims.size());
+        printf("RESULT {\"rule\":\"%s\",\"hit\":%.5f,\"reuse\":%.5f", name,
+               m / std::max(1.0, top), m / std::max(1.0, best));
+        const char* kinds[] = {"followup", "branch", "new"};
+        for (int k = 0; k < 3; ++k) {
+            const auto& x = r.kind[k];
+            printf(",\"%s\":{\"n\":%" PRIu64
+                   ",\"reuse\":%.5f,\"full\":%.5f,"
+                   "\"zero\":%.5f}",
+                   kinds[k], x.n, x.m / std::max(1.0, x.best),
+                   double(x.full) / std::max<uint64_t>(1, x.reusable),
+                   double(x.zero) / std::max<uint64_t>(1, x.reusable));
+        }
+        printf(",\"age_zero\":[");
+        for (int b = 0; b < 5; ++b) {
+            printf("%s%.5f", b ? "," : "",
+                   double(r.age[b].zero) /
+                       std::max<uint64_t>(1, r.age[b].reusable));
+        }
+        printf(
+            "],\"leaf_state_gb\":%.2f,\"superseded_state_gb\":%.2f,"
+            "\"fork_state_gb\":%.2f,\"kv_gb\":%.2f,\"resident\":%.5f,"
+            "\"nodes\":%.1f,\"victims\":%zu}\n",
+            r.leaf_state_gb / s, r.superseded_state_gb / s, r.fork_state_gb / s,
+            r.kv_gb / s, r.resident / std::max(1.0, r.in_flight), r.nodes / s,
+            r.victims.size());
+    }
+    printf(
+        "follow-up zero-hit %% by time since the previous turn (<30 s, "
+        "30-60, 60-120, 120-300, >=300 s):\n");
+    for (size_t i = 0; i < rules.size(); ++i) {
+        printf("  %-12s", std::get<0>(rules[i]));
+        for (const auto& a : results[i].age) {
+            printf(" %6.2f (n=%" PRIu64 ")", pct(a.zero, a.reusable),
+                   a.reusable);
+        }
+        printf("\n");
+    }
+    const bool same = results[0].victims == results[1].victims;
+    printf("deferred victims == chain victims: %s (%zu victims)\n",
+           same ? "yes" : "NO", results[0].victims.size());
+    fflush(stdout);
+    return same ? 0 : 1;
+}
+
 }  // namespace
 }  // namespace mooncake::bench
 
@@ -1089,6 +1523,7 @@ int main(int argc, char** argv) {
     if (FLAGS_mode == "mixed") return mooncake::bench::RunMixed();
     if (FLAGS_mode == "starve") return mooncake::bench::RunStarve();
     if (FLAGS_mode == "rwlock") return mooncake::bench::RunRwlock();
+    if (FLAGS_mode == "hitsim") return mooncake::bench::RunHitSim();
     LOG(ERROR) << "unknown --mode=" << FLAGS_mode;
     return 1;
 }

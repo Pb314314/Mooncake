@@ -59,9 +59,10 @@ void RaiseTo(std::atomic<T>& value, T to) {
 
 }  // namespace
 
-SnapshotTable::SnapshotTable(size_t tombstone_cap)
+SnapshotTable::SnapshotTable(size_t tombstone_cap, size_t deferred_touches)
     : tombstone_cap_(tombstone_cap),
-      epoch_(std::chrono::system_clock::now().time_since_epoch().count()) {}
+      epoch_(std::chrono::system_clock::now().time_since_epoch().count()),
+      deferred_(deferred_touches) {}
 
 const SnapshotTable::Node* SnapshotTable::Find(const std::string& id) const {
     auto it = nodes_.find(id);
@@ -95,6 +96,7 @@ std::optional<SnapshotNodeRecord> SnapshotTable::RecordOf(
 }
 
 void SnapshotTable::Touch(const std::string& id) {
+    ApplyDeferredTouches();
     std::vector<Node*> chain;
     for (auto it = nodes_.find(id); it != nodes_.end();
          it = nodes_.find(it->second.parent)) {
@@ -110,16 +112,67 @@ void SnapshotTable::Touch(const std::string& id) {
     }
 }
 
-bool SnapshotTable::TouchShared(const std::string& id) const {
+void SnapshotTable::TouchNode(const std::string& id) {
+    ApplyDeferredTouches();
+    TouchOne(nodes_.at(id));
+}
+
+bool SnapshotTable::TouchShared(const std::string& id, bool node_only) const {
     const Node* node = Find(id);
     if (node == nullptr || !node->kv_prefix) return false;
-    for (const Node* n = Find(node->parent); n != nullptr;
+    for (const Node* n = node_only ? nullptr : Find(node->parent); n != nullptr;
          n = Find(n->parent)) {
         if (!n->kv_prefix && n->has_state) return false;
     }
     // kv_leaves_ is re-sorted by LruVictim.
     RaiseTo(node->subtree_used, ++clock_);
     return true;
+}
+
+bool SnapshotTable::TouchDeferred(const std::string& id) const {
+    const Node* target = Find(id);
+    if (target == nullptr) return false;
+    std::vector<const Node*> states;  // the target first
+    for (const Node* n = target; n != nullptr; n = Find(n->parent)) {
+        if (!n->kv_prefix && n->has_state) states.push_back(n);
+    }
+    const size_t n = states.size();
+    size_t slot = 0;
+    if (n > 0) {
+        slot = deferred_size_.fetch_add(n, std::memory_order_relaxed);
+        if (slot + n > deferred_.size()) return false;
+    }
+    // Touch's clocks: root first, the target newest.
+    const uint64_t last =
+        clock_.fetch_add(n + target->kv_prefix) + n + target->kv_prefix;
+    for (size_t i = 0; i < n; ++i) {
+        deferred_[slot + i] = {states[i], last - target->kv_prefix - i};
+    }
+    if (target->kv_prefix) RaiseTo(target->subtree_used, last);
+    return true;
+}
+
+void SnapshotTable::ApplyDeferredTouches() {
+    const size_t n = std::min(deferred_size_.load(std::memory_order_relaxed),
+                              deferred_.size());
+    if (n == 0) return;
+    // Holders claim slots and clocks separately: apply in clock order, so
+    // each state moved to the front is the newest in lru_.
+    std::sort(deferred_.begin(), deferred_.begin() + n,
+              [](const DeferredTouch& a, const DeferredTouch& b) {
+                  return a.clock < b.clock;
+              });
+    for (auto it = deferred_.begin(); it != deferred_.begin() + n; ++it) {
+        if (it->node != nullptr) {
+            // Only this table's nodes are queued.
+            Node& node = const_cast<Node&>(*it->node);
+            node.last_used = it->clock;
+            RaiseTo(node.subtree_used, it->clock);
+            lru_.splice(lru_.begin(), lru_, node.lru_it);
+        }
+        *it = {};
+    }
+    deferred_size_.store(0, std::memory_order_relaxed);
 }
 
 void SnapshotTable::TouchOne(Node& node) {
@@ -133,6 +186,7 @@ void SnapshotTable::TouchOne(Node& node) {
 }
 
 const std::string* SnapshotTable::LruVictim(int64_t now_ms) {
+    ApplyDeferredTouches();
     auto leased = [now_ms](const Node& node) {
         return node.lease_until_ms.load(std::memory_order_acquire) > now_ms;
     };
@@ -172,6 +226,7 @@ void SnapshotTable::Lease(const std::string& id, int64_t until_ms) const {
 
 void SnapshotTable::Insert(const SnapshotCommitRequest& request,
                            const TenantId& tenant) {
+    ApplyDeferredTouches();
     const std::string& id = request.id;
     EraseTombstone(id);
     if (!request.parent.empty()) {
@@ -206,6 +261,7 @@ void SnapshotTable::Insert(const SnapshotCommitRequest& request,
 
 void SnapshotTable::AttachState(const std::string& id,
                                 std::vector<std::string> state_keys) {
+    ApplyDeferredTouches();
     Node& node = nodes_.at(id);
     node.state_keys = std::move(state_keys);
     node.has_state = true;
@@ -272,6 +328,7 @@ void SnapshotTable::FreeCascade(std::string id, Effects* effects) {
 }
 
 void SnapshotTable::DropState(const std::string& id, Effects* effects) {
+    ApplyDeferredTouches();
     auto it = nodes_.find(id);
     if (it == nodes_.end()) return;
     DropStateOnly(id, it->second, effects);
@@ -279,6 +336,7 @@ void SnapshotTable::DropState(const std::string& id, Effects* effects) {
 }
 
 void SnapshotTable::EvictState(const std::string& id, Effects* effects) {
+    ApplyDeferredTouches();
     auto it = nodes_.find(id);
     if (it == nodes_.end()) return;
     DropStateOnly(id, it->second, effects);
@@ -301,6 +359,7 @@ bool SnapshotTable::IsKvPrefix(const std::string& id) const {
 }
 
 bool SnapshotTable::FreeSome(size_t budget, Effects* effects) {
+    ApplyDeferredTouches();
     while (!to_free_.empty() && budget > 0) {
         std::string id = std::move(to_free_.back());
         to_free_.pop_back();
@@ -346,6 +405,7 @@ void SnapshotTable::FreeSubtree(const std::string& root, Effects* effects) {
 
 void SnapshotTable::ObjectsLost(
     const std::unordered_set<std::string>& scoped_keys, Effects* effects) {
+    ApplyDeferredTouches();
     auto any_lost = [&](const TenantId& tenant,
                         const std::vector<std::string>& keys) {
         return std::any_of(keys.begin(), keys.end(), [&](const auto& key) {
@@ -372,6 +432,7 @@ void SnapshotTable::ObjectsLost(
 
 size_t SnapshotTable::Clear(const std::string& ns, const TenantId& tenant,
                             Effects* effects) {
+    ApplyDeferredTouches();
     const std::string prefix = ns + "/";
     std::vector<std::string> ids;
     for (const auto& [id, node] : nodes_) {
@@ -408,7 +469,8 @@ void SnapshotTable::EraseTombstone(const std::string& id) {
     tombstones_.erase(it);
 }
 
-SnapshotTableImage SnapshotTable::Export() const {
+SnapshotTableImage SnapshotTable::Export() {
+    ApplyDeferredTouches();
     SnapshotTableImage image;
     // A kv_prefix node at its subtree's latest clock (its own once a leaf),
     // ancestors first: the order a whole-chain touch gives.
@@ -453,6 +515,7 @@ std::vector<std::string> SnapshotTable::Import(
     const std::function<bool(const TenantId&, const std::vector<std::string>&)>&
         acquire,
     Effects* effects) {
+    ApplyDeferredTouches();
     nodes_.clear();
     lru_.clear();
     kv_leaves_.clear();

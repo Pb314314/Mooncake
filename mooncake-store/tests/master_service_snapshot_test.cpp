@@ -22,6 +22,7 @@
 
 DECLARE_uint64(snapshot_pending_timeout_ms);
 DECLARE_uint64(snapshot_evict_hold_us);
+DECLARE_string(snapshot_state_touch);
 
 namespace mooncake::test {
 
@@ -78,6 +79,7 @@ class MasterServiceSnapshotTest : public MasterServiceTest {
     void TearDown() override {
         FLAGS_snapshot_pending_timeout_ms = 10000;
         FLAGS_snapshot_evict_hold_us = 500;
+        FLAGS_snapshot_state_touch = "chain";
         if (!tenant_policy_.empty()) std::filesystem::remove(tenant_policy_);
         MasterServiceTest::TearDown();
     }
@@ -507,53 +509,110 @@ TEST_F(MasterServiceSnapshotTest, EngineMatchHitIsNeverEvictedBeforeItsLease) {
 // The victim-order vector of vLLM's
 // test_shared_prefix_state_is_touched_by_every_session: a use (engine match,
 // commit) touches the node's whole chain, so a system prompt state that
-// sessions pass through outlives older sessions' snapshots.
+// sessions pass through outlives older sessions' snapshots. Deferred touches
+// keep that order; with --snapshot_state_touch=node the system prompt state
+// is as old as its last own hit.
 TEST_F(MasterServiceSnapshotTest, UseTouchesTheChain) {
-    auto service = MakeService();
-    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 16, "state")));
-    const std::string s = "st/" + H(1);
-    for (const char* key : {"eng@k", "eng@s"}) ASSERT_TRUE(Put(*service, key));
-    ASSERT_TRUE(Commit(*service, s, "", {"eng@k"}, {"eng@s"}, 32));
-    std::map<std::string, std::string> labels{{s, "s"}};
-    for (int turn = 1; turn <= 2; ++turn) {
-        for (const auto& [name, base] :
-             std::vector<std::pair<std::string, int>>{
-                 {"a", 100}, {"b", 200}, {"c", 300}}) {
-            // Block hashes 0, 1 (system prompt), then the session's own.
-            auto request = MatchRequest("m", 2, 16 * (turn + 2) + 1);
-            request.block_hashes += Packed(base, turn);
-            request.touch = true;
-            const std::string parent =
-                turn == 1 ? s : "st/" + H(base + turn - 2);
-            ASSERT_EQ(service->SnapshotMatch(request).snapshot_id, parent);
-            const std::string id = "st/" + H(base + turn - 1);
-            const std::string k = "eng@k" + id, st = "eng@s" + id;
-            ASSERT_TRUE(Put(*service, k));
-            ASSERT_TRUE(Put(*service, st));
-            ASSERT_TRUE(
-                Commit(*service, id, parent, {k}, {st}, 16 * (turn + 2)));
-            labels[id] = name + std::to_string(turn);
+    for (const auto& [touch, expected] :
+         std::vector<std::pair<std::string, std::vector<std::string>>>{
+             {"chain", {"a1", "a2", "b1", "b2", "s", "c1", "c2"}},
+             {"deferred", {"a1", "a2", "b1", "b2", "s", "c1", "c2"}},
+             {"node", {"s", "a1", "a2", "b1", "b2", "c1", "c2"}}}) {
+        FLAGS_snapshot_state_touch = touch;
+        auto service = MakeService();
+        ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 16, "state")));
+        const std::string s = "st/" + H(1);
+        for (const char* key : {"eng@k", "eng@s"}) {
+            ASSERT_TRUE(Put(*service, key));
         }
-    }
-    std::vector<std::string> order;
-    auto stateful = Nodes(*service);
-    while (!stateful.empty()) {
-        Evict(*service);
-        const auto now = Nodes(*service);
-        std::vector<std::string> step;
-        for (const auto& [id, has_state] : stateful) {
-            auto it = now.find(id);
-            if (has_state && (it == now.end() || !it->second)) {
-                step.push_back(labels[id]);
+        ASSERT_TRUE(Commit(*service, s, "", {"eng@k"}, {"eng@s"}, 32));
+        std::map<std::string, std::string> labels{{s, "s"}};
+        for (int turn = 1; turn <= 2; ++turn) {
+            for (const auto& [name, base] :
+                 std::vector<std::pair<std::string, int>>{
+                     {"a", 100}, {"b", 200}, {"c", 300}}) {
+                // Block hashes 0, 1 (system prompt), then the session's own.
+                auto request = MatchRequest("m", 2, 16 * (turn + 2) + 1);
+                request.block_hashes += Packed(base, turn);
+                request.touch = true;
+                const std::string parent =
+                    turn == 1 ? s : "st/" + H(base + turn - 2);
+                ASSERT_EQ(service->SnapshotMatch(request).snapshot_id, parent);
+                const std::string id = "st/" + H(base + turn - 1);
+                const std::string k = "eng@k" + id, st = "eng@s" + id;
+                ASSERT_TRUE(Put(*service, k));
+                ASSERT_TRUE(Put(*service, st));
+                ASSERT_TRUE(
+                    Commit(*service, id, parent, {k}, {st}, 16 * (turn + 2)));
+                labels[id] = name + std::to_string(turn);
             }
         }
-        ASSERT_FALSE(step.empty());
-        std::sort(step.begin(), step.end());
-        order.insert(order.end(), step.begin(), step.end());
-        stateful = now;
+        std::vector<std::string> order;
+        auto stateful = Nodes(*service);
+        while (!stateful.empty()) {
+            Evict(*service);
+            const auto now = Nodes(*service);
+            std::vector<std::string> step;
+            for (const auto& [id, has_state] : stateful) {
+                auto it = now.find(id);
+                if (has_state && (it == now.end() || !it->second)) {
+                    step.push_back(labels[id]);
+                }
+            }
+            ASSERT_FALSE(step.empty());
+            std::sort(step.begin(), step.end());
+            order.insert(order.end(), step.begin(), step.end());
+            stateful = now;
+        }
+        EXPECT_EQ(order, expected) << touch;
     }
-    EXPECT_EQ(order, (std::vector<std::string>{"a1", "a2", "b1", "b2", "s",
-                                               "c1", "c2"}));
+}
+
+// Which engine matches take the exclusive lock, by --snapshot_state_touch:
+// a match that ends while another thread holds the lock shared did not.
+// A deferred touch is applied before the next victim is chosen.
+TEST_F(MasterServiceSnapshotTest, StateTouchDecidesTheEngineMatchLock) {
+    for (const std::string touch : {"chain", "deferred", "node"}) {
+        FLAGS_snapshot_state_touch = touch;
+        auto service = MakeService();
+        ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 16, "state")));
+        ASSERT_TRUE(
+            service->SnapshotRegister(Spec("m", "kv", 16, "kv_prefix")));
+        for (const char* key : {"p", "ps", "c", "cs", "q", "qs", "x"}) {
+            ASSERT_TRUE(Put(*service, key));
+        }
+        // p -> c (state) -> x (kv_prefix), then q (a newer root).
+        const std::string p = "st/" + H(0), c = "st/" + H(1), q = "t/q";
+        const std::string x = "kv/" + H(2);
+        ASSERT_TRUE(Commit(*service, p, "", {"p"}, {"ps"}, 16));
+        ASSERT_TRUE(Commit(*service, c, p, {"c"}, {"cs"}, 32));
+        ASSERT_TRUE(Commit(*service, x, c, {"x"}, {}, 48));
+        ASSERT_TRUE(Commit(*service, q, "", {"q"}, {"qs"}));
+        auto shared_only = [&](SnapshotMatchRequest request) {
+            request.touch = true;
+            std::shared_lock<std::shared_mutex> lock(
+                MasterServiceTestPeer::SnapshotMutex(*service));
+            auto match = std::async(std::launch::async, [&] {
+                return service->SnapshotMatch(request);
+            });
+            const bool done = match.wait_for(std::chrono::milliseconds(200)) ==
+                              std::future_status::ready;
+            lock.unlock();
+            EXPECT_GT(match.get().m_tokens, 0u) << touch;
+            return done;
+        };
+        EXPECT_EQ(shared_only(MatchRequest("m", 2, 33)), touch == "deferred")
+            << touch;
+        EXPECT_EQ(shared_only(MatchRequest("m", 3, 49)), touch != "chain")
+            << touch;
+        // The matches made p newer than q (node: c alone): q goes first,
+        // so the deferred touches were applied before the victim was
+        // chosen.
+        Evict(*service);
+        const auto nodes = Nodes(*service);
+        EXPECT_EQ(nodes.at(p), touch != "node") << touch;
+        EXPECT_EQ(nodes.count(q), touch == "node" ? 1u : 0u) << touch;
+    }
 }
 
 // An engine match of a kv_prefix hit takes the shared lock only (it ends
@@ -1336,13 +1395,16 @@ class ChainTouchModel {
 // One random op sequence on a SnapshotTable and the reference: commits
 // (roots, chains, forks; with `mixed`, parents in the other namespace too),
 // re-commits, engine hits (leased or not, touched as SnapshotMatch does),
-// eviction, lost objects, clears and export/restore. Returns the victims;
-// fails on the first difference.
-std::vector<std::string> RunChainTouchDiff(uint64_t seed, bool mixed, int ops) {
+// eviction, lost objects, clears and export/restore. With `deferred` queue
+// slots, hits use TouchDeferred (Touch when it is full; counted in
+// `*fallbacks`). Returns the victims; fails on the first difference.
+std::vector<std::string> RunChainTouchDiff(uint64_t seed, bool mixed, int ops,
+                                           size_t deferred = 0,
+                                           size_t* fallbacks = nullptr) {
     RandomEngine rng(seed);
     auto pick = [&](size_t n) { return randomIndex(n, rng); };
     const TenantId& tenant = TenantId::Default();
-    SnapshotTable table(1000);
+    SnapshotTable table(1000, deferred);
     for (const auto& [ns, resume] :
          {std::pair{"kv", "kv_prefix"}, std::pair{"st", "state"}}) {
         EXPECT_TRUE(table.Register(Spec("m", ns, 16, resume)));
@@ -1407,7 +1469,11 @@ std::vector<std::string> RunChainTouchDiff(uint64_t seed, bool mixed, int ops) {
                 table.Lease(id, until);
                 model.Lease(id, until);
             }
-            if (!table.TouchShared(id)) table.Touch(id);
+            if (deferred > 0 ? !table.TouchDeferred(id)
+                             : !table.TouchShared(id)) {
+                table.Touch(id);
+                if (fallbacks != nullptr && deferred > 0) ++*fallbacks;
+            }
             model.Touch(id);
         } else if (r < 92) {
             for (size_t n = 1 + pick(2); n > 0; --n) {
@@ -1457,13 +1523,13 @@ std::vector<std::string> RunChainTouchDiff(uint64_t seed, bool mixed, int ops) {
                 &effects);
             model.Restore();
         }
+        // Read-only, so deferred touches pile up across ops.
         std::map<std::string, bool> nodes, expected;
-        for (const auto& record : table.Export().nodes) {
-            nodes[record.id] = record.has_state;
-        }
         for (const auto& [id, node] : model.Nodes()) {
             expected[id] = node.has_state;
+            if (const auto* n = table.Find(id)) nodes[id] = n->has_state;
         }
+        EXPECT_EQ(table.Size(), model.Nodes().size()) << "seed " << seed;
         EXPECT_EQ(nodes, expected) << "seed " << seed << " op " << op;
         if (nodes != expected) return victims;
     }
@@ -1495,6 +1561,70 @@ TEST(SnapshotTableTest, KvPrefixTouchKeepsTheChainTouchVictimOrder) {
         }
     }
     EXPECT_GT(victims, 50000u);
+}
+
+// --snapshot_state_touch=deferred: a hit takes its clocks at the use and
+// its states move at the next mutation, so the victims, their order and the
+// exported LRU order are Touch's; a full queue (1-64 slots here) falls back
+// to Touch.
+TEST(SnapshotTableTest, DeferredTouchKeepsTheChainTouchVictimOrder) {
+    size_t victims = 0, fallbacks = 0;
+    for (const bool mixed : {false, true}) {
+        for (uint64_t seed = 0; seed < 300; ++seed) {
+            victims +=
+                RunChainTouchDiff(seed, mixed, 1000, 1 + seed % 64, &fallbacks)
+                    .size();
+            if (::testing::Test::HasFailure()) return;
+        }
+    }
+    EXPECT_GT(victims, 50000u);
+    EXPECT_GT(fallbacks, 1000u);
+}
+
+// Holders of the shared lock take their clocks and queue slots in either
+// order; the queue is applied in clock order, so eviction follows the
+// clocks.
+TEST(SnapshotTableTest, DeferredTouchesApplyInClockOrder) {
+    SnapshotTable table(0, 1 << 17);
+    ASSERT_TRUE(table.Register(Spec("m", "st", 16, "state")));
+    constexpr int kThreads = 16, kTouches = 4000, kNodes = kThreads * kTouches;
+    std::vector<std::string> ids;
+    for (int i = 0; i < kNodes; ++i) {
+        ids.push_back("st/" + std::to_string(i));
+        table.Insert({.id = ids.back(),
+                      .keys = {"k" + ids.back()},
+                      .state_keys = {"s" + ids.back()}},
+                     TenantId::Default());
+    }
+    std::shared_mutex mutex;
+    std::vector<std::thread> threads;
+    std::atomic<int> ready{0};
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            std::shared_lock<std::shared_mutex> lock(mutex);
+            for (++ready; ready < kThreads;) {
+            }
+            for (int i = 0; i < kTouches; ++i) {
+                ASSERT_TRUE(table.TouchDeferred(ids[i * kThreads + t]));
+            }
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    std::unique_lock<std::shared_mutex> lock(mutex);
+    uint64_t previous = 0;
+    size_t out_of_order = 0;
+    for (const std::string* victim; (victim = table.LruVictim(0));) {
+        const std::string id = *victim;
+        const uint64_t used = table.Find(id)->last_used;
+        out_of_order += used < previous;
+        previous = used;
+        SnapshotTable::Effects effects;
+        table.EvictState(id, &effects);
+        while (table.FreeSome(64, &effects)) {
+        }
+    }
+    EXPECT_EQ(out_of_order, 0u);
+    EXPECT_EQ(table.Size(), 0u);
 }
 
 // Checkpoints stay readable by a master without the snapshot tree (the
