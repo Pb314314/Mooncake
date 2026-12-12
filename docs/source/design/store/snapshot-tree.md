@@ -221,6 +221,25 @@ never touches or leases: `touch` in the body is ignored.
 | 409 | hash identity mismatch (`error` -1803) |
 | 503 | the master's service plane is not active (standby) |
 
+## Locking
+
+One reader-writer lock guards the table of every namespace.
+
+| Path | Lock |
+|------|------|
+| router match (`touch=False`, HTTP) | shared |
+| engine match (`touch=True`) | shared for the search, the lease (an atomic raised to now + `--default_kv_lease_ttl`) and the touch of a `kv_prefix` hit with no state above it; moving states takes the exclusive lock, except with `deferred` (queued in the shared hold; exclusive only when the queue is full) |
+| commit, commit batch | objects referenced before and released after the lock; exclusive only to insert and touch; a batch lets the lock go every `--snapshot_evict_hold_us` |
+| eviction | exclusive in chunks of `--snapshot_evict_hold_us`; object releases after each chunk |
+| register, clear, HA export and restore | exclusive |
+
+A `kv_prefix` touch only raises the node's clock. The leaf index is kept in
+the order of the clocks the leaves had when indexed, and the eviction thread
+re-sorts a leaf when it reaches one whose clock has moved since. Queued
+`deferred` touches are applied in clock order before the next change to the
+table or export. The lock prefers readers: routers matching in a tight
+loop can hold off commits and eviction.
+
 ## Master flags
 
 | Flag | Default | Meaning |
