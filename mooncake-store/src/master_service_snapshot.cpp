@@ -307,16 +307,18 @@ void MasterService::PinSnapshotCommits(
         if (request.id.empty() || request.id == request.parent) continue;
         // Both lists: only the table says which one the commit needs.
         std::shared_lock<std::shared_mutex> state_lock(master_state_mutex_);
-        PinSnapshotObjects(tenant, request.keys, pin, pin.keys);
+        PinSnapshotObjects(tenant, request.keys, pin, pin.keys, pin.keys_bytes);
         pin.keys_ok = pin.keys == request.keys.size();
-        PinSnapshotObjects(tenant, request.state_keys, pin, pin.state_keys);
+        PinSnapshotObjects(tenant, request.state_keys, pin, pin.state_keys,
+                           pin.state_bytes);
         pin.state_ok = pin.state_keys == request.state_keys.size();
     }
 }
 
 void MasterService::PinSnapshotObjects(const TenantId& tenant_id,
                                        const std::vector<std::string>& keys,
-                                       SnapshotCommitPin& pin, size_t& pinned) {
+                                       SnapshotCommitPin& pin, size_t& pinned,
+                                       uint64_t& bytes) {
     for (; pinned < keys.size(); ++pinned) {
         if (snapshot_commit_fault_hook_) snapshot_commit_fault_hook_();
         MetadataAccessorRW accessor(this,
@@ -338,6 +340,8 @@ void MasterService::PinSnapshotObjects(const TenantId& tenant_id,
         auto& metadata = accessor.Get();
         if (metadata.snapshot_refs++ == 0) {
             snapshot_referenced_bytes_ += metadata.TotalLength();
+            snapshot_pinned_bytes_ += metadata.TotalLength();
+            bytes += metadata.TotalLength();
         }
     }
 }
@@ -442,6 +446,9 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommitLocked(
         if (snapshot_commit_fault_hook_) snapshot_commit_fault_hook_();
         snapshot_table_.AttachState(id, request.state_keys);
         pin.took_state_keys = pin.state_ok;
+        if (pin.took_state_keys) {
+            snapshot_pinned_bytes_ -= std::exchange(pin.state_bytes, 0);
+        }
         TouchSnapshotLocked(id);
         PersistSnapshotNodesLocked({id});
         return {};
@@ -477,6 +484,10 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommitLocked(
     snapshot_table_.Insert(request, tenant);
     // Not taken if the lists were referenced under the lock instead.
     pin.took_keys = pin.took_state_keys = pin.keys_ok && pin.state_ok;
+    if (pin.took_keys) {
+        snapshot_pinned_bytes_ -= std::exchange(pin.keys_bytes, 0) +
+                                  std::exchange(pin.state_bytes, 0);
+    }
     TouchSnapshotLocked(id);
     PersistSnapshotNodesLocked({id});
     return {};
@@ -488,7 +499,7 @@ void MasterService::SettleSnapshotCommitPins(
     // Counts the pins down, so settling again after a throw (an allocation,
     // before the key's pin is touched) skips those settled.
     auto settle = [&](const std::vector<std::string>& keys, size_t& count,
-                      bool taken, SnapshotCommitPin& pin) {
+                      uint64_t& bytes, bool taken, SnapshotCommitPin& pin) {
         for (; count > 0; --count) {
             if (snapshot_commit_fault_hook_) snapshot_commit_fault_hook_();
             const std::string& key = keys[count - 1];
@@ -522,13 +533,14 @@ void MasterService::SettleSnapshotCommitPins(
             }
             if (metadata.snapshot_refs > 0) ClearSnapshotReleased(metadata);
         }
+        snapshot_pinned_bytes_ -= std::exchange(bytes, 0);
     };
     std::shared_lock<std::shared_mutex> state_lock(master_state_mutex_);
     for (size_t i = 0; i < requests.size(); ++i) {
         auto& pin = pins[i];
-        settle(requests[i].keys, pin.keys, pin.took_keys, pin);
-        settle(requests[i].state_keys, pin.state_keys, pin.took_state_keys,
-               pin);
+        settle(requests[i].keys, pin.keys, pin.keys_bytes, pin.took_keys, pin);
+        settle(requests[i].state_keys, pin.state_keys, pin.state_bytes,
+               pin.took_state_keys, pin);
     }
 }
 
@@ -747,7 +759,10 @@ uint64_t MasterService::SnapshotLruEvict(bool allocation_pressure,
             wanted, std::max(eviction_ratio_ * capacity, 1.0) -
                         static_cast<double>(object_released_bytes) - released);
     }
-    wanted = std::min(wanted, referenced);
+    // At most what the table holds: commits in flight pin objects before it
+    // does, and a round that finds no victim still waits for the lock.
+    wanted = std::min(wanted,
+                      referenced - static_cast<double>(snapshot_pinned_bytes_));
 
     std::lock_guard<std::mutex> evict_lock(snapshot_evict_mutex_);
     bool lost_pending;

@@ -235,7 +235,7 @@ One reader-writer lock guards the table of every namespace.
 | router match (`touch=False`, HTTP) | shared |
 | engine match (`touch=True`) | shared for the search, the lease (an atomic raised to now + `--default_kv_lease_ttl`) and the touch of a `kv_prefix` hit with no state above it; moving states takes the exclusive lock, except with `deferred` (queued in the shared hold; exclusive only when the queue is full) |
 | commit, commit batch | objects referenced before and released after the lock; exclusive only to insert and touch; a batch lets the lock go every `--snapshot_evict_hold_us` |
-| eviction | exclusive in chunks of `--snapshot_evict_hold_us`; object releases after each chunk |
+| eviction | exclusive in chunks of `--snapshot_evict_hold_us`, only for bytes the table holds (not objects only a commit in flight references); object releases after each chunk |
 | register, clear, HA export and restore | exclusive |
 
 A `kv_prefix` touch only raises the node's clock. The leaf index is kept in

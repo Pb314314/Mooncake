@@ -417,6 +417,10 @@ class MasterServiceTestPeer {
                 service.snapshot_pending_bytes_.load(),
                 service.snapshot_released_bytes_.load()};
     }
+    // Referenced bytes only commits in flight hold.
+    static uint64_t SnapshotPinnedBytes(MasterService& service) {
+        return service.snapshot_pinned_bytes_.load();
+    }
     // The object's snapshot references; -1 if there is none.
     static int64_t SnapshotRefs(MasterService& service,
                                 const std::string& key) {

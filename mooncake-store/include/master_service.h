@@ -1670,6 +1670,10 @@ class MasterService {
         bool lost_pending = false;
         // The lists whose references the table took, once it holds the node.
         bool took_keys = false, took_state_keys = false;
+        // Per list, bytes of the objects whose first reference it took: in
+        // snapshot_pinned_bytes_ until the table takes the list or it is
+        // settled.
+        uint64_t keys_bytes = 0, state_bytes = 0;
         // Under snapshot_lost_mutex_: tenant-scoped keys of pinned objects
         // erased since.
         std::unordered_set<std::string> lost;
@@ -1681,7 +1685,8 @@ class MasterService {
                             std::vector<SnapshotCommitPin>& pins);
     void PinSnapshotObjects(const TenantId& tenant_id,
                             const std::vector<std::string>& keys,
-                            SnapshotCommitPin& pin, size_t& pinned);
+                            SnapshotCommitPin& pin, size_t& pinned,
+                            uint64_t& bytes);
     // Commits pinned requests in order, then settles their pins.
     std::vector<ErrorCode> CommitPinnedSnapshots(
         std::vector<SnapshotCommitRequest>& requests, const TenantId& tenant,
@@ -1766,6 +1771,9 @@ class MasterService {
     // Bytes of referenced / pending objects.
     std::atomic<uint64_t> snapshot_referenced_bytes_{0};
     std::atomic<uint64_t> snapshot_pending_bytes_{0};
+    // Of the referenced bytes, those only commits in flight hold so far
+    // (SnapshotCommitPin::keys_bytes): not the table's to free.
+    std::atomic<uint64_t> snapshot_pinned_bytes_{0};
     // Bytes of objects marked snapshot_released.
     std::atomic<uint64_t> snapshot_released_bytes_{0};
     // Registered key prefixes; a leaf lock.
