@@ -167,7 +167,11 @@ class MasterServiceSnapshotTest : public MasterServiceTest {
     }
 
     // Every node's parent and KV present, and its state if it has state.
+    // No eviction round between the export and the probes: the eviction
+    // thread's would free nodes of the image and erase their objects.
     static void ExpectInvariant(MasterService& service) {
+        std::lock_guard<std::mutex> evict_lock(
+            MasterServiceTestPeer::SnapshotEvictMutex(service));
         const auto image = service.ExportSnapshotTable();
         std::set<std::string> ids;
         for (const auto& record : image.nodes) ids.insert(record.id);
