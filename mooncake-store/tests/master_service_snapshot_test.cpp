@@ -10,6 +10,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <map>
 #include <set>
@@ -181,6 +182,41 @@ class MasterServiceSnapshotTest : public MasterServiceTest {
                 }
             }
         }
+    }
+
+    // `requests` committed as SnapshotCommitBatch commits them, with
+    // `between` run after their objects are pinned and before the snapshot
+    // lock is taken.
+    static std::vector<ErrorCode> CommitAround(
+        MasterService& service, std::vector<SnapshotCommitRequest> requests,
+        const std::function<void()>& between) {
+        auto pinned = MasterServiceTestPeer::PinSnapshotCommits(
+            service, std::move(requests));
+        between();
+        return MasterServiceTestPeer::CommitPinnedSnapshots(service, *pinned);
+    }
+
+    // Erases objects of an unmounted segment now, as the replica cleanup
+    // worker does later: the first access to an object does it.
+    static void Erase(MasterService& service,
+                      const std::vector<std::string>& keys) {
+        for (const auto& key : keys) {
+            (void)service.Remove(key, TenantId::Default());
+            ASSERT_EQ(MasterServiceTestPeer::SnapshotRefs(service, key), -1)
+                << key;
+        }
+    }
+
+    // No pin left over, and the referenced bytes are those of `keys`.
+    static void ExpectReferenced(MasterService& service,
+                                 const std::vector<std::string>& keys) {
+        EXPECT_EQ(MasterServiceTestPeer::SnapshotPinsInFlight(service), 0u);
+        for (const auto& key : keys) {
+            EXPECT_GT(MasterServiceTestPeer::SnapshotRefs(service, key), 0)
+                << key;
+        }
+        EXPECT_EQ(MasterServiceTestPeer::SnapshotBytes(service)[0],
+                  keys.size() * kBlock);
     }
 
     template <typename Pred>
@@ -355,16 +391,22 @@ TEST_F(MasterServiceSnapshotTest, ReputOfLostKeyWaitsForTheLossToDrain) {
         *service, "lost", kDefaultSegmentBase + 64 * kBlock, 16 * kBlock);
     ASSERT_TRUE(Put(*service, "K", kBlock, "lost"));
     ASSERT_TRUE(Commit(*service, "t/n0", "", {"K"}));
+    std::unique_ptr<MasterServiceTestPeer::PinnedSnapshotCommits> pinned;
     {
-        // A commit between its drain and its acquire: K is lost and put
-        // again; the new K must not be referenced while the loss is pending.
+        // K is lost and put again while nothing drains the loss (the test
+        // holds the snapshot lock): a commit does not pin the new K.
         std::unique_lock lock(MasterServiceTestPeer::SnapshotMutex(*service));
         ASSERT_TRUE(service->UnmountSegment(lost.segment_id, lost.client_id));
         ASSERT_TRUE(Put(*service, "K", kBlock, "snap"));
-        EXPECT_FALSE(MasterServiceTestPeer::AcquireSnapshotRefs(*service, "K"));
+        pinned = MasterServiceTestPeer::PinSnapshotCommits(
+            *service, {{.id = "t/n1", .keys = {"K"}}});
+        EXPECT_FALSE(pinned->pins[0].keys_ok);
     }
-    ASSERT_TRUE(WaitFor([&] { return Nodes(*service).empty(); }));
-    ASSERT_TRUE(Commit(*service, "t/n1", "", {"K"}));
+    // Its hold drains the loss (n0 goes) and then references the new K.
+    EXPECT_EQ(MasterServiceTestPeer::CommitPinnedSnapshots(*service, *pinned),
+              std::vector<ErrorCode>{ErrorCode::OK});
+    EXPECT_EQ(Nodes(*service), (std::map<std::string, bool>{{"t/n1", true}}));
+    EXPECT_EQ(MasterServiceTestPeer::SnapshotRefs(*service, "K"), 1);
     Evict(*service);  // the last reference goes: the new K is deleted
     EXPECT_TRUE(Nodes(*service).empty());
     EXPECT_FALSE(Exists(*service, "K"));
@@ -392,6 +434,232 @@ TEST_F(MasterServiceSnapshotTest, EvictionReleaseSkipsKeyLostInItsChunk) {
     MasterServiceTestPeer::FinishSnapshotReleases(*service, released);
     EXPECT_TRUE(Exists(*service, "K"));
     ExpectInvariant(*service);
+}
+
+// A commit pins its objects before it takes the snapshot lock and inserts
+// under it. Each test below runs one thing that can remove, evict or mark an
+// object between the two.
+
+// Object eviction and removal skip a pinned object, as a referenced one.
+TEST_F(MasterServiceSnapshotTest, PinnedObjectsOutliveEvictionAndRemove) {
+    FLAGS_snapshot_pending_timeout_ms = 0;  // pending protects nothing
+    auto service = MakeService(/*high_watermark=*/0.5, /*eviction_ratio=*/0.1);
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 32, "state")));
+    for (const char* key : {"eng@k", "eng@s", "eng@x"}) {
+        ASSERT_TRUE(Put(*service, key));
+    }
+    EXPECT_EQ(
+        CommitAround(
+            *service,
+            {{.id = "t/n", .keys = {"eng@k"}, .state_keys = {"eng@s"}},
+             {.id = "t/x", .parent = "t/none", .keys = {"eng@x"}}},
+            [&] {
+                for (const char* key : {"eng@k", "eng@s", "eng@x"}) {
+                    EXPECT_EQ(
+                        service->Remove(key, TenantId::Default(), true).error(),
+                        ErrorCode::OBJECT_HAS_LEASE);
+                }
+                service->RemoveAll(true);
+                // Past the watermark: object eviction runs.
+                for (int i = 0; i < 12; ++i) {
+                    Put(*service, "o" + std::to_string(i));
+                }
+                ASSERT_TRUE(WaitFor([&] {
+                    return MasterServiceTestPeer::SegmentManager(*service)
+                               .GetMemoryUsage()
+                               .used_ratio() <= 0.5;
+                }));
+                for (const char* key : {"eng@k", "eng@s", "eng@x"}) {
+                    EXPECT_TRUE(Exists(*service, key)) << key;
+                }
+            }),
+        (std::vector<ErrorCode>{ErrorCode::OK,
+                                ErrorCode::SNAPSHOT_PARENT_NOT_FOUND}));
+    EXPECT_EQ(Nodes(*service), (std::map<std::string, bool>{{"t/n", true}}));
+    // The failed commit's pin is gone: its object is an ordinary one.
+    EXPECT_EQ(MasterServiceTestPeer::SnapshotRefs(*service, "eng@x"), 0);
+    EXPECT_TRUE(service->Remove("eng@x", TenantId::Default()).has_value());
+    ExpectReferenced(*service, {"eng@k", "eng@s"});
+    ExpectInvariant(*service);
+}
+
+// An object lost (its segment unmounted and the object erased) after the
+// pin fails the commit, also when another hold drains the loss or the key
+// is put again before the insert. Objects of a list the commit turns out
+// not to need may be lost.
+TEST_F(MasterServiceSnapshotTest, ObjectLostAfterItsPinFailsTheCommit) {
+    for (const std::string then : {"nothing", "drained", "put again"}) {
+        SCOPED_TRACE(then);
+        // Two 16 MiB segments: an eviction round takes 1 MiB.
+        auto service = MakeService(0.95, 1.0 / 32);
+        auto lost = PrepareSimpleSegment(
+            *service, "lost", kDefaultSegmentBase + 64 * kBlock, 16 * kBlock);
+        for (const char* key : {"k0", "s0", "k1", "s1", "k2", "s2", "s0b"}) {
+            ASSERT_TRUE(Put(*service, key, kBlock, "snap"));
+        }
+        for (const char* key : {"K", "S", "L"}) {
+            ASSERT_TRUE(Put(*service, key, kBlock, "lost"));
+        }
+        ASSERT_TRUE(Commit(*service, "t/n0", "", {"k0"}, {"s0"}));
+        ASSERT_TRUE(Commit(*service, "t/n1", "t/n0", {"k1"}, {"s1"}));
+        Evict(*service);  // n0 -> KV only
+        EXPECT_EQ(CommitAround(
+                      *service,
+                      {{.id = "t/n2",
+                        .parent = "t/n1",
+                        .keys = {"k2", "K"},
+                        .state_keys = {"s2", "S"}},
+                       // KV-only: needs only its state keys.
+                       {.id = "t/n0", .keys = {"L"}, .state_keys = {"s0b"}},
+                       // With state: needs no key.
+                       {.id = "t/n1", .keys = {"L"}}},
+                      [&] {
+                          ASSERT_TRUE(service->UnmountSegment(lost.segment_id,
+                                                              lost.client_id));
+                          Erase(*service, {"K", "S", "L"});
+                          if (then == "nothing") return;
+                          // Another commit's hold drains the loss.
+                          ASSERT_TRUE(Commit(*service, "t/n1", "", {}));
+                          if (then == "drained") return;
+                          for (const char* key : {"K", "S"}) {
+                              ASSERT_TRUE(Put(*service, key, kBlock, "snap"));
+                          }
+                      }),
+                  (std::vector<ErrorCode>{ErrorCode::OBJECT_NOT_FOUND,
+                                          ErrorCode::OK, ErrorCode::OK}));
+        EXPECT_EQ(Nodes(*service), (std::map<std::string, bool>{
+                                       {"t/n0", true}, {"t/n1", true}}));
+        // The pins of k2 and s2 are dropped; a new K or S is not referenced.
+        for (const char* key : {"k2", "s2", "K", "S"}) {
+            EXPECT_EQ(
+                MasterServiceTestPeer::SnapshotRefs(*service, key),
+                then == "put again" || key[0] != 'K' && key[0] != 'S' ? 0 : -1)
+                << key;
+        }
+        ExpectReferenced(*service, {"k0", "s0b", "k1", "s1"});
+        ExpectInvariant(*service);
+    }
+}
+
+// A snapshot eviction or clear between the pin and the insert: the parent
+// is gone, so the commit fails and drops its pins; a node evicted meanwhile
+// is inserted again with the objects its commit pinned.
+TEST_F(MasterServiceSnapshotTest, PinnedCommitAfterEvictionOrClear) {
+    auto service = MakeService();
+    for (const char* key : {"p", "c", "n", "ns"})
+        ASSERT_TRUE(Put(*service, key));
+    ASSERT_TRUE(Commit(*service, "t/p", "", {"p"}));
+    ASSERT_TRUE(Commit(*service, "t/n", "", {"n"}, {"ns"}));
+    // n is the newer node: p goes first.
+    EXPECT_EQ(
+        CommitAround(*service, {{.id = "t/c", .parent = "t/p", .keys = {"c"}}},
+                     [&] { Evict(*service); }),
+        std::vector<ErrorCode>{ErrorCode::SNAPSHOT_PARENT_NOT_FOUND});
+    EXPECT_EQ(MasterServiceTestPeer::SnapshotRefs(*service, "c"), 0);
+    EXPECT_FALSE(Exists(*service, "p"));
+    // The eviction releases n's references, but the commit's pins keep its
+    // objects: the commit inserts n again.
+    EXPECT_EQ(CommitAround(*service,
+                           {{.id = "t/n", .keys = {"n"}, .state_keys = {"ns"}}},
+                           [&] {
+                               Evict(*service);
+                               EXPECT_TRUE(Nodes(*service).empty());
+                           }),
+              std::vector<ErrorCode>{ErrorCode::OK});
+    EXPECT_EQ(Nodes(*service), (std::map<std::string, bool>{{"t/n", true}}));
+    ExpectReferenced(*service, {"n", "ns"});
+
+    ASSERT_TRUE(Put(*service, "p"));
+    ASSERT_TRUE(Commit(*service, "t/p", "", {"p"}));
+    EXPECT_EQ(CommitAround(*service,
+                           {{.id = "t/c", .parent = "t/p", .keys = {"c"}},
+                            {.id = "t/n", .keys = {"n"}, .state_keys = {"ns"}}},
+                           [&] {
+                               EXPECT_EQ(service->SnapshotClear(
+                                             "t", TenantId::Default()),
+                                         2u);
+                           }),
+              (std::vector<ErrorCode>{ErrorCode::SNAPSHOT_PARENT_NOT_FOUND,
+                                      ErrorCode::OK}));
+    EXPECT_EQ(Nodes(*service), (std::map<std::string, bool>{{"t/n", true}}));
+    EXPECT_FALSE(Exists(*service, "p"));
+    EXPECT_TRUE(service->Remove("c", TenantId::Default()).has_value());
+    ExpectReferenced(*service, {"n", "ns"});
+    ExpectInvariant(*service);
+}
+
+// A restore (HA promotion) between the pin and the insert: the commit goes
+// into the restored table, under a restored parent. The restore forgets
+// the lost keys of the table it replaces, but an object lost after its pin
+// still fails its commit.
+TEST_F(MasterServiceSnapshotTest, PinnedCommitAfterRestore) {
+    SnapshotTableImage image;
+    {
+        auto source = MakeService();
+        ASSERT_TRUE(Put(*source, "p"));
+        ASSERT_TRUE(Commit(*source, "t/p", "", {"p"}));
+        image = source->ExportSnapshotTable();
+    }
+    auto service = MakeService();
+    auto lost = PrepareSimpleSegment(
+        *service, "lost", kDefaultSegmentBase + 64 * kBlock, 16 * kBlock);
+    for (const char* key : {"p", "c"}) {
+        ASSERT_TRUE(Put(*service, key, kBlock, "snap"));
+    }
+    ASSERT_TRUE(Put(*service, "K", kBlock, "lost"));
+    EXPECT_EQ(
+        CommitAround(*service,
+                     {{.id = "t/c", .parent = "t/p", .keys = {"c"}},
+                      {.id = "t/k", .keys = {"K"}}},
+                     [&] {
+                         ASSERT_TRUE(service->UnmountSegment(lost.segment_id,
+                                                             lost.client_id));
+                         Erase(*service, {"K"});
+                         MasterServiceTestPeer::RestoreSnapshotTable(*service,
+                                                                     image);
+                     }),
+        (std::vector<ErrorCode>{ErrorCode::OK, ErrorCode::OBJECT_NOT_FOUND}));
+    EXPECT_EQ(Nodes(*service),
+              (std::map<std::string, bool>{{"t/c", true}, {"t/p", true}}));
+    ExpectReferenced(*service, {"p", "c"});
+    ExpectInvariant(*service);
+    while (!Nodes(*service).empty()) Evict(*service);
+    ExpectReferenced(*service, {});
+    EXPECT_FALSE(Exists(*service, "c"));
+}
+
+// Pending puts whose timeout passed are ordinary objects to object
+// eviction, but not while a commit pins them; the commit clears their
+// pending mark, a failed one leaves it.
+TEST_F(MasterServiceSnapshotTest, PinnedPendingObjectsOutliveTheirTimeout) {
+    FLAGS_snapshot_pending_timeout_ms = 50;
+    auto service = MakeService(/*high_watermark=*/0.5, /*eviction_ratio=*/0.1);
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 32, "state")));
+    for (const char* key : {"eng@k", "eng@f"}) ASSERT_TRUE(Put(*service, key));
+    EXPECT_EQ(MasterServiceTestPeer::SnapshotBytes(*service)[1], 2 * kBlock);
+    EXPECT_EQ(
+        CommitAround(
+            *service,
+            {{.id = "t/n", .keys = {"eng@k"}},
+             {.id = "t/f", .parent = "t/none", .keys = {"eng@f"}}},
+            [&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                for (int i = 0; i < 12; ++i) {
+                    Put(*service, "o" + std::to_string(i));
+                }
+                ASSERT_TRUE(WaitFor([&] {
+                    return MasterServiceTestPeer::SegmentManager(*service)
+                               .GetMemoryUsage()
+                               .used_ratio() <= 0.5;
+                }));
+                EXPECT_TRUE(Exists(*service, "eng@k"));
+                EXPECT_TRUE(Exists(*service, "eng@f"));
+            }),
+        (std::vector<ErrorCode>{ErrorCode::OK,
+                                ErrorCode::SNAPSHOT_PARENT_NOT_FOUND}));
+    EXPECT_EQ(MasterServiceTestPeer::SnapshotBytes(*service)[1], kBlock);
+    ExpectReferenced(*service, {"eng@k"});
+    EXPECT_EQ(Nodes(*service), (std::map<std::string, bool>{{"t/n", true}}));
 }
 
 TEST_F(MasterServiceSnapshotTest, TouchedMatchIsNotEvictedFirst) {

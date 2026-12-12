@@ -100,6 +100,13 @@ node lists as `aliases` the ids of the positions it covers below its own,
 oldest first, one granularity apart; a parent may be named by an alias.
 The master releases the snapshot lock between commits after
 `--snapshot_evict_hold_us`, so a long batch does not block matches.
+It references a batch's readable objects before it takes the snapshot lock
+(from then on eviction and `remove` leave them alone, as committed ones),
+only inserts under the exclusive lock, and drops the references a commit did
+not use after it. An object erased in between (unmounted segment, expired
+client) fails its commit with `OBJECT_NOT_FOUND`; one that has become
+unreadable but is not erased yet is dropped from the table once it is, as
+for any committed node.
 
 ```python
 snapshot_clear(namespace) -> int

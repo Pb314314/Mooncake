@@ -237,6 +237,9 @@ void MasterService::NoteSnapshotObjectErased(const TenantId& tenant_id,
     if (snapshot_releasing_.count(scoped) > 0) {
         snapshot_release_void_.insert(scoped);
     }
+    // A commit in flight pinned it: that commit must not reference it.
+    auto [pin, end] = snapshot_pins_.equal_range(scoped);
+    for (; pin != end; ++pin) pin->second->lost.insert(scoped);
     snapshot_lost_.insert(std::move(scoped));
 }
 
@@ -278,27 +281,128 @@ bool MasterService::SnapshotObjectReadable(const TenantId& tenant_id,
 std::vector<ErrorCode> MasterService::SnapshotCommitBatch(
     std::vector<SnapshotCommitRequest> requests, const TenantId& tenant_id) {
     const TenantId& tenant = ResolveRequestTenantId(tenant_id);
-    std::vector<ErrorCode> results;
-    const auto hold = std::chrono::microseconds(FLAGS_snapshot_evict_hold_us);
-    std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
-    DrainLostSnapshotObjectsLocked();
-    auto start = std::chrono::steady_clock::now();
-    for (auto& request : requests) {
-        // Let matches in between commits, as eviction does.
-        if (std::chrono::steady_clock::now() - start >= hold) {
-            lock.unlock();
-            lock.lock();
-            DrainLostSnapshotObjectsLocked();
-            start = std::chrono::steady_clock::now();
-        }
-        auto result = SnapshotCommitLocked(std::move(request), tenant);
-        results.push_back(result ? ErrorCode::OK : result.error());
+    std::vector<SnapshotCommitPin> pins(requests.size());
+    PinSnapshotCommits(requests, tenant, pins);
+    return CommitPinnedSnapshots(requests, tenant, pins);
+}
+
+void MasterService::PinSnapshotCommits(
+    std::vector<SnapshotCommitRequest>& requests, const TenantId& tenant,
+    std::vector<SnapshotCommitPin>& pins) {
+    for (size_t i = 0; i < requests.size(); ++i) {
+        auto& request = requests[i];
+        auto& pin = pins[i];
+        request.keys = Unique(std::move(request.keys));
+        request.state_keys = Unique(std::move(request.state_keys));
+        request.aliases = Unique(std::move(request.aliases));
+        std::erase(request.aliases, request.id);
+        if (request.id.empty() || request.id == request.parent) continue;
+        // Both lists: only the table says which one the commit needs.
+        std::shared_lock<std::shared_mutex> state_lock(master_state_mutex_);
+        pin.keys = PinSnapshotObjects(tenant, request.keys, pin);
+        pin.keys_ok = pin.keys == request.keys.size();
+        pin.state_keys = PinSnapshotObjects(tenant, request.state_keys, pin);
+        pin.state_ok = pin.state_keys == request.state_keys.size();
     }
+}
+
+size_t MasterService::PinSnapshotObjects(const TenantId& tenant_id,
+                                         const std::vector<std::string>& keys,
+                                         SnapshotCommitPin& pin) {
+    size_t pinned = 0;
+    for (; pinned < keys.size(); ++pinned) {
+        MetadataAccessorRW accessor(this,
+                                    ObjectIdentity{tenant_id, keys[pinned]});
+        if (!accessor.Exists() || !HasReadableReplica(accessor.Get())) break;
+        std::string scoped = tenant_id.MakeScopedKey(keys[pinned]);
+        {
+            // A re-put of a key whose loss is not drained yet: the table
+            // tracks losses by key, so refuse rather than mix instances.
+            // Registered under the key lock, so an erase marks the pin
+            // exactly when it erases the pinned object.
+            std::lock_guard<std::mutex> lost_lock(snapshot_lost_mutex_);
+            if (snapshot_lost_.count(scoped)) {
+                pin.lost_pending = true;
+                break;
+            }
+            snapshot_pins_.emplace(std::move(scoped), &pin);
+        }
+        auto& metadata = accessor.Get();
+        if (metadata.snapshot_refs++ == 0) {
+            snapshot_referenced_bytes_ += metadata.TotalLength();
+        }
+    }
+    return pinned;
+}
+
+std::vector<ErrorCode> MasterService::CommitPinnedSnapshots(
+    std::vector<SnapshotCommitRequest>& requests, const TenantId& tenant,
+    std::vector<SnapshotCommitPin>& pins) {
+    std::vector<ErrorCode> results;
+    results.reserve(requests.size());
+    {
+        const auto hold =
+            std::chrono::microseconds(FLAGS_snapshot_evict_hold_us);
+        std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
+        DrainLostSnapshotObjectsLocked();
+        auto start = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < requests.size(); ++i) {
+            // Let matches in between commits, as eviction does.
+            if (std::chrono::steady_clock::now() - start >= hold) {
+                lock.unlock();
+                lock.lock();
+                DrainLostSnapshotObjectsLocked();
+                start = std::chrono::steady_clock::now();
+            }
+            auto result = SnapshotCommitLocked(requests[i], tenant, pins[i]);
+            results.push_back(result ? ErrorCode::OK : result.error());
+        }
+    }
+    SettleSnapshotCommitPins(requests, tenant, pins);
     return results;
 }
 
+bool MasterService::TakeSnapshotPinsLocked(const TenantId& tenant,
+                                           const SnapshotCommitRequest& request,
+                                           SnapshotCommitPin& pin,
+                                           bool with_keys) {
+    if (!pin.state_ok || (with_keys && !pin.keys_ok)) {
+        // This hold drained the loss: reference the lists under the lock.
+        // The pins, not taken, are dropped after it.
+        if (!pin.lost_pending) return false;
+        if (with_keys &&
+            !AcquireSnapshotRefsLocked(tenant, request.keys, true)) {
+            return false;
+        }
+        if (!AcquireSnapshotRefsLocked(tenant, request.state_keys, true)) {
+            if (with_keys) {
+                UnrefSnapshotObjectsLocked(tenant, request.keys,
+                                           request.keys.size());
+            }
+            return false;
+        }
+        return true;
+    }
+    std::lock_guard<std::mutex> lost_lock(snapshot_lost_mutex_);
+    // Erased after this point, an object is in snapshot_lost_ until a later
+    // hold drains it and drops the node.
+    auto lost = [&](const std::vector<std::string>& keys) {
+        return std::any_of(keys.begin(), keys.end(), [&](const auto& key) {
+            return pin.lost.count(tenant.MakeScopedKey(key)) > 0;
+        });
+    };
+    if (!pin.lost.empty() &&
+        (lost(request.state_keys) || (with_keys && lost(request.keys)))) {
+        return false;
+    }
+    pin.took_keys = with_keys;
+    pin.took_state_keys = true;
+    return true;
+}
+
 tl::expected<void, ErrorCode> MasterService::SnapshotCommitLocked(
-    SnapshotCommitRequest request, const TenantId& tenant) {
+    SnapshotCommitRequest& request, const TenantId& tenant,
+    SnapshotCommitPin& pin) {
     const std::string& id = request.id;
     if (id.empty() || id == request.parent) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -309,10 +413,6 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommitLocked(
     if (!request.state_keys.empty() && snapshot_table_.IsKvPrefix(id)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    request.keys = Unique(std::move(request.keys));
-    request.state_keys = Unique(std::move(request.state_keys));
-    request.aliases = Unique(std::move(request.aliases));
-    std::erase(request.aliases, id);
     // Every node must fit one OpLog entry to be replicable.
     auto fits = [](const SnapshotNodeRecord& record) {
         return record.id.size() <= kMaxOpLogObjectKeySize &&
@@ -331,7 +431,7 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommitLocked(
         record.state_keys = request.state_keys;
         if (!fits(record))
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        if (!AcquireSnapshotRefsLocked(tenant, request.state_keys, true)) {
+        if (!TakeSnapshotPinsLocked(tenant, request, pin, false)) {
             return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
         }
         snapshot_table_.AttachState(id, request.state_keys);
@@ -363,17 +463,59 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommitLocked(
                .position = request.position})) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (!AcquireSnapshotRefsLocked(tenant, request.keys, true)) {
-        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
-    }
-    if (!AcquireSnapshotRefsLocked(tenant, request.state_keys, true)) {
-        UnrefSnapshotObjectsLocked(tenant, request.keys, request.keys.size());
+    if (!TakeSnapshotPinsLocked(tenant, request, pin, true)) {
         return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     }
     snapshot_table_.Insert(request, tenant);
     TouchSnapshotLocked(id);
     PersistSnapshotNodesLocked({id});
     return {};
+}
+
+void MasterService::SettleSnapshotCommitPins(
+    const std::vector<SnapshotCommitRequest>& requests, const TenantId& tenant,
+    std::vector<SnapshotCommitPin>& pins) {
+    auto settle = [&](const std::vector<std::string>& keys, size_t count,
+                      bool taken, SnapshotCommitPin& pin) {
+        for (size_t i = 0; i < count; ++i) {
+            MetadataAccessorRW accessor(this, ObjectIdentity{tenant, keys[i]});
+            const std::string scoped = tenant.MakeScopedKey(keys[i]);
+            bool lost;
+            {
+                std::lock_guard<std::mutex> lost_lock(snapshot_lost_mutex_);
+                lost = pin.lost.count(scoped) > 0;
+                auto [it, end] = snapshot_pins_.equal_range(scoped);
+                while (it != end && it->second != &pin) ++it;
+                if (it != end) snapshot_pins_.erase(it);
+            }
+            // An erased object took its reference with it; the key may hold
+            // a new object by now.
+            if (lost || !accessor.IsPublished()) continue;
+            auto& metadata = accessor.Get();
+            if (!taken) {
+                if (metadata.snapshot_refs > 0 &&
+                    --metadata.snapshot_refs == 0) {
+                    snapshot_referenced_bytes_ -= metadata.TotalLength();
+                }
+                continue;
+            }
+            // Only for a commit that took them: a failed commit leaves its
+            // keys pending (or released), so a retry still finds them. An
+            // object with neither a reference nor a release since is a new
+            // one under the key.
+            if (metadata.snapshot_refs > 0 || metadata.snapshot_released) {
+                ClearSnapshotPending(metadata);
+            }
+            if (metadata.snapshot_refs > 0) ClearSnapshotReleased(metadata);
+        }
+    };
+    std::shared_lock<std::shared_mutex> state_lock(master_state_mutex_);
+    for (size_t i = 0; i < requests.size(); ++i) {
+        auto& pin = pins[i];
+        settle(requests[i].keys, pin.keys, pin.took_keys, pin);
+        settle(requests[i].state_keys, pin.state_keys, pin.took_state_keys,
+               pin);
+    }
 }
 
 tl::expected<bool, ErrorCode> MasterService::SnapshotRegister(

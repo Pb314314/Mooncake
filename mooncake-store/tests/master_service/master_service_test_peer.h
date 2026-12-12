@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <memory>
 #include <utility>
 
 #include "master_service.h"
@@ -359,11 +361,54 @@ class MasterServiceTestPeer {
         service.snapshot_releasing_.clear();
         service.snapshot_release_void_.clear();
     }
-    // Caller holds SnapshotMutex.
-    static bool AcquireSnapshotRefs(MasterService& service,
-                                    const std::string& key) {
-        return service.AcquireSnapshotRefsLocked(TenantId::Default(), {key},
-                                                 true);
+    // A snapshot commit batch in its phases, as SnapshotCommitBatch runs
+    // them: PinSnapshotCommits without SnapshotMutex, then
+    // CommitPinnedSnapshots (the commits under SnapshotMutex, then the
+    // settling of the pins).
+    struct PinnedSnapshotCommits {
+        std::vector<SnapshotCommitRequest> requests;
+        std::vector<MasterService::SnapshotCommitPin> pins;
+    };
+    static std::unique_ptr<PinnedSnapshotCommits> PinSnapshotCommits(
+        MasterService& service, std::vector<SnapshotCommitRequest> requests) {
+        auto pinned = std::make_unique<PinnedSnapshotCommits>();
+        pinned->requests = std::move(requests);
+        pinned->pins.resize(pinned->requests.size());
+        service.PinSnapshotCommits(pinned->requests, TenantId::Default(),
+                                   pinned->pins);
+        return pinned;
+    }
+    static std::vector<ErrorCode> CommitPinnedSnapshots(
+        MasterService& service, PinnedSnapshotCommits& pinned) {
+        return service.CommitPinnedSnapshots(pinned.requests,
+                                             TenantId::Default(), pinned.pins);
+    }
+    // Commit pins not settled yet.
+    static size_t SnapshotPinsInFlight(MasterService& service) {
+        std::lock_guard<std::mutex> lock(service.snapshot_lost_mutex_);
+        return service.snapshot_pins_.size();
+    }
+    // {referenced, pending, released} snapshot bytes.
+    static std::array<uint64_t, 3> SnapshotBytes(MasterService& service) {
+        return {service.snapshot_referenced_bytes_.load(),
+                service.snapshot_pending_bytes_.load(),
+                service.snapshot_released_bytes_.load()};
+    }
+    // The object's snapshot references; -1 if there is none.
+    static int64_t SnapshotRefs(MasterService& service,
+                                const std::string& key) {
+        std::shared_lock<std::shared_mutex> state_lock(
+            service.master_state_mutex_);
+        MasterService::MetadataAccessorRW accessor(
+            &service, MasterService::ObjectIdentity{TenantId::Default(), key},
+            MasterService::MetadataAccessorRW::AsIs{});
+        return accessor.IsPublished()
+                   ? static_cast<int64_t>(accessor.Get().snapshot_refs)
+                   : -1;
+    }
+    static void RestoreSnapshotTable(MasterService& service,
+                                     const SnapshotTableImage& image) {
+        service.RestoreSnapshotTable(image);
     }
 
     static auto& MasterStateMutex(MasterService& service) {
