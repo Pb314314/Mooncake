@@ -687,6 +687,58 @@ TEST_F(PromotionOnHitTest, StalePromotionReplicaCleanupErasesTask) {
     service->RemoveAll();
 }
 
+// PutStart shares the set of clients whose replicas it keeps across calls.
+// A client that goes OFFLINE after that set was built must not keep its
+// LOCAL_DISK replica blocking a new write of the key.
+TEST_F(PromotionOnHitTest, PutStartCleansUpReplicaOfClientGoneOffline) {
+    MasterServiceConfig config;
+    config.enable_offload = true;
+    config.default_kv_lease_ttl = 0;
+    auto service = std::make_unique<MasterService>(config);
+    constexpr size_t seg_size = 1024 * 1024 * 16;
+    auto holder = PrepareSegment(*service, "offline_holder",
+                                 kDefaultSegmentBase, seg_size);
+    auto writer = PrepareSegment(*service, "offline_writer",
+                                 kDefaultSegmentBase + seg_size, seg_size);
+    ASSERT_TRUE(InjectLocalDiskReplica(*service, holder.client_id, "k", 1024,
+                                       holder.segment_name));
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;
+    auto put_k = [&] {
+        return service->PutStart(writer.client_id, "k", TenantId::Default(),
+                                 1024, replicate);
+    };
+
+    // A SUSPECTED client still retains its replicas.
+    auto holder_record =
+        MasterServiceTestPeer(*service).FindClientRecord(holder.client_id);
+    ASSERT_TRUE(holder_record);
+    const auto now = ClientLivenessRecord::Clock::now();
+    ASSERT_EQ(holder_record->Evaluate(now, std::chrono::seconds::zero(),
+                                      std::chrono::seconds::zero()),
+              ClientLivenessTransition::BECAME_SUSPECTED);
+    auto blocked = put_k();
+    ASSERT_FALSE(blocked.has_value());
+    EXPECT_EQ(blocked.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
+    PutObject(*service, writer.client_id, "warm");
+
+    ASSERT_EQ(holder_record->Evaluate(now, std::chrono::seconds::zero(),
+                                      std::chrono::seconds::zero()),
+              ClientLivenessTransition::BECAME_OFFLINE);
+    auto put = put_k();
+    ASSERT_TRUE(put.has_value()) << toString(put.error());
+    ASSERT_TRUE(service
+                    ->PutEnd(writer.client_id, "k", TenantId::Default(),
+                             ReplicaType::MEMORY)
+                    .has_value());
+    auto replicas = service->GetReplicaListForAdmin("k", TenantId::Default());
+    ASSERT_TRUE(replicas.has_value());
+    ASSERT_EQ(replicas->replicas.size(), 1u);
+    EXPECT_TRUE(replicas->replicas[0].is_memory_replica());
+
+    service->RemoveAll();
+}
+
 // An unknown Client is rejected before promotion metadata is consulted.
 TEST_F(PromotionOnHitTest, NotifyUnknownKey) {
     MasterServiceConfig config;

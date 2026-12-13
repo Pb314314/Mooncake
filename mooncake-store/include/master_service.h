@@ -1171,6 +1171,12 @@ class MasterService {
     // Caller must hold client_mutex_.
     std::unordered_set<UUID, boost::hash<UUID>> GetRetainingClientIdsLocked()
         const;
+    // Same set, shared by callers until a client record is added or removed
+    // or a liveness state changes. Caller must hold client_mutex_.
+    std::shared_ptr<const std::unordered_set<UUID, boost::hash<UUID>>>
+    GetRetainingClientIdsSharedLocked() const;
+    // Caller must hold client_mutex_ exclusively.
+    void InvalidateRetainingClientIdsLocked();
     void UpdateClientHostId(const UUID& client_id, const std::string& host_id);
     std::string GetClientHostId(const UUID& client_id) const;
 
@@ -1921,6 +1927,12 @@ class MasterService {
 
     // Client related members
     mutable std::shared_mutex client_mutex_;
+    struct RetainingClientIds {
+        uint64_t serving_epoch;
+        std::unordered_set<UUID, boost::hash<UUID>> ids;
+    };
+    mutable std::mutex retaining_client_ids_mutex_;
+    mutable std::shared_ptr<const RetainingClientIds> retaining_client_ids_;
     std::unordered_map<UUID, std::shared_ptr<ClientLivenessRecord>,
                        boost::hash<UUID>>
         client_liveness_records_;

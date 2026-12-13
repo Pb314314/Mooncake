@@ -1063,6 +1063,7 @@ auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
                            ClientLivenessRecord::Clock::now()));
         const auto record = record_it->second;
         if (inserted) {
+            InvalidateRetainingClientIdsLocked();
             MasterMetricManager::instance().client_liveness_record_created();
         }
         const auto observation =
@@ -1087,6 +1088,7 @@ auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
             mount_result != ErrorCode::SEGMENT_ALREADY_EXISTS) {
             if (inserted) {
                 client_liveness_records_.erase(client_id);
+                InvalidateRetainingClientIdsLocked();
                 MasterMetricManager::instance()
                     .on_client_liveness_record_removed(
                         ClientLivenessState::ACTIVE);
@@ -1181,6 +1183,7 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
                                ClientLivenessRecord::Clock::now()));
         const auto record = record_it->second;
         if (record_inserted) {
+            InvalidateRetainingClientIdsLocked();
             MasterMetricManager::instance().client_liveness_record_created();
         }
         auto remount_guard = record->TryAcquireRetainingGuard();
@@ -1193,6 +1196,7 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
                 return;
             }
             client_liveness_records_.erase(client_id);
+            InvalidateRetainingClientIdsLocked();
             MasterMetricManager::instance().on_client_liveness_record_removed(
                 ClientLivenessState::ACTIVE);
         };
@@ -1553,6 +1557,25 @@ MasterService::GetRetainingClientIdsLocked() const {
         }
     }
     return clients;
+}
+
+std::shared_ptr<const std::unordered_set<UUID, boost::hash<UUID>>>
+MasterService::GetRetainingClientIdsSharedLocked() const {
+    // Leaving retention (OFFLINE) advances the serving epoch; reading it
+    // before the scan keeps a racing transition from being cached as seen.
+    std::lock_guard<std::mutex> lock(retaining_client_ids_mutex_);
+    const uint64_t epoch = ServingEpoch();
+    if (!retaining_client_ids_ ||
+        retaining_client_ids_->serving_epoch != epoch) {
+        retaining_client_ids_ = std::make_shared<const RetainingClientIds>(
+            RetainingClientIds{epoch, GetRetainingClientIdsLocked()});
+    }
+    return {retaining_client_ids_, &retaining_client_ids_->ids};
+}
+
+void MasterService::InvalidateRetainingClientIdsLocked() {
+    std::lock_guard<std::mutex> lock(retaining_client_ids_mutex_);
+    retaining_client_ids_.reset();
 }
 
 void MasterService::UpdateClientHostId(const UUID& client_id,
@@ -2753,6 +2776,7 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
         current->second == job.liveness) {
         const auto state = current->second->state();
         client_liveness_records_.erase(current);
+        InvalidateRetainingClientIdsLocked();
         MasterMetricManager::instance().on_client_liveness_record_removed(
             state);
     }
@@ -4218,6 +4242,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         invalid_replica_endpoints_ = prev_invalid_replica_endpoints;
         for (const auto& [client_id, record] : new_known_owner_records) {
             client_liveness_records_.erase(client_id);
+            InvalidateRetainingClientIdsLocked();
             MasterMetricManager::instance().on_client_liveness_record_removed(
                 record->state());
         }
@@ -4234,6 +4259,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         // record (state() for the removal metric) when a later durable
         // repair step fails the restore.
         client_liveness_records_.emplace(client_id, record);
+        InvalidateRetainingClientIdsLocked();
         MasterMetricManager::instance().client_liveness_record_created();
     }
 
@@ -5404,7 +5430,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         auto now = std::chrono::system_clock::now();
         std::shared_lock<std::shared_mutex> client_lock(client_mutex_);
         std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-        auto retaining_clients = GetRetainingClientIdsLocked();
+        auto retaining_clients = GetRetainingClientIdsSharedLocked();
         client_lock.unlock();
         // The accessor holds the key across the stale cleanup and the
         // create, so no other writer of the key lands in between.
@@ -5413,8 +5439,8 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         if (auto admitted = accessor.Grow(0); !admitted) {
             return tl::make_unexpected(admitted.error());
         }
-        if (auto cleaned = CleanupStaleBeforeWrite("PutStart(stale cleanup)",
-                                                   accessor, retaining_clients);
+        if (auto cleaned = CleanupStaleBeforeWrite(
+                "PutStart(stale cleanup)", accessor, *retaining_clients);
             !cleaned) {
             return tl::make_unexpected(cleaned.error());
         }
@@ -5980,7 +6006,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
             std::shared_lock<std::shared_mutex> client_lock(client_mutex_);
             std::shared_lock<std::shared_mutex> shared_lock(
                 master_state_mutex_);
-            auto retaining_clients = GetRetainingClientIdsLocked();
+            auto retaining_clients = GetRetainingClientIdsSharedLocked();
             client_lock.unlock();
             // The whole read-modify-write runs under the key's lock, held
             // whether or not the key holds an object, so a replacement is
@@ -6021,7 +6047,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
             }
             // --- Step 0: stale handle cleanup ---
             if (auto cleaned = CleanupStaleBeforeWrite(
-                    "UpsertStart(stale cleanup)", accessor, retaining_clients);
+                    "UpsertStart(stale cleanup)", accessor, *retaining_clients);
                 !cleaned) {
                 return tl::make_unexpected(cleaned.error());
             }
@@ -8236,6 +8262,7 @@ auto MasterService::MountLocalDiskSegment(const UUID& client_id,
                        ClientLivenessRecord::Clock::now()));
     const auto record = record_it->second;
     if (inserted) {
+        InvalidateRetainingClientIdsLocked();
         MasterMetricManager::instance().client_liveness_record_created();
     }
     ErrorCode err = ErrorCode::INTERNAL_ERROR;
@@ -8254,6 +8281,7 @@ auto MasterService::MountLocalDiskSegment(const UUID& client_id,
     if (err != ErrorCode::OK && err != ErrorCode::SEGMENT_ALREADY_EXISTS) {
         if (inserted) {
             client_liveness_records_.erase(client_id);
+            InvalidateRetainingClientIdsLocked();
             MasterMetricManager::instance().on_client_liveness_record_removed(
                 ClientLivenessState::ACTIVE);
         }
