@@ -290,9 +290,10 @@ minute. While it runs:
   it.
 - A re-commit of a doomed node that has state returns 0 (a touch), and the
   node still goes.
-- Matches skip doomed nodes once the scan has reached them. Until then a
-  match can return a node whose objects are gone: from the erase until the
-  scan reaches the node, which is at most the scan's part of the drain.
+- Matches skip a node once the scan has found it, or an ancestor, losing
+  KV, and a `state` node once the scan has found its state lost. Until then
+  a match can return a node whose objects are gone: from the erase until
+  the scan reaches the node, at most the scan's part of the drain.
 - An eviction round drains for at most 100 ms and then evicts as usual, so
   object eviction, and the puts that wait for it, are delayed by at most
   that a round.

@@ -305,6 +305,7 @@ void SnapshotTable::AttachState(const std::string& id,
     Node& node = nodes_.at(id);
     node.state_keys = std::move(state_keys);
     node.has_state = true;
+    node.state_lost = false;
     node.last_used = UseRank(/*read=*/false);
     node.lru_it = lru_.emplace_hint(lru_.end(), node.last_used, id);
 }
@@ -319,6 +320,7 @@ void SnapshotTable::DropStateOnly(const std::string& id, Node& node,
     node.state_keys.clear();
     effects->changed.push_back(id);
     node.has_state = false;
+    node.state_lost = false;
     lru_.erase(node.lru_it);
 }
 
@@ -489,6 +491,7 @@ bool SnapshotTable::ObjectsLostSome(
             node.doomed = true;
             lost_kv_.push_back(id);
         } else if (any_lost(node.tenant_id, node.state_keys)) {
+            node.state_lost = true;
             lost_state_.push_back(id);
         }
         spend(node);
@@ -533,10 +536,7 @@ bool SnapshotTable::ObjectsLostSome(
             const Node* node = Find(id);
             --budget;
             // Its state may have been dropped and attached again since.
-            if (node == nullptr ||
-                !any_lost(node->tenant_id, node->state_keys)) {
-                continue;
-            }
+            if (node == nullptr || !node->state_lost) continue;
             spend(*node);
             DropState(id, effects);
         } else {
@@ -849,8 +849,10 @@ uint64_t SnapshotTable::ResolveHint(const std::string& anchor,
     for (uint32_t steps = 0; !cur->empty() && steps <= kMaxHintWalk; ++steps) {
         const std::string* node_id = cur;
         const Node* node = kv_prefix ? Resolve(*cur, &node_id) : Find(*cur);
-        const bool usable = node != nullptr && (kv_prefix || node->has_state) &&
-                            !Doomed(*node) && Ready(*node, readable);
+        const bool usable =
+            node != nullptr &&
+            (kv_prefix || (node->has_state && !node->state_lost)) &&
+            !Doomed(*node) && Ready(*node, readable);
         if (steps == 0) *missed = !usable;
         if (node == nullptr) {
             auto tomb = tombstones_.find(*cur);
@@ -967,7 +969,8 @@ SnapshotMatchResponse SnapshotTable::Match(const SnapshotMatchRequest& request,
             const Node* node =
                 spec->resume == kResumeKvPrefix ? Resolve(id) : Find(id);
             return node != nullptr &&
-                   (spec->resume == kResumeKvPrefix || node->has_state) &&
+                   (spec->resume == kResumeKvPrefix ||
+                    (node->has_state && !node->state_lost)) &&
                    !Doomed(*node) && Ready(*node, readable);
         };
         // Hashes before `offset` were not sent: k > lo_k only.

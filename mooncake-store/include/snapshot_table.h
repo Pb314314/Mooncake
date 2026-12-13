@@ -185,6 +185,8 @@ class SnapshotTable {
         bool kv_prefix{false};
         // Freed by the ObjectsLostSome in progress, with its subtree.
         bool doomed{false};
+        // Its state is to be dropped by the ObjectsLostSome in progress.
+        bool state_lost{false};
         uint64_t last_used{0};  // `state`: LRU clock (rank) of the state
         // Clock of the last use of this node or of a descendant freed since:
         // a kv_prefix node's LRU clock. Raised under the shared lock (see
@@ -275,7 +277,8 @@ class SnapshotTable {
     bool ObjectsLostSome(const std::unordered_set<std::string>& scoped_keys,
                          size_t budget, Effects* effects);
     // `id` or an ancestor is a node the ObjectsLostSome in progress has
-    // found losing KV: it goes with that node's subtree. Matches skip it.
+    // found losing KV: it goes with that node's subtree. Matches skip it,
+    // and the states it has found lost.
     bool Doomed(const std::string& id) const;
     // Frees every node of namespace `ns` that `tenant` committed, with its
     // subtree; returns how many nodes went.

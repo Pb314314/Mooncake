@@ -481,14 +481,15 @@ TEST_F(MasterServiceSnapshotTest, LostObjectDrainSpansHolds) {
     }
     std::vector<std::string> lost_keys = {"K"};
     for (int i = 0; i < 100; ++i) lost_keys.push_back("L" + std::to_string(i));
+    lost_keys.push_back("S");
     for (const auto& key : lost_keys) {
         ASSERT_TRUE(Put(*service, key, 4096, "lost"));
     }
-    // t/early (KV L0); st/H(1) -> st/H(3) (KV K) -> st/H(5) -> 60 nodes; a
-    // leaf with K, one with the other lost keys, and 30 roots that keep
+    // t/early (KV L0); st/H(1) (state S) -> st/H(3) (KV K) -> st/H(5) -> 60
+    // nodes; a leaf with K, one with the L keys, and 30 roots that keep
     // their objects.
     ASSERT_TRUE(Commit(*service, "t/early", "", {"L0"}));
-    ASSERT_TRUE(Commit(*service, "st/" + H(1), "", {"k1"}, {"s1"}, 32));
+    ASSERT_TRUE(Commit(*service, "st/" + H(1), "", {"k1"}, {"S"}, 32));
     ASSERT_TRUE(
         Commit(*service, "st/" + H(3), "st/" + H(1), {"K"}, {"s2"}, 64));
     ASSERT_TRUE(
@@ -500,7 +501,7 @@ TEST_F(MasterServiceSnapshotTest, LostObjectDrainSpansHolds) {
     ASSERT_TRUE(Commit(*service, "t/kleaf", "", {"K"}, {"s9"}));
     ASSERT_TRUE(Commit(
         *service, "t/lmany", "",
-        std::vector<std::string>(lost_keys.begin() + 2, lost_keys.end())));
+        std::vector<std::string>(lost_keys.begin() + 2, lost_keys.end() - 1)));
     for (int i = 0; i < 30; ++i) {
         ASSERT_TRUE(Commit(*service, "t/f" + std::to_string(i), "", shared));
     }
@@ -540,8 +541,9 @@ TEST_F(MasterServiceSnapshotTest, LostObjectDrainSpansHolds) {
     EXPECT_GT(holds, 2);
     EXPECT_TRUE(doomed("t/d59"));
     EXPECT_FALSE(doomed("st/" + H(1)));
-    // Matches skip doomed nodes.
-    EXPECT_EQ(service->SnapshotMatch(MatchRequest("m", 8, 129)).m_tokens, 32u);
+    // Matches skip doomed nodes, and st/H(1), whose state the drain found
+    // lost and drops last.
+    EXPECT_EQ(service->SnapshotMatch(MatchRequest("m", 8, 129)).m_tokens, 0u);
     // Nothing goes under a doomed node; elsewhere commits go on.
     EXPECT_EQ(rc(Commit(*service, "st/" + H(7), "st/" + H(5), {"k7"}, {}, 128)),
               ErrorCode::SNAPSHOT_PARENT_NOT_FOUND);
@@ -578,10 +580,8 @@ TEST_F(MasterServiceSnapshotTest, LostObjectDrainSpansHolds) {
     EXPECT_EQ(Peer::SnapshotRefs(*service, "K"), 1);  // voided
 
     // What one hold's drain leaves, plus the commits since.
-    std::map<std::string, bool> expected{{"st/" + H(1), true},
-                                         {"t/new", true},
-                                         {"t/x", true},
-                                         {"t/early", true}};
+    std::map<std::string, bool> expected{
+        {"t/new", true}, {"t/x", true}, {"t/early", true}};
     for (int i = 0; i < 30; ++i) expected["t/f" + std::to_string(i)] = true;
     EXPECT_EQ(Nodes(*service), expected);
     ExpectInvariant(*service);
