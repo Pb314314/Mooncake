@@ -1580,6 +1580,12 @@ class MasterService {
 
     // Eviction thread function
     void EvictionThreadFunc();
+    // A memory allocation failure that asks for eviction.
+    void NoteMemAllocFailure();
+    // After a round that started at `round_failures` (mem_alloc_failures_)
+    // answered allocation pressure: clears the signal unless a failure was
+    // counted since.
+    void ClearAnsweredAllocationPressure(uint64_t round_failures);
     void NofHeartbeatThreadFunc();
     bool TryUnmountNoFSegmentByHeartbeat(
         const MountedNoFSegmentSnapshot& snapshot,
@@ -1813,6 +1819,8 @@ class MasterService {
         false};  // Set to trigger memory eviction when allocation fails
     std::atomic<bool> need_nof_eviction_{
         false};  // Set to trigger NoF eviction when allocation fails
+    // Memory allocation failures that set need_mem_eviction_.
+    std::atomic<uint64_t> mem_alloc_failures_{0};
     const double eviction_ratio_;                     // in range [0.0, 1.0]
     const double eviction_high_watermark_ratio_;      // in range [0.0, 1.0]
     const double nof_eviction_ratio_;                 // in range [0.0, 1.0]

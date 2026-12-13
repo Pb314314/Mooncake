@@ -5009,7 +5009,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
             if (write_mode != ReplicaWriteMode::FLEXIBLE_DUAL_REPLICA) {
                 MasterMetricManager::instance().inc_put_start_alloc_failures();
                 if (has_enough_memory_segments) {
-                    need_mem_eviction_ = true;
+                    NoteMemAllocFailure();
                 }
                 return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
             }
@@ -5063,7 +5063,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
             if (config.replica_num > 0 &&
                 allocated_memory_replicas != config.replica_num &&
                 has_enough_memory_segments) {
-                need_mem_eviction_ = true;
+                NoteMemAllocFailure();
             }
             if (config.nof_replica_num > 0 &&
                 allocated_nof_replicas != config.nof_replica_num) {
@@ -9673,6 +9673,22 @@ auto MasterService::NotifyPromotionFailure(const UUID& client_id,
     return {};
 }
 
+void MasterService::NoteMemAllocFailure() {
+    // Counted before the flag is set: see ClearAnsweredAllocationPressure.
+    mem_alloc_failures_.fetch_add(1);
+    need_mem_eviction_ = true;
+}
+
+void MasterService::ClearAnsweredAllocationPressure(uint64_t round_failures) {
+    // A failure counted after the round started may be one it did not
+    // answer. Clear, then read the count (all seq_cst): such a failure is
+    // either seen here or sets the flag again after the clear.
+    need_mem_eviction_.store(false);
+    if (mem_alloc_failures_.load() != round_failures) {
+        need_mem_eviction_.store(true);
+    }
+}
+
 void MasterService::EvictionThreadFunc() {
     VLOG(1) << "action=eviction_thread_started";
 
@@ -9689,6 +9705,8 @@ void MasterService::EvictionThreadFunc() {
             continue;
         }
 
+        // A failure counted later is one this round may not answer.
+        const uint64_t round_failures = mem_alloc_failures_.load();
         // Ordinary objects go first, then the snapshot LRU.
         const bool allocation_pressure =
             need_mem_eviction_.load(std::memory_order_relaxed) &&
@@ -9731,7 +9749,7 @@ void MasterService::EvictionThreadFunc() {
             allocation_pressure) {
             // Snapshot eviction answered the allocation failure that object
             // eviction could not (all referenced): do not evict again.
-            need_mem_eviction_.store(false, std::memory_order_relaxed);
+            ClearAnsweredAllocationPressure(round_failures);
         }
 
         // The namespace policy's own round, such as a tenant over its OWN

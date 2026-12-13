@@ -1147,6 +1147,40 @@ TEST_F(MasterServiceSnapshotTest, PutFailureEvictsOneRoundNotTheTable) {
     EXPECT_GE(static_cast<int>(Nodes(*service).size()), committed - 3);
 }
 
+// A put that fails while a round runs may not be answered by it: snapshot
+// eviction answering the round's pressure keeps the signal for the next
+// round, and clears it once no failure is new.
+TEST_F(MasterServiceSnapshotTest, PutFailureDuringARoundKeepsTheSignal) {
+    auto service = MakeService();
+    // The rounds are driven here, as the eviction thread runs them.
+    MasterServiceTestPeer::EvictionRunning(*service).store(false);
+    MasterServiceTestPeer::EvictionThread(*service).join();
+    int committed = 0;
+    for (; committed < 32; ++committed) {
+        const std::string key = "k" + std::to_string(committed);
+        if (!Put(*service, key)) break;
+        ASSERT_TRUE(
+            Commit(*service, "t/n" + std::to_string(committed), "", {key}));
+    }
+    ASSERT_LT(committed, 32);
+    const auto& need = MasterServiceTestPeer::NeedMemEviction(*service);
+    ASSERT_TRUE(need.load());
+    auto round = [&](bool put_fails_during_round) {
+        const uint64_t round_failures =
+            MasterServiceTestPeer::MemAllocFailures(*service);
+        if (put_fails_during_round) {
+            EXPECT_FALSE(Put(*service, "late"));
+        }
+        EXPECT_GT(MasterServiceTestPeer::SnapshotLruEvict(*service, true, 0),
+                  0u);
+        MasterServiceTestPeer::ClearAnsweredAllocationPressure(*service,
+                                                               round_failures);
+        return need.load();
+    };
+    EXPECT_TRUE(round(true));
+    EXPECT_FALSE(round(false));
+}
+
 TEST_F(MasterServiceSnapshotTest, UnremovableReleasesAreNotEvictedAgain) {
     // Leased objects (or, after a promotion, replicas awaiting their
     // segment) stay after the snapshot releases them: usage does not drop

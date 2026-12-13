@@ -255,6 +255,15 @@ class MasterServiceTestPeer {
     static const auto& NeedMemEviction(const MasterService& service) {
         return service.need_mem_eviction_;
     }
+    static uint64_t MemAllocFailures(const MasterService& service) {
+        return service.mem_alloc_failures_.load();
+    }
+    // The eviction thread's step after snapshot eviction answered
+    // allocation pressure in a round that started at `round_failures`.
+    static void ClearAnsweredAllocationPressure(MasterService& service,
+                                                uint64_t round_failures) {
+        service.ClearAnsweredAllocationPressure(round_failures);
+    }
 
     static auto& NofSegmentManager(MasterService& service) {
         return service.nof_segment_manager_;
