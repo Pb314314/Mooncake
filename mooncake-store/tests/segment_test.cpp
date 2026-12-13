@@ -13,7 +13,9 @@
 #include <functional>
 #include <future>
 #include <mutex>
+#include <random>
 #include <semaphore>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -174,6 +176,34 @@ class SegmentTest : public ::testing::Test {
         for (const auto& segment : segments) {
             segment_manager.mounted_segments_[segment.id] = {
                 segment, SegmentStatus::OK, allocator, nullptr};
+        }
+    }
+
+    // The copy every allocation took before snapshots were shared.
+    AllocatorManager CopyAllocatorManager(SegmentManager& segment_manager) {
+        std::shared_lock<std::shared_mutex> lock(
+            segment_manager.segment_mutex_);
+        return segment_manager.allocator_manager_.Snapshot(
+            &segment_manager.client_by_name_);
+    }
+
+    void ExpectSameAllocators(const AllocatorManager& expected,
+                              const AllocatorManager& actual,
+                              const std::vector<std::string>& names) {
+        EXPECT_EQ(actual.getNames(), expected.getNames());
+        EXPECT_EQ(actual.getServingNames(), expected.getServingNames());
+        for (const auto& name : names) {
+            const auto* expected_allocators = expected.getAllocators(name);
+            const auto* actual_allocators = actual.getAllocators(name);
+            ASSERT_EQ(actual_allocators == nullptr,
+                      expected_allocators == nullptr)
+                << name;
+            if (expected_allocators != nullptr) {
+                EXPECT_EQ(*actual_allocators, *expected_allocators) << name;
+            }
+            EXPECT_EQ(actual.GetOwnerClientId(name),
+                      expected.GetOwnerClientId(name))
+                << name;
         }
     }
 
@@ -898,9 +928,10 @@ TEST_F(SegmentTest, DetachedAllocationDoesNotBlockLivenessTransition) {
     EXPECT_EQ(allocation.get(), nullptr);
 }
 
-// Allocation snapshots share one cached copy of the allocators. They must
-// still see every mount, unmount, owner and serving-state change exactly as
-// a fresh copy would.
+// Allocation snapshots share one cached copy of the allocators. Each step
+// below changes one thing, and after each one every snapshot taken so far
+// must read exactly like the fresh copy taken with it, so a missing cache
+// invalidation or serving epoch advance fails at the step that needs it.
 TEST_F(SegmentTest, AllocationSnapshotFollowsMountsAndServingState) {
     SegmentManager segment_manager(BufferAllocatorType::OFFSET);
     auto make_segment = [](const std::string& name, uintptr_t base) {
@@ -929,58 +960,286 @@ TEST_F(SegmentTest, AllocationSnapshotFollowsMountsAndServingState) {
         return names;
     };
     using Names = std::vector<std::string>;
-    {
-        auto segment_access = segment_manager.getSegmentAccess();
-        ASSERT_EQ(segment_access.MountSegment(a, client_a, client_liveness_),
-                  ErrorCode::OK);
-        ASSERT_EQ(segment_access.MountSegment(b, client_b, liveness_b),
-                  ErrorCode::OK);
-    }
+    // Each entry pairs a fresh copy with the snapshot taken at the same time.
+    std::vector<std::pair<AllocatorManager, AllocatorManager>> taken;
+    auto check = [&](const std::string& step) {
+        SCOPED_TRACE(step);
+        taken.emplace_back(CopyAllocatorManager(segment_manager), snapshot());
+        for (const auto& [copy, shared] : taken) {
+            ExpectSameAllocators(copy, shared, {a.name, b.name, c.name});
+        }
+    };
+    auto suspect = [](ClientLivenessRecord& record) {
+        ASSERT_EQ(record.Evaluate(ClientLivenessRecord::Clock::now(),
+                                  std::chrono::seconds::zero(),
+                                  std::chrono::hours(1)),
+                  ClientLivenessTransition::BECAME_SUSPECTED);
+    };
+    check("empty");
+
+    ASSERT_EQ(segment_manager.getSegmentAccess().MountSegment(a, client_a,
+                                                              client_liveness_),
+              ErrorCode::OK);
+    check("mount a");
+    ASSERT_EQ(segment_manager.getSegmentAccess().MountSegment(b, client_b,
+                                                              liveness_b),
+              ErrorCode::OK);
+    check("mount b");
     const AllocatorManager before = snapshot();
     EXPECT_EQ(serving(before), (Names{a.name, b.name}));
     EXPECT_EQ(before.GetOwnerClientId(b.name), client_b);
 
-    ASSERT_EQ(liveness_b->Evaluate(ClientLivenessRecord::Clock::now(),
-                                   std::chrono::seconds::zero(),
-                                   std::chrono::hours(1)),
-              ClientLivenessTransition::BECAME_SUSPECTED);
+    suspect(*liveness_b);
+    check("b suspected");
     EXPECT_EQ(serving(snapshot()), (Names{a.name}));
     EXPECT_EQ(serving(before), (Names{a.name}));
 
     ASSERT_EQ(liveness_b->Observe(ClientLivenessRecord::Clock::now()),
               ClientLivenessObservation::RECOVERED_ACTIVE);
+    check("b recovered");
     EXPECT_EQ(serving(snapshot()), (Names{a.name, b.name}));
 
-    {
-        auto segment_access = segment_manager.getSegmentAccess();
-        ASSERT_EQ(segment_access.SetSegmentStatusByName(
-                      a.name, SegmentStatus::DRAINING),
-                  ErrorCode::OK);
-    }
+    suspect(*liveness_b);
+    check("b suspected again");
+    liveness_b = std::make_shared<ClientLivenessRecord>(
+        ClientLivenessRecord::Clock::now());
+    segment_manager.getSegmentAccess().BindClientLiveness(client_b, liveness_b);
+    check("b bound to a new record");
+    EXPECT_EQ(serving(snapshot()), (Names{a.name, b.name}));
+
+    ASSERT_EQ(segment_manager.getSegmentAccess().SetSegmentStatusByName(
+                  a.name, SegmentStatus::DRAINING),
+              ErrorCode::OK);
+    check("a draining");
     EXPECT_EQ(serving(snapshot()), (Names{b.name}));
     EXPECT_EQ(snapshot().getAllocators(a.name), nullptr);
 
+    ASSERT_EQ(segment_manager.getSegmentAccess().SetSegmentStatusByName(
+                  a.name, SegmentStatus::OK),
+              ErrorCode::OK);
+    check("a ok again");
+    EXPECT_EQ(serving(snapshot()), (Names{a.name, b.name}));
+
+    ASSERT_EQ(segment_manager.getSegmentAccess().MountSegment(c, client_a,
+                                                              client_liveness_),
+              ErrorCode::OK);
+    check("mount c");
+
     size_t metrics_dec_capacity = 0;
-    {
-        auto segment_access = segment_manager.getSegmentAccess();
-        ASSERT_EQ(segment_access.MountSegment(c, client_a, client_liveness_),
-                  ErrorCode::OK);
-        ASSERT_EQ(
-            segment_access.PrepareUnmountSegment(b.id, metrics_dec_capacity),
-            ErrorCode::OK);
-    }
-    EXPECT_EQ(serving(snapshot()), (Names{c.name}));
+    ASSERT_EQ(segment_manager.getSegmentAccess().PrepareUnmountSegment(
+                  b.id, metrics_dec_capacity),
+              ErrorCode::OK);
+    check("prepare unmount b");
+    EXPECT_EQ(serving(snapshot()), (Names{a.name, c.name}));
     EXPECT_EQ(snapshot().GetOwnerClientId(b.name), client_b);
-    {
-        auto segment_access = segment_manager.getSegmentAccess();
-        ASSERT_EQ(segment_access.CommitUnmountSegment(b.id, client_b,
-                                                      metrics_dec_capacity),
-                  ErrorCode::OK);
-    }
+
+    ASSERT_EQ(segment_manager.getSegmentAccess().CommitUnmountSegment(
+                  b.id, client_b, metrics_dec_capacity),
+              ErrorCode::OK);
+    check("commit unmount b");
     EXPECT_EQ(snapshot().GetOwnerClientId(b.name), std::nullopt);
+
+    ASSERT_EQ(
+        segment_manager.getSegmentAccess().PrepareGracefulUnmountSegment(c.id),
+        ErrorCode::OK);
+    check("prepare graceful unmount c");
+    EXPECT_EQ(serving(snapshot()), (Names{a.name}));
+
     // A snapshot keeps the segments it was taken with.
     EXPECT_NE(before.getAllocators(b.name), nullptr);
     EXPECT_EQ(before.getAllocators(c.name), nullptr);
+}
+
+TEST_F(SegmentTest, AllocationSnapshotFollowsCxlMount) {
+    SegmentManager segment_manager(BufferAllocatorType::CACHELIB,
+                                   /*enable_cxl=*/true);
+    InstallSharedCxlAllocatorForTesting(
+        segment_manager,
+        std::make_shared<OffsetBufferAllocator>("cxl_pool", 0x200000000,
+                                                16 * 1024 * 1024, "cxl_pool"),
+        {});
+    auto snapshot = [&] {
+        auto allocator_access = segment_manager.getAllocatorAccess();
+        return allocator_access.SnapshotAllocatorManager();
+    };
+    EXPECT_TRUE(snapshot().getNames().empty());
+
+    Segment segment;
+    segment.id = generate_uuid();
+    segment.name = "cxl_snapshot_client";
+    segment.protocol = "cxl";
+    const UUID client_id = generate_uuid();
+    ASSERT_EQ(segment_manager.getSegmentAccess().MountSegment(
+                  segment, client_id, client_liveness_),
+              ErrorCode::OK);
+    ExpectSameAllocators(CopyAllocatorManager(segment_manager), snapshot(),
+                         {segment.name});
+    EXPECT_EQ(snapshot().getServingNames(),
+              std::vector<std::string>{segment.name});
+}
+
+// Shared snapshots must allocate exactly what a fresh copy per allocation,
+// the path every allocation took before snapshots were shared, allocates.
+// Two managers replay the same random mounts, unmounts, status and liveness
+// changes; each allocation runs on both with the same random draws.
+TEST_F(SegmentTest, SharedAllocationSnapshotAllocatesLikeACopy) {
+    constexpr size_t kSegmentSize = 16 * 1024 * 1024;
+    constexpr size_t kClients = 3;
+    RandomAllocationStrategy random_strategy;
+    FreeRatioFirstAllocationStrategy free_ratio_strategy;
+    for (uint32_t seed = 1; seed <= 30; ++seed) {
+        SCOPED_TRACE("seed " + std::to_string(seed));
+        std::mt19937 ops(seed);
+        SegmentManager shared_manager(BufferAllocatorType::OFFSET);
+        SegmentManager copy_manager(BufferAllocatorType::OFFSET);
+        std::vector<UUID> clients;
+        std::vector<std::shared_ptr<ClientLivenessRecord>> shared_records;
+        std::vector<std::shared_ptr<ClientLivenessRecord>> copy_records;
+        for (size_t i = 0; i < kClients; ++i) {
+            clients.push_back(generate_uuid());
+            shared_records.push_back(std::make_shared<ClientLivenessRecord>(
+                ClientLivenessRecord::Clock::now()));
+            copy_records.push_back(std::make_shared<ClientLivenessRecord>(
+                ClientLivenessRecord::Clock::now()));
+        }
+        struct Mounted {
+            Segment segment;
+            size_t owner;
+            bool prepared = false;
+            size_t shared_dec = 0;
+            size_t copy_dec = 0;
+        };
+        std::vector<Mounted> mounted;
+        std::vector<Replica> shared_replicas;
+        std::vector<Replica> copy_replicas;
+        uintptr_t next_base = 0x100000000;
+        for (int step = 0; step < 80; ++step) {
+            SCOPED_TRACE("step " + std::to_string(step));
+            const auto op = ops() % 8;
+            if (op == 0) {
+                Segment segment;
+                segment.id = generate_uuid();
+                segment.name = "differential_" + std::to_string(ops() % 4);
+                segment.base = next_base;
+                segment.size = kSegmentSize;
+                segment.te_endpoint = segment.name;
+                next_base += 0x100000000;
+                const size_t owner = ops() % kClients;
+                const auto mounted_shared =
+                    shared_manager.getSegmentAccess().MountSegment(
+                        segment, clients[owner], shared_records[owner]);
+                ASSERT_EQ(mounted_shared,
+                          copy_manager.getSegmentAccess().MountSegment(
+                              segment, clients[owner], copy_records[owner]));
+                if (mounted_shared == ErrorCode::OK) {
+                    mounted.push_back({segment, owner});
+                }
+            } else if (op == 1 && !mounted.empty()) {
+                const size_t index = ops() % mounted.size();
+                auto& target = mounted[index];
+                if (!target.prepared) {
+                    target.prepared = true;
+                    if (ops() % 2 == 0) {
+                        ASSERT_EQ(shared_manager.getSegmentAccess()
+                                      .PrepareUnmountSegment(target.segment.id,
+                                                             target.shared_dec),
+                                  ErrorCode::OK);
+                        ASSERT_EQ(copy_manager.getSegmentAccess()
+                                      .PrepareUnmountSegment(target.segment.id,
+                                                             target.copy_dec),
+                                  ErrorCode::OK);
+                    } else {
+                        ASSERT_EQ(shared_manager.getSegmentAccess()
+                                      .PrepareGracefulUnmountSegment(
+                                          target.segment.id),
+                                  ErrorCode::OK);
+                        ASSERT_EQ(copy_manager.getSegmentAccess()
+                                      .PrepareGracefulUnmountSegment(
+                                          target.segment.id),
+                                  ErrorCode::OK);
+                    }
+                } else {
+                    ASSERT_EQ(
+                        shared_manager.getSegmentAccess().CommitUnmountSegment(
+                            target.segment.id, clients[target.owner],
+                            target.shared_dec),
+                        ErrorCode::OK);
+                    ASSERT_EQ(
+                        copy_manager.getSegmentAccess().CommitUnmountSegment(
+                            target.segment.id, clients[target.owner],
+                            target.copy_dec),
+                        ErrorCode::OK);
+                    mounted.erase(mounted.begin() + index);
+                }
+            } else if (op == 2 && !mounted.empty()) {
+                const auto& name = mounted[ops() % mounted.size()].segment.name;
+                const auto status = ops() % 2 == 0 ? SegmentStatus::OK
+                                                   : SegmentStatus::DRAINING;
+                ASSERT_EQ(
+                    shared_manager.getSegmentAccess().SetSegmentStatusByName(
+                        name, status),
+                    copy_manager.getSegmentAccess().SetSegmentStatusByName(
+                        name, status));
+            } else if (op == 3) {
+                const size_t client = ops() % kClients;
+                if (ops() % 2 == 0) {
+                    const auto now = ClientLivenessRecord::Clock::now();
+                    ASSERT_EQ(shared_records[client]->Evaluate(
+                                  now, std::chrono::seconds::zero(),
+                                  std::chrono::hours(1)),
+                              copy_records[client]->Evaluate(
+                                  now, std::chrono::seconds::zero(),
+                                  std::chrono::hours(1)));
+                } else {
+                    const auto now = ClientLivenessRecord::Clock::now();
+                    ASSERT_EQ(shared_records[client]->Observe(now),
+                              copy_records[client]->Observe(now));
+                }
+            } else if (op == 4 && !shared_replicas.empty()) {
+                const size_t index = ops() % shared_replicas.size();
+                shared_replicas.erase(shared_replicas.begin() + index);
+                copy_replicas.erase(copy_replicas.begin() + index);
+            } else {
+                AllocationStrategy& strategy =
+                    ops() % 2 == 0
+                        ? static_cast<AllocationStrategy&>(random_strategy)
+                        : free_ratio_strategy;
+                const size_t replica_num = 1 + ops() % 2;
+                const size_t size = 4096 * (1 + ops() % 256);
+                const auto draws = ops();
+                threadLocalRandomEngine().seed(draws);
+                auto shared_result =
+                    strategy.Allocate(shared_manager.getAllocatorAccess()
+                                          .SnapshotAllocatorManager(),
+                                      size, replica_num);
+                threadLocalRandomEngine().seed(draws);
+                auto copy_result = strategy.Allocate(
+                    CopyAllocatorManager(copy_manager), size, replica_num);
+                ASSERT_EQ(shared_result.has_value(), copy_result.has_value());
+                if (!shared_result) {
+                    ASSERT_EQ(shared_result.error(), copy_result.error());
+                    continue;
+                }
+                ASSERT_EQ(shared_result->size(), copy_result->size());
+                for (size_t i = 0; i < shared_result->size(); ++i) {
+                    const auto shared_buffer = (*shared_result)[i]
+                                                   .get_descriptor()
+                                                   .get_memory_descriptor()
+                                                   .buffer_descriptor;
+                    const auto copy_buffer = (*copy_result)[i]
+                                                 .get_descriptor()
+                                                 .get_memory_descriptor()
+                                                 .buffer_descriptor;
+                    ASSERT_EQ(shared_buffer.transport_endpoint_,
+                              copy_buffer.transport_endpoint_);
+                    ASSERT_EQ(shared_buffer.buffer_address_,
+                              copy_buffer.buffer_address_);
+                    shared_replicas.push_back(std::move((*shared_result)[i]));
+                    copy_replicas.push_back(std::move((*copy_result)[i]));
+                }
+            }
+        }
+    }
 }
 
 TEST_F(SegmentTest, SharedNameIndexesSurviveReverseUnmountOrder) {

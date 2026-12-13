@@ -739,6 +739,43 @@ TEST_F(PromotionOnHitTest, PutStartCleansUpReplicaOfClientGoneOffline) {
     service->RemoveAll();
 }
 
+// A client registered after PutStart shared its set of retaining clients
+// must keep its LOCAL_DISK replica, not have it cleaned up as stale. Covers a
+// client that registers by mounting memory and one that mounts only a local
+// disk.
+TEST_F(PromotionOnHitTest, PutStartRetainsReplicaOfNewlyRegisteredClient) {
+    MasterServiceConfig config;
+    config.enable_offload = true;
+    config.default_kv_lease_ttl = 0;
+    auto service = std::make_unique<MasterService>(config);
+    constexpr size_t seg_size = 1024 * 1024 * 16;
+    auto writer = PrepareSegment(*service, "new_client_writer",
+                                 kDefaultSegmentBase, seg_size);
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;
+    auto expect_retained = [&](const UUID& holder, const std::string& key) {
+        ASSERT_TRUE(InjectLocalDiskReplica(*service, holder, key, 1024,
+                                           "new_client_disk"));
+        auto put = service->PutStart(writer.client_id, key, TenantId::Default(),
+                                     1024, replicate);
+        ASSERT_FALSE(put.has_value());
+        EXPECT_EQ(put.error(), ErrorCode::OBJECT_ALREADY_EXISTS);
+    };
+    PutObject(*service, writer.client_id, "warm");
+
+    const UUID memory_client = generate_uuid();
+    ASSERT_TRUE(service
+                    ->MountSegment(
+                        MakeSegment("new_client_memory",
+                                    kDefaultSegmentBase + seg_size, seg_size),
+                        memory_client)
+                    .has_value());
+    expect_retained(memory_client, "k_memory");
+
+    expect_retained(PrepareLocalDiskOnlyClient(*service), "k_disk");
+    service->RemoveAll();
+}
+
 // An unknown Client is rejected before promotion metadata is consulted.
 TEST_F(PromotionOnHitTest, NotifyUnknownKey) {
     MasterServiceConfig config;
