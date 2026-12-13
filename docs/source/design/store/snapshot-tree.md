@@ -258,8 +258,8 @@ One reader-writer lock guards the table of every namespace.
 | engine match (`touch=True`) | shared for the search, the lease (an atomic raised to now + `--default_kv_lease_ttl`) and the touch of a `kv_prefix` hit. `node` (default): a `kv_prefix` hit is shared only; a `state` hit takes the exclusive lock to move its one state. `chain`: a `kv_prefix` hit is shared only if no state is above it; moving the chain's states takes the exclusive lock. `deferred`: shared only (queued in the shared hold; exclusive only when the queue is full) |
 | commit, commit batch | objects referenced before and released after the lock; exclusive only to insert and touch; a batch lets the lock go every `--snapshot_evict_hold_us` |
 | eviction | exclusive in chunks of `--snapshot_evict_hold_us`, only for bytes the table holds (not objects only a commit in flight references); object releases after each chunk |
-| lost-object drain | exclusive in holds of `--snapshot_evict_hold_us`: an eviction round runs it for at most 100 ms before it evicts, and a commit hold runs one hold of it first (see Lost objects) |
-| register, clear, HA export and restore | exclusive (a clear or export finishes a drain in progress in its hold) |
+| lost-object drain | exclusive in holds of `--snapshot_evict_hold_us`: an eviction round runs it for at most 100 ms before it evicts, and a commit hold runs one hold of it first; a clear or export finishes it in one hold (see Lost objects) |
+| register, clear, HA export and restore | exclusive (a clear or export first finishes, in this one hold, a drain in progress and the losses noted since) |
 
 A `kv_prefix` touch only raises the node's rank. The leaf index is kept in
 the order of the ranks the leaves had when indexed, and the eviction thread
@@ -275,7 +275,10 @@ expired client), the master drops what depended on them, as one hold
 would: a node listing a lost object as KV goes with its subtree, one listing
 it as state loses its state. It does this in holds of
 `--snapshot_evict_hold_us`, so a drain of a large table does not stall the
-handler threads that puts and gets share with snapshot RPCs. A drain first
+handler threads that puts and gets share with snapshot RPCs. Clear and
+export are the exception: each finishes a drain in progress, and the losses
+noted since, in its one exclusive hold, so a clear during a large drain
+holds the lock for the rest of that drain. A drain first
 scans the nodes the table had when it started, each once, then frees the
 nodes it found ("doomed") with their subtrees. It ends after one step per
 node it started with, plus one per doomed node and per node found; inserts
@@ -292,10 +295,14 @@ runs:
   it.
 - A re-commit of a doomed node that has state returns 0 (a touch), and the
   node still goes.
-- Matches skip a node once the scan has found it, or an ancestor, losing
-  KV, and a `state` node once the scan has found its state lost. Until then
-  a match can return a node whose objects are gone: from the erase until
-  the scan reaches the node, at most the scan's part of the drain.
+- Matches, hint walks included, skip a node once the scan has found it, or
+  an ancestor, losing KV, and a `state` node once the scan has found its
+  state lost. Until then a match can return a node whose objects are gone.
+  A drain works on the losses noted before it started. A loss noted while
+  no drain runs is taken by the next eviction round (about every 10 ms) or
+  commit, so the window is at most that drain's scan. A loss noted during
+  a drain waits for that drain to end and then for the next drain's scan
+  to reach the node: up to about 75 s measured at 540k nodes.
 - An eviction round drains for at most 100 ms and then evicts as usual, so
   object eviction, and the puts that wait for it, are delayed by at most
   that a round.
