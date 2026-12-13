@@ -302,7 +302,9 @@ runs:
   no drain runs is taken by the next eviction round (about every 10 ms) or
   commit, so the window is at most that drain's scan. A loss noted during
   a drain waits for that drain to end and then for the next drain's scan
-  to reach the node: up to about 75 s measured at 540k nodes.
+  to reach the node: up to a whole drain plus the next scan, about 100 s
+  at 540k nodes (from the measured 59-84 s drain and 10-14 s scan; this
+  case itself was not measured).
 - An eviction round drains for at most 100 ms and then evicts as usual, so
   object eviction, and the puts that wait for it, are delayed by at most
   that a round.
