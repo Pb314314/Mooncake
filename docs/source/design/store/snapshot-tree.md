@@ -280,8 +280,10 @@ scans the nodes the table had when it started, each once, then frees the
 nodes it found ("doomed") with their subtrees. It ends after one step per
 node it started with, plus one per doomed node and per node found; inserts
 can add only nodes put under a doomed node before the scan reached it. At
-540k nodes (a GLM-shaped table losing 1/64 of its segments) it took about a
-minute. While it runs:
+540k nodes (a GLM-shaped table losing 1/64 of its segments, under load)
+the scan took 10-14 s and the drain 59-84 s, with no hold over 25 ms; in
+one hold it was 32-40 s, during which puts and gets stalled. While it
+runs:
 
 - Commits that name a lost key fail with `OBJECT_NOT_FOUND`, even if the
   key was put again, until it is done; a retry then succeeds.
