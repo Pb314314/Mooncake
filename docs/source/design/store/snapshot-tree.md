@@ -109,9 +109,9 @@ One code per commit:
 | Code | Meaning |
 |------|---------|
 | 0 | committed; an existing id with state is touched, a KV-only one gets `state_keys` as its state |
-| `SNAPSHOT_PARENT_NOT_FOUND` | parent unknown, another tenant's, or failed earlier in the batch |
+| `SNAPSHOT_PARENT_NOT_FOUND` | parent unknown, another tenant's, failed earlier in the batch, or being dropped for a lost object (see Lost objects) |
 | `SNAPSHOT_MODEL_NOT_REGISTERED` | the id's namespace is not registered |
-| `OBJECT_NOT_FOUND` | a key is missing or not readable |
+| `OBJECT_NOT_FOUND` | a key is missing or not readable, or lost and not drained yet (see Lost objects) |
 | `OBJECT_ALREADY_EXISTS` | the id belongs to another tenant |
 | `INVALID_PARAMS` | empty id, id equal to parent, state keys on `kv_prefix`, id over 4096 bytes or node over 10 MiB |
 
@@ -129,8 +129,9 @@ time the lock is taken. An object erased in between (unmounted segment,
 expired client) fails its commit with `OBJECT_NOT_FOUND`; one that has become
 unreadable but is not erased yet is dropped from the table once it is, as
 for any committed node. A commit that names a key lost earlier and put again
-before the master processed the loss instead references its objects under
-the lock, whichever objects its keys hold then.
+references its objects under the lock, whichever objects its keys hold then,
+if the master has drained the loss by then; until it has, the commit fails
+with `OBJECT_NOT_FOUND`.
 
 ```python
 snapshot_clear(namespace) -> int
@@ -216,9 +217,9 @@ codes are the store's (`INVALID_PARAMS` -600, `OBJECT_NOT_FOUND` -704,
 `OBJECT_ALREADY_EXISTS` -705).
 
 A hit's objects can still be lost after the match: an unmounted segment or an
-expired client is applied to the table at its next commit or eviction round,
-and can happen at any time after the reply. A failed load of a hit must be
-treated as a miss.
+expired client can happen at any time after the reply, and the table drops
+what depended on the objects over the drain that follows (see Lost objects).
+A failed load of a hit must be treated as a miss.
 
 ## HTTP: `POST /snapshot/match`
 
@@ -257,7 +258,8 @@ One reader-writer lock guards the table of every namespace.
 | engine match (`touch=True`) | shared for the search, the lease (an atomic raised to now + `--default_kv_lease_ttl`) and the touch of a `kv_prefix` hit. `node` (default): a `kv_prefix` hit is shared only; a `state` hit takes the exclusive lock to move its one state. `chain`: a `kv_prefix` hit is shared only if no state is above it; moving the chain's states takes the exclusive lock. `deferred`: shared only (queued in the shared hold; exclusive only when the queue is full) |
 | commit, commit batch | objects referenced before and released after the lock; exclusive only to insert and touch; a batch lets the lock go every `--snapshot_evict_hold_us` |
 | eviction | exclusive in chunks of `--snapshot_evict_hold_us`, only for bytes the table holds (not objects only a commit in flight references); object releases after each chunk |
-| register, clear, HA export and restore | exclusive |
+| lost-object drain | exclusive in holds of `--snapshot_evict_hold_us`: an eviction round runs it for at most 100 ms before it evicts, and a commit hold runs one hold of it first (see Lost objects) |
+| register, clear, HA export and restore | exclusive (a clear or export finishes a drain in progress in its hold) |
 
 A `kv_prefix` touch only raises the node's rank. The leaf index is kept in
 the order of the ranks the leaves had when indexed, and the eviction thread
@@ -266,13 +268,47 @@ re-sorts a leaf when it reaches one whose rank has moved since. Queued
 table or export. The lock prefers readers: routers matching in a tight
 loop can hold off commits and eviction.
 
+### Lost objects
+
+When objects that nodes reference are erased (an unmounted segment, an
+expired client), the master drops what depended on them, as one hold
+would: a node listing a lost object as KV goes with its subtree, one listing
+it as state loses its state. It does this in holds of
+`--snapshot_evict_hold_us`, so a drain of a large table does not stall the
+handler threads that puts and gets share with snapshot RPCs. A drain first
+scans the nodes the table had when it started, each once, then frees the
+nodes it found ("doomed") with their subtrees. It ends after one step per
+node it started with, plus one per doomed node and per node found; inserts
+can add only nodes put under a doomed node before the scan reached it. At
+540k nodes (a GLM-shaped table losing 1/64 of its segments) it took about a
+minute. While it runs:
+
+- Commits that name a lost key fail with `OBJECT_NOT_FOUND`, even if the
+  key was put again, until it is done; a retry then succeeds.
+- A commit under a doomed node fails with `SNAPSHOT_PARENT_NOT_FOUND` once
+  the scan has reached that node; a commit under it before that is freed with
+  it.
+- A re-commit of a doomed node that has state returns 0 (a touch), and the
+  node still goes.
+- Matches skip doomed nodes once the scan has reached them. Until then a
+  match can return a node whose objects are gone: from the erase until the
+  scan reaches the node, which is at most the scan's part of the drain.
+- An eviction round drains for at most 100 ms and then evicts as usual, so
+  object eviction, and the puts that wait for it, are delayed by at most
+  that a round.
+
+A load of a hit whose objects are gone fails. vLLM's `MooncakeStoreConnector`
+reports the failed keys as a load error: with
+`kv_load_failure_policy="recompute"` the request recomputes those blocks,
+with the default `"fail"` it fails.
+
 ## Master flags
 
 | Flag | Default | Meaning |
 |------|---------|---------|
 | `--snapshot_pending_timeout_ms` | 10000 | how long an uncommitted object under a registered key prefix is kept from eviction |
 | `--snapshot_tombstone_cap` | 1000000 | freed ids kept for hint walks, oldest dropped first; 0 disables. Each holds its id twice plus its parent id; the first registration reserves this many hash buckets |
-| `--snapshot_evict_hold_us` | 500 | snapshot eviction and batch commits release the lock after about this long |
+| `--snapshot_evict_hold_us` | 500 | snapshot eviction, lost-object drains and batch commits release the lock after about this long |
 | `--default_kv_lease_ttl` | 10000 (ms) | the store's read lease, also the lease of a `touch=True` hit |
 | `--snapshot_state_touch` | `node` | how a use refreshes the states on its chain: `node` (the used node only), `chain` (every state on the chain) or `deferred` (the same order as `chain`, engine matches off the exclusive lock); see Recency |
 | `--snapshot_rank_mode` | `read_deadline` | what a use ranks the nodes it touches at: `read_deadline` (a commit at its time; an engine match, or a re-commit of a node with state for that node alone, at its time + `--default_kv_lease_ttl`) or `clock` (the latest use goes last); see Rank |

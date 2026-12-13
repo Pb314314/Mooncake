@@ -376,6 +376,29 @@ class MasterServiceTestPeer {
         }
         return effects.released;
     }
+    // One hold of the lost-object drain, as an eviction round runs it:
+    // whether some is left.
+    static bool DrainLostSnapshotObjects(MasterService& service) {
+        std::unique_lock<std::shared_mutex> lock(service.snapshot_mutex_);
+        return service.DrainLostSnapshotObjectsLocked();
+    }
+    // Whether `id` is in the table, and whether the drain in progress frees
+    // it.
+    static std::pair<bool, bool> SnapshotNodeDoomed(MasterService& service,
+                                                    const std::string& id) {
+        std::shared_lock<std::shared_mutex> lock(service.snapshot_mutex_);
+        return {service.snapshot_table_.Find(id) != nullptr,
+                service.snapshot_table_.Doomed(id)};
+    }
+    // Lost keys a drain is in progress on, and drained keys not freed yet.
+    static std::pair<size_t, size_t> SnapshotDrainKeys(MasterService& service) {
+        std::unique_lock<std::shared_mutex> lock(service.snapshot_mutex_);
+        size_t drained = 0;
+        for (const auto& keys : service.snapshot_drained_) {
+            drained += keys.size();
+        }
+        return {service.snapshot_draining_.size(), drained};
+    }
     // Caller holds SnapshotMutex.
     static void BeginSnapshotReleases(
         MasterService& service,

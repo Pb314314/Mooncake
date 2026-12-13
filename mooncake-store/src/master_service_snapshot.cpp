@@ -21,9 +21,9 @@ DEFINE_uint64(snapshot_tombstone_cap, 1000000,
               "its parent id, and the first registration reserves this "
               "many hash buckets.");
 DEFINE_uint64(snapshot_evict_hold_us, 500,
-              "Snapshot LRU eviction and batch commits release the snapshot "
-              "lock after about this long (at least one node), so matches "
-              "wait at most that.");
+              "Snapshot LRU eviction, lost-object drains and batch commits "
+              "release the snapshot lock after about this long (at least one "
+              "node), so matches wait at most that.");
 DEFINE_string(snapshot_state_touch, "node",
               "How a use (engine match, commit) refreshes the states on the "
               "used node's chain: chain (every state on the chain, the node "
@@ -53,7 +53,11 @@ namespace mooncake {
 namespace {
 
 constexpr auto kSnapshotEvictYield = std::chrono::microseconds(50);
-constexpr size_t kSnapshotFreeStep = 64;  // FreeSome budget per time check
+// FreeSome and ObjectsLostSome budget per time check.
+constexpr size_t kSnapshotFreeStep = 64;
+// An eviction round drains lost objects for at most this long, so object
+// eviction and the rest of the round still run during a long drain.
+constexpr auto kSnapshotDrainSlice = std::chrono::milliseconds(100);
 // TouchDeferred queue slots, one per state touched. Applying a full queue
 // takes about half the default --snapshot_evict_hold_us; a match that finds
 // it full touches under the exclusive lock.
@@ -139,7 +143,9 @@ bool MasterService::AcquireSnapshotRefsLocked(
             // A re-put of a key whose loss is not drained yet: the table
             // tracks losses by key, so refuse rather than mix instances.
             std::lock_guard<std::mutex> lost_lock(snapshot_lost_mutex_);
-            if (snapshot_lost_.count(tenant_id.MakeScopedKey(keys[taken]))) {
+            const std::string scoped = tenant_id.MakeScopedKey(keys[taken]);
+            if (snapshot_lost_.count(scoped) ||
+                snapshot_draining_.count(scoped)) {
                 break;
             }
         }
@@ -267,26 +273,60 @@ void MasterService::BeginSnapshotReleasesLocked(
     std::lock_guard<std::mutex> lost_lock(snapshot_lost_mutex_);
     for (const auto& [tenant_id, key] : released) {
         std::string scoped = tenant_id.MakeScopedKey(key);
-        // Erased since this hold's drain: the key may hold a new object.
-        if (snapshot_lost_.count(scoped) > 0) {
+        // Erased since this hold's drain, or its drain is not done: the key
+        // may hold a new object.
+        if (snapshot_lost_.count(scoped) > 0 ||
+            snapshot_draining_.count(scoped) > 0) {
             snapshot_release_void_.insert(scoped);
         }
         snapshot_releasing_.insert(std::move(scoped));
     }
 }
 
-void MasterService::DrainLostSnapshotObjectsLocked() {
-    std::unordered_set<std::string> lost;
+bool MasterService::DrainLostSnapshotObjectsLocked(bool all) {
+    for (size_t n = 0; n < kSnapshotFreeStep && !snapshot_drained_.empty();
+         ++n) {
+        auto& drained = snapshot_drained_.back();
+        if (drained.empty()) {
+            snapshot_drained_.pop_back();
+        } else {
+            drained.erase(drained.begin());
+        }
+    }
+    const auto start = std::chrono::steady_clock::now();
+    if (snapshot_draining_.empty()) {
+        std::lock_guard<std::mutex> lock(snapshot_lost_mutex_);
+        snapshot_draining_.swap(snapshot_lost_);
+        if (snapshot_draining_.empty()) return false;
+        snapshot_drain_start_ = start;
+    }
+    ++snapshot_drain_holds_;
+    const auto hold = std::chrono::microseconds(FLAGS_snapshot_evict_hold_us);
+    bool more;
+    do {
+        SnapshotTable::Effects effects;
+        more = snapshot_table_.ObjectsLostSome(
+            snapshot_draining_, all ? SIZE_MAX : kSnapshotFreeStep, &effects);
+        ApplySnapshotEffectsLocked(effects, snapshot_draining_);
+        snapshot_drain_changed_ += effects.changed.size();
+    } while (more && (all || std::chrono::steady_clock::now() - start < hold));
+    if (more) return true;
+    LOG(WARNING) << "[SNAPSHOT] referenced objects lost="
+                 << snapshot_draining_.size()
+                 << " nodes_changed=" << snapshot_drain_changed_
+                 << " holds=" << snapshot_drain_holds_ << " ms="
+                 << std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() -
+                        snapshot_drain_start_)
+                        .count();
+    snapshot_drain_changed_ = snapshot_drain_holds_ = 0;
     {
         std::lock_guard<std::mutex> lock(snapshot_lost_mutex_);
-        lost.swap(snapshot_lost_);
+        snapshot_drained_.push_back(std::move(snapshot_draining_));
+        snapshot_draining_.clear();
     }
-    if (lost.empty()) return;
-    SnapshotTable::Effects effects;
-    snapshot_table_.ObjectsLost(lost, &effects);
-    ApplySnapshotEffectsLocked(effects, lost);
-    LOG(WARNING) << "[SNAPSHOT] referenced objects lost=" << lost.size()
-                 << " nodes_changed=" << effects.changed.size();
+    // All: also the losses noted while this drain was in progress.
+    return all && DrainLostSnapshotObjectsLocked(true);
 }
 
 bool MasterService::SnapshotObjectReadable(const TenantId& tenant_id,
@@ -349,7 +389,8 @@ void MasterService::PinSnapshotObjects(const TenantId& tenant_id,
             // Registered under the key lock, so an erase marks the pin
             // exactly when it erases the pinned object.
             std::lock_guard<std::mutex> lost_lock(snapshot_lost_mutex_);
-            if (snapshot_lost_.count(scoped)) {
+            if (snapshot_lost_.count(scoped) ||
+                snapshot_draining_.count(scoped)) {
                 pin.lost_pending = true;
                 break;
             }
@@ -396,8 +437,9 @@ bool MasterService::TakeSnapshotPinsLocked(const TenantId& tenant,
                                            SnapshotCommitPin& pin,
                                            bool with_keys) {
     if (!pin.state_ok || (with_keys && !pin.keys_ok)) {
-        // This hold drained the loss: reference the lists under the lock.
-        // The pins, not taken, are dropped after it.
+        // A loss drained by now: reference the lists under the lock (a key
+        // still draining is refused). The pins, not taken, are dropped
+        // after it.
         if (!pin.lost_pending) return false;
         if (with_keys &&
             !AcquireSnapshotRefsLocked(tenant, request.keys, true)) {
@@ -483,7 +525,10 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommitLocked(
         const std::string* parent_id = nullptr;
         const auto* parent =
             snapshot_table_.Resolve(request.parent, &parent_id);
-        if (parent == nullptr || parent->tenant_id != tenant) {
+        // A doomed parent is as good as gone: nothing goes under it, so a
+        // drain in progress frees no more than it found.
+        if (parent == nullptr || parent->tenant_id != tenant ||
+            snapshot_table_.Doomed(*parent_id)) {
             return tl::make_unexpected(ErrorCode::SNAPSHOT_PARENT_NOT_FOUND);
         }
         request.parent = *parent_id;
@@ -603,7 +648,7 @@ tl::expected<uint64_t, ErrorCode> MasterService::SnapshotClear(
     }
     const TenantId& tenant = ResolveRequestTenantId(tenant_id);
     std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
-    DrainLostSnapshotObjectsLocked();
+    DrainLostSnapshotObjectsLocked(/*all=*/true);
     SnapshotTable::Effects effects;
     const size_t cleared = snapshot_table_.Clear(ns, tenant, &effects);
     ApplySnapshotEffectsLocked(effects);
@@ -667,7 +712,7 @@ SnapshotMatchResponse MasterService::SnapshotMatch(
 
 SnapshotTableImage MasterService::ExportSnapshotTable() {
     std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
-    DrainLostSnapshotObjectsLocked();
+    DrainLostSnapshotObjectsLocked(/*all=*/true);
     return snapshot_table_.Export();
 }
 
@@ -680,7 +725,9 @@ void MasterService::RestoreSnapshotTable(const SnapshotTableImage& image) {
     {
         std::lock_guard<std::mutex> lost_lock(snapshot_lost_mutex_);
         snapshot_lost_.clear();
+        snapshot_draining_.clear();
     }
+    snapshot_drain_changed_ = snapshot_drain_holds_ = 0;
     // Validate and pin each node's objects in one step per key lock, so a
     // concurrent eviction pass cannot take a validated object.
     SnapshotTable::Effects effects;
@@ -795,11 +842,21 @@ uint64_t MasterService::SnapshotLruEvict(bool allocation_pressure,
     bool lost_pending;
     {
         std::lock_guard<std::mutex> lost_lock(snapshot_lost_mutex_);
-        lost_pending = !snapshot_lost_.empty();
+        lost_pending = !snapshot_lost_.empty() || !snapshot_draining_.empty();
     }
-    if (lost_pending && wanted <= 0) {
-        std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
-        DrainLostSnapshotObjectsLocked();
+    // In holds of about --snapshot_evict_hold_us, as eviction below, for
+    // at most kSnapshotDrainSlice: later rounds go on with it.
+    const auto drain_until =
+        std::chrono::steady_clock::now() + kSnapshotDrainSlice;
+    while (lost_pending) {
+        {
+            std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
+            lost_pending = DrainLostSnapshotObjectsLocked();
+        }
+        if (!lost_pending || std::chrono::steady_clock::now() >= drain_until) {
+            break;
+        }
+        std::this_thread::sleep_for(kSnapshotEvictYield);
     }
     const auto hold = std::chrono::microseconds(FLAGS_snapshot_evict_hold_us);
     double freed = 0;
@@ -814,7 +871,6 @@ uint64_t MasterService::SnapshotLruEvict(bool allocation_pressure,
         {
             std::unique_lock<std::shared_mutex> lock(snapshot_mutex_);
             const auto start = std::chrono::steady_clock::now();
-            DrainLostSnapshotObjectsLocked();
             const int64_t now_ms = SteadyMs();
             // Victims, and the nodes their eviction frees, a step at a time
             // until the hold budget is spent (at least one step).

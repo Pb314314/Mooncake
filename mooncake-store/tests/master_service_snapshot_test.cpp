@@ -459,6 +459,203 @@ TEST_F(MasterServiceSnapshotTest, EvictionReleaseSkipsKeyLostInItsChunk) {
     ExpectInvariant(*service);
 }
 
+// With --snapshot_evict_hold_us 0 a drain hold is one step, so the drain of
+// lost objects spans many holds; commits, matches and eviction run between
+// them.
+TEST_F(MasterServiceSnapshotTest, LostObjectDrainSpansHolds) {
+    using Peer = MasterServiceTestPeer;
+    FLAGS_snapshot_evict_hold_us = 0;
+    auto service = MakeService();
+    Peer::EvictionRunning(*service).store(false);  // the test drains
+    Peer::EvictionThread(*service).join();
+    ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 32, "state")));
+    auto lost = PrepareSimpleSegment(
+        *service, "lost", kDefaultSegmentBase + 64 * kBlock, 16 * kBlock);
+    // 20 shared keys: a node listing them is 21 of a step's 64 units.
+    std::vector<std::string> shared;
+    for (int i = 0; i < 20; ++i) shared.push_back("f" + std::to_string(i));
+    std::vector<std::string> kept = shared;
+    kept.insert(kept.end(), {"k1", "s1", "s2", "k3", "s3", "s9", "k7"});
+    for (const auto& key : kept) {
+        ASSERT_TRUE(Put(*service, key, 4096, "snap"));
+    }
+    std::vector<std::string> lost_keys = {"K"};
+    for (int i = 0; i < 100; ++i) lost_keys.push_back("L" + std::to_string(i));
+    for (const auto& key : lost_keys) {
+        ASSERT_TRUE(Put(*service, key, 4096, "lost"));
+    }
+    // t/early (KV L0); st/H(1) -> st/H(3) (KV K) -> st/H(5) -> 60 nodes; a
+    // leaf with K, one with the other lost keys, and 30 roots that keep
+    // their objects.
+    ASSERT_TRUE(Commit(*service, "t/early", "", {"L0"}));
+    ASSERT_TRUE(Commit(*service, "st/" + H(1), "", {"k1"}, {"s1"}, 32));
+    ASSERT_TRUE(
+        Commit(*service, "st/" + H(3), "st/" + H(1), {"K"}, {"s2"}, 64));
+    ASSERT_TRUE(
+        Commit(*service, "st/" + H(5), "st/" + H(3), {"k3"}, {"s3"}, 96));
+    for (int i = 0; i < 60; ++i) {
+        ASSERT_TRUE(
+            Commit(*service, "t/d" + std::to_string(i), "st/" + H(5), shared));
+    }
+    ASSERT_TRUE(Commit(*service, "t/kleaf", "", {"K"}, {"s9"}));
+    ASSERT_TRUE(Commit(
+        *service, "t/lmany", "",
+        std::vector<std::string>(lost_keys.begin() + 2, lost_keys.end())));
+    for (int i = 0; i < 30; ++i) {
+        ASSERT_TRUE(Commit(*service, "t/f" + std::to_string(i), "", shared));
+    }
+    EXPECT_EQ(service->SnapshotMatch(MatchRequest("m", 8, 129)).m_tokens, 96u);
+    ASSERT_TRUE(service->UnmountSegment(lost.segment_id, lost.client_id));
+    Erase(*service, lost_keys);
+    auto doomed = [&](const std::string& id) {
+        return Peer::SnapshotNodeDoomed(*service, id).second;
+    };
+    auto rc = [](const tl::expected<void, ErrorCode>& result) {
+        return result ? ErrorCode::OK : result.error();
+    };
+
+    // The first hold takes the losses; the scan frees nothing.
+    ASSERT_TRUE(Peer::DrainLostSnapshotObjects(*service));
+    EXPECT_EQ(Peer::SnapshotDrainKeys(*service).first, lost_keys.size());
+    // An eviction chunk frees t/kleaf; its release of K runs only after the
+    // drain, when K holds a new object that a commit references.
+    std::vector<std::pair<TenantId, std::string>> released;
+    {
+        std::unique_lock lock(Peer::SnapshotMutex(*service));
+        released = Peer::EvictSnapshotNode(*service, "t/kleaf");
+        Peer::BeginSnapshotReleases(*service, released);
+    }
+    // K put again: commits refuse it while its loss drains.
+    ASSERT_TRUE(Put(*service, "K", 4096, "snap"));
+    EXPECT_EQ(rc(Commit(*service, "t/x", "", {"K"})),
+              ErrorCode::OBJECT_NOT_FOUND);
+    EXPECT_EQ(Peer::SnapshotRefs(*service, "K"), 0);
+
+    // The scan reaches st/H(3) after several holds; from then on its
+    // subtree is doomed and the drain frees it, a step per hold.
+    int holds = 1;
+    for (; !doomed("st/" + H(5)); ++holds) {
+        ASSERT_TRUE(Peer::DrainLostSnapshotObjects(*service));
+    }
+    EXPECT_GT(holds, 2);
+    EXPECT_TRUE(doomed("t/d59"));
+    EXPECT_FALSE(doomed("st/" + H(1)));
+    // Matches skip doomed nodes.
+    EXPECT_EQ(service->SnapshotMatch(MatchRequest("m", 8, 129)).m_tokens, 32u);
+    // Nothing goes under a doomed node; elsewhere commits go on.
+    EXPECT_EQ(rc(Commit(*service, "st/" + H(7), "st/" + H(5), {"k7"}, {}, 128)),
+              ErrorCode::SNAPSHOT_PARENT_NOT_FOUND);
+    EXPECT_EQ(rc(Commit(*service, "t/d60", "t/d0", {"k7"})),
+              ErrorCode::SNAPSHOT_PARENT_NOT_FOUND);
+    ASSERT_TRUE(Commit(*service, "t/new", "t/f0", {"k7"}));
+    EXPECT_EQ(rc(Commit(*service, "t/x", "", {"K"})),
+              ErrorCode::OBJECT_NOT_FOUND);
+    // t/early, the last node scanned, is freed last: evicted before that
+    // and committed again with objects of its own, it stays.
+    while (!doomed("t/early")) {
+        ASSERT_TRUE(Peer::DrainLostSnapshotObjects(*service));
+    }
+    {
+        // Its one object, L0, is gone: nothing to release.
+        std::unique_lock lock(Peer::SnapshotMutex(*service));
+        Peer::EvictSnapshotNode(*service, "t/early");
+    }
+    ASSERT_TRUE(Commit(*service, "t/early", "", {"k7"}));
+    ASSERT_GT(Peer::SnapshotDrainKeys(*service).first, 0u);  // still going
+
+    while (Peer::DrainLostSnapshotObjects(*service)) {
+    }
+    // The drained keys go 64 per drain call.
+    EXPECT_EQ(Peer::SnapshotDrainKeys(*service),
+              std::make_pair(size_t{0}, lost_keys.size()));
+    EXPECT_FALSE(Peer::DrainLostSnapshotObjects(*service));
+    EXPECT_EQ(Peer::SnapshotDrainKeys(*service).second, lost_keys.size() - 64);
+    EXPECT_FALSE(Peer::DrainLostSnapshotObjects(*service));
+    EXPECT_EQ(Peer::SnapshotDrainKeys(*service).second, 0u);
+    ASSERT_TRUE(Commit(*service, "t/x", "", {"K"}));
+    EXPECT_EQ(Peer::SnapshotRefs(*service, "K"), 1);
+    Peer::FinishSnapshotReleases(*service, released);
+    EXPECT_EQ(Peer::SnapshotRefs(*service, "K"), 1);  // voided
+
+    // What one hold's drain leaves, plus the commits since.
+    std::map<std::string, bool> expected{{"st/" + H(1), true},
+                                         {"t/new", true},
+                                         {"t/x", true},
+                                         {"t/early", true}};
+    for (int i = 0; i < 30; ++i) expected["t/f" + std::to_string(i)] = true;
+    EXPECT_EQ(Nodes(*service), expected);
+    ExpectInvariant(*service);
+}
+
+// An eviction round drains for at most 100 ms before it evicts: during a
+// long drain a put that needs eviction is answered by the next round.
+TEST_F(MasterServiceSnapshotTest, EvictionRoundsRunDuringALongDrain) {
+    using Peer = MasterServiceTestPeer;
+    FLAGS_snapshot_evict_hold_us = 0;
+    auto service = MakeService();  // eviction_ratio 1/16: 1 MiB a round
+    Peer::EvictionRunning(*service).store(false);
+    Peer::EvictionThread(*service).join();
+    auto lost = PrepareSimpleSegment(
+        *service, "lost", kDefaultSegmentBase + 64 * kBlock, 16 * kBlock);
+    std::vector<std::string> shared;
+    for (int i = 0; i < 20; ++i) {
+        shared.push_back("f" + std::to_string(i));
+        ASSERT_TRUE(Put(*service, shared.back(), 4096, "snap"));
+    }
+    ASSERT_TRUE(Put(*service, "K", 4096, "lost"));
+    // The oldest nodes: a 1 MiB state each.
+    for (int i = 0; i < 2; ++i) {
+        const std::string key = "v" + std::to_string(i);
+        ASSERT_TRUE(Put(*service, key, kBlock, "snap"));
+        ASSERT_TRUE(Commit(*service, "t/" + key, "", {}, {key}));
+    }
+    // 20000 nodes: half under a root that loses K.
+    ASSERT_TRUE(Commit(*service, "t/r", "", {"K"}));
+    ASSERT_TRUE(Commit(*service, "t/s", "", {"f0"}));
+    for (int batch = 0; batch < 20; ++batch) {
+        std::vector<SnapshotCommitRequest> requests;
+        for (int i = batch * 1000; i < (batch + 1) * 1000; ++i) {
+            requests.push_back({.id = "t/n" + std::to_string(i),
+                                .parent = i % 2 ? "t/r" : "t/s",
+                                .keys = shared});
+        }
+        for (ErrorCode rc :
+             service->SnapshotCommitBatch(requests, TenantId::Default())) {
+            ASSERT_EQ(rc, ErrorCode::OK);
+        }
+    }
+    ASSERT_TRUE(service->UnmountSegment(lost.segment_id, lost.client_id));
+    Erase(*service, {"K"});
+    ASSERT_TRUE(Peer::DrainLostSnapshotObjects(*service));
+    // Full: a put needs eviction.
+    std::vector<std::string> filler;
+    while (Put(*service, "o" + std::to_string(filler.size()))) {
+        filler.push_back("o" + std::to_string(filler.size()));
+    }
+    ASSERT_FALSE(Put(*service, "late"));
+
+    Evict(*service);
+    EXPECT_GT(Peer::SnapshotDrainKeys(*service).first, 0u);  // drain goes on
+    EXPECT_FALSE(Peer::SnapshotNodeDoomed(*service, "t/v0").first);
+    EXPECT_TRUE(Put(*service, "late"));
+    for (const auto& key : filler) {
+        ASSERT_TRUE(service->Remove(key, TenantId::Default()).has_value());
+    }
+    // Later rounds (no pressure) finish the drain.
+    int rounds = 1;
+    for (; Peer::SnapshotDrainKeys(*service).first > 0; ++rounds) {
+        Peer::SnapshotLruEvict(*service, false, 0);
+    }
+    EXPECT_GT(rounds, 2);
+    const auto nodes = Nodes(*service);
+    EXPECT_EQ(nodes.count("t/r"), 0u);
+    EXPECT_EQ(nodes.count("t/s"), 1u);
+    for (int i = 0; i < 20000; ++i) {
+        ASSERT_EQ(nodes.count("t/n" + std::to_string(i)), i % 2 ? 0u : 1u) << i;
+    }
+    ExpectInvariant(*service);
+}
+
 // A commit pins its objects before it takes the snapshot lock and inserts
 // under it. Each test below runs one thing that can remove, evict or mark an
 // object between the two.
@@ -2148,6 +2345,74 @@ TEST(SnapshotTableTest, DeferredTouchKeepsTheChainTouchVictimOrder) {
     }
     EXPECT_GT(victims, 50000u);
     EXPECT_GT(fallbacks, 1000u);
+}
+
+// A drain scans the nodes it started with, each once, then frees what the
+// scan found: inserts between its steps (which outpace it here, and rehash
+// the table) extend it only by the nodes they put under a node it frees
+// before the scan reaches that node; after that MasterService refuses them.
+TEST(SnapshotTableTest, LostDrainEndsWithinItsStartBound) {
+    SnapshotTable table(0);
+    ASSERT_TRUE(table.Register(Spec("m", "st", 32, "state")));
+    auto id = [](size_t chain, size_t depth) {
+        return "st/c" + std::to_string(chain) + "_" + std::to_string(depth);
+    };
+    // 50 chains of 10; the third node of every fifth chain lists the lost
+    // key.
+    for (size_t c = 0; c < 50; ++c) {
+        for (size_t d = 0; d < 10; ++d) {
+            table.Insert({.id = id(c, d),
+                          .parent = d == 0 ? "" : id(c, d - 1),
+                          .keys = {d == 2 && c % 5 == 0 ? "lost" : "k"},
+                          .state_keys = {"s"}},
+                         TenantId::Default());
+        }
+    }
+    const std::unordered_set<std::string> lost{
+        TenantId::Default().MakeScopedKey("lost")};
+    const size_t start = table.Size();
+    // Each node scanned once; each doomed node (80, and those inserted
+    // under them) expanded and freed once; each of the 10 found once; the
+    // last step.
+    size_t bound = start + 2 * 80 + 10 + 1;
+    size_t steps = 1, inserted = 0;
+    SnapshotTable::Effects effects;
+    for (; table.ObjectsLostSome(lost, 1, &effects); ++steps) {
+        ASSERT_LE(steps, bound);
+        // Four commits a step under old nodes (as roots instead of under a
+        // doomed one), and an eviction.
+        for (int i = 0; i < 4; ++i) {
+            const size_t c = inserted % 50, d = inserted * 7 % 10;
+            std::string parent = id(c, d);
+            if (table.Find(parent) == nullptr || table.Doomed(parent)) {
+                parent.clear();
+            } else if (c % 5 == 0 && d >= 2) {
+                bound += 2;
+            }
+            table.Insert({.id = "st/n" + std::to_string(inserted++),
+                          .parent = parent,
+                          .keys = {"k"},
+                          .state_keys = {"s"}},
+                         TenantId::Default());
+        }
+        if (const std::string* victim = table.LruVictim(INT64_MAX)) {
+            table.EvictState(std::string(*victim), &effects);
+            while (table.FreeSome(64, &effects)) {
+            }
+        }
+    }
+    EXPECT_LE(steps, bound);
+    EXPECT_GT(table.Size(), 2 * start);  // rehashed meanwhile
+    for (size_t c = 0; c < 50; c += 5) {
+        for (size_t d = 2; d < 10; ++d) {
+            EXPECT_EQ(table.Find(id(c, d)), nullptr);
+        }
+    }
+    for (size_t i = 0; i < inserted; ++i) {
+        const std::string node = "st/n" + std::to_string(i);
+        const auto* n = table.Find(node);
+        EXPECT_TRUE(n == nullptr || !table.Doomed(node)) << node;
+    }
 }
 
 // Holders of the shared lock take their clocks and queue slots in either

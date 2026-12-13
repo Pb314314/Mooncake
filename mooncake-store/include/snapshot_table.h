@@ -183,6 +183,8 @@ class SnapshotTable {
         // State, while has_state.
         std::multimap<uint64_t, std::string>::iterator lru_it;
         bool kv_prefix{false};
+        // Freed by the ObjectsLostSome in progress, with its subtree.
+        bool doomed{false};
         uint64_t last_used{0};  // `state`: LRU clock (rank) of the state
         // Clock of the last use of this node or of a descendant freed since:
         // a kv_prefix node's LRU clock. Raised under the shared lock (see
@@ -196,6 +198,7 @@ class SnapshotTable {
         // match leased it for the load). Not persisted. Raised under the
         // shared lock (see Lease), read under the exclusive one.
         mutable std::atomic<int64_t> lease_until_ms{0};
+        size_t slot{0};  // in order_
     };
 
     // What a mutation did: object references to release, and the ids whose
@@ -262,6 +265,18 @@ class SnapshotTable {
     // listing one as KV is freed with its subtree, as state loses state.
     void ObjectsLost(const std::unordered_set<std::string>& scoped_keys,
                      Effects* effects);
+    // ObjectsLost a step at a time, a node scanned or freed costing 1 + its
+    // keys out of `budget`; returns whether some is left. Call with the same
+    // keys until it returns false. Other mutations may run between steps if
+    // they reference no lost key and insert under no Doomed node. A drain
+    // scans each node it started with once, then frees the nodes it found
+    // losing KV with their subtrees: inserts add work only by going under
+    // such a node before the scan reaches it.
+    bool ObjectsLostSome(const std::unordered_set<std::string>& scoped_keys,
+                         size_t budget, Effects* effects);
+    // `id` or an ancestor is a node the ObjectsLostSome in progress has
+    // found losing KV: it goes with that node's subtree. Matches skip it.
+    bool Doomed(const std::string& id) const;
     // Frees every node of namespace `ns` that `tenant` committed, with its
     // subtree; returns how many nodes went.
     size_t Clear(const std::string& ns, const TenantId& tenant,
@@ -316,6 +331,7 @@ class SnapshotTable {
     void InsertAt(const SnapshotCommitRequest& request, const TenantId& tenant,
                   uint64_t rank);
     bool Ready(const Node& node, const Readable& readable) const;
+    bool Doomed(const Node& node) const;
     // `*missed`: the anchor itself is not a resume point. `hashes` start at
     // block `offset`.
     uint64_t ResolveHint(const std::string& anchor,
@@ -332,6 +348,7 @@ class SnapshotTable {
     void FreeSubtree(const std::string& id, Effects* effects);
     void DropStateOnly(const std::string& id, Node& node, Effects* effects);
     void EraseNode(const std::string& id, Effects* effects);
+    void MoveSlot(size_t from, size_t to);
     void AddTombstone(const std::string& id, const std::string& parent);
     void EraseTombstone(const std::string& id);
 
@@ -350,6 +367,18 @@ class SnapshotTable {
         tombstones_;
     std::list<std::string> tombstone_fifo_;
     std::vector<std::string> to_free_;  // EvictState'd ids not yet freed
+    // Every node's entry, in no order; EraseNode keeps the first
+    // lost_unscanned_, the nodes the drain in progress has yet to scan, in
+    // front, so inserts and erases never make it scan a node twice.
+    std::vector<std::pair<const std::string, Node>*> order_;
+    // ObjectsLostSome: whether a drain is in progress, the nodes it found
+    // losing KV (doomed), then state, the next of them to free, and the
+    // subtree being freed (post-order stack) with its root's parent.
+    bool lost_active_{false};
+    size_t lost_unscanned_{0}, lost_next_{0};
+    std::vector<std::string> lost_kv_, lost_state_;
+    std::vector<std::pair<std::string, bool>> lost_stack_;
+    std::string lost_parent_;
     size_t tombstone_cap_;
     std::vector<SnapshotNamespaceSpec> registry_;
     uint64_t epoch_;

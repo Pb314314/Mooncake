@@ -1743,7 +1743,11 @@ class MasterService {
     void BeginSnapshotReleasesLocked(
         const std::vector<std::pair<TenantId, std::string>>& released);
     void PersistSnapshotNodesLocked(const std::vector<std::string>& ids);
-    void DrainLostSnapshotObjectsLocked();
+    // Drops what depends on the lost objects for about
+    // --snapshot_evict_hold_us (at least one step) or, if `all`, until
+    // done; returns whether some is left. Their keys stay lost (refused to
+    // commits) until it is done.
+    bool DrainLostSnapshotObjectsLocked(bool all = false);
     bool SnapshotObjectReadable(const TenantId& tenant_id,
                                 const std::string& key);
     void RestoreSnapshotTable(const SnapshotTableImage& image);
@@ -1791,6 +1795,15 @@ class MasterService {
     // lock.
     std::mutex snapshot_lost_mutex_;
     std::unordered_set<std::string> snapshot_lost_;
+    // The lost keys a drain in progress works on: changed under both
+    // snapshot_mutex_ and snapshot_lost_mutex_, read under either.
+    std::unordered_set<std::string> snapshot_draining_;
+    // Under snapshot_mutex_: the drain in progress so far.
+    size_t snapshot_drain_changed_{0}, snapshot_drain_holds_{0};
+    std::chrono::steady_clock::time_point snapshot_drain_start_;
+    // Under snapshot_mutex_: drained keys, freed a step per drain call
+    // (at once they took ~0.5 us a key).
+    std::vector<std::unordered_set<std::string>> snapshot_drained_;
     // Under snapshot_lost_mutex_: the objects commits in flight pinned, by
     // tenant-scoped key (see SnapshotCommitPin::lost).
     std::unordered_multimap<std::string, SnapshotCommitPin*> snapshot_pins_;

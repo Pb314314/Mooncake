@@ -272,7 +272,12 @@ void SnapshotTable::InsertAt(const SnapshotCommitRequest& request,
         }
         parent.children.insert(id);
     }
-    Node& node = nodes_[id];
+    auto [entry, inserted] = nodes_.try_emplace(id);
+    Node& node = entry->second;
+    if (inserted) {
+        node.slot = order_.size();
+        order_.push_back(&*entry);
+    }
     node.tenant_id = tenant;
     node.parent = request.parent;
     node.keys = request.keys;
@@ -345,7 +350,21 @@ void SnapshotTable::EraseNode(const std::string& id, Effects* effects) {
     AddTombstone(id, node.parent);
     if (node.restored) --restored_;
     effects->changed.push_back(id);
+    size_t hole = node.slot;
+    if (hole < lost_unscanned_) {
+        // The nodes left to scan stay first: the last of them fills the
+        // hole, and the last node fills theirs.
+        if (hole != --lost_unscanned_) MoveSlot(lost_unscanned_, hole);
+        hole = lost_unscanned_;
+    }
+    if (hole != order_.size() - 1) MoveSlot(order_.size() - 1, hole);
+    order_.pop_back();
     nodes_.erase(it);
+}
+
+void SnapshotTable::MoveSlot(size_t from, size_t to) {
+    order_[to] = order_[from];
+    order_[to]->second.slot = to;
 }
 
 void SnapshotTable::FreeCascade(std::string id, Effects* effects) {
@@ -439,6 +458,13 @@ void SnapshotTable::FreeSubtree(const std::string& root, Effects* effects) {
 
 void SnapshotTable::ObjectsLost(
     const std::unordered_set<std::string>& scoped_keys, Effects* effects) {
+    while (ObjectsLostSome(scoped_keys, SIZE_MAX, effects)) {
+    }
+}
+
+bool SnapshotTable::ObjectsLostSome(
+    const std::unordered_set<std::string>& scoped_keys, size_t budget,
+    Effects* effects) {
     ApplyDeferredTouches();
     auto any_lost = [&](const TenantId& tenant,
                         const std::vector<std::string>& keys) {
@@ -446,22 +472,96 @@ void SnapshotTable::ObjectsLost(
             return scoped_keys.count(tenant.MakeScopedKey(key)) > 0;
         });
     };
-    std::vector<std::string> lost_kv, lost_state;
-    for (const auto& [id, node] : nodes_) {
+    auto spend = [&](const Node& node) {
+        budget -=
+            std::min(budget, 1 + node.keys.size() + node.state_keys.size());
+    };
+    // A drain scans the nodes it starts with, from the back of order_;
+    // nodes committed since list no lost key. Nothing is freed until the
+    // scan is done.
+    if (!lost_active_) {
+        lost_active_ = true;
+        lost_unscanned_ = order_.size();
+    }
+    while (lost_unscanned_ > 0 && budget > 0) {
+        auto& [id, node] = *order_[--lost_unscanned_];
         if (any_lost(node.tenant_id, node.keys)) {
-            lost_kv.push_back(id);
+            node.doomed = true;
+            lost_kv_.push_back(id);
         } else if (any_lost(node.tenant_id, node.state_keys)) {
-            lost_state.push_back(id);
+            lost_state_.push_back(id);
+        }
+        spend(node);
+    }
+    while (budget > 0 && lost_unscanned_ == 0) {
+        if (!lost_stack_.empty()) {
+            // FreeSubtree, then FreeCascade of the root's parent. Its nodes
+            // are doomed as they are reached, so one freed meanwhile (by
+            // eviction) and committed again is left alone.
+            auto [id, expanded] = std::move(lost_stack_.back());
+            lost_stack_.pop_back();
+            auto it = nodes_.find(id);
+            if (it != nodes_.end() && it->second.doomed) {
+                Node& node = it->second;
+                // Children inserted since the expansion (the contract
+                // forbids it) would go first too.
+                if (!expanded || !node.children.empty()) {
+                    budget -= std::min(budget, 1 + node.children.size());
+                    lost_stack_.emplace_back(std::move(id), true);
+                    for (const auto& child : node.children) {
+                        nodes_.at(child).doomed = true;
+                        lost_stack_.emplace_back(child, false);
+                    }
+                    continue;
+                }
+                spend(node);
+                DropStateOnly(id, node, effects);
+                EraseNode(id, effects);
+            }
+            if (lost_stack_.empty()) FreeCascade(lost_parent_, effects);
+        } else if (lost_next_ < lost_kv_.size()) {
+            // Moved out, so the lists free as they go, not in one step.
+            std::string id = std::move(lost_kv_[lost_next_++]);
+            const Node* node = Find(id);
+            --budget;
+            if (node == nullptr) continue;  // in a subtree freed already
+            lost_parent_ = node->parent;
+            lost_stack_.emplace_back(std::move(id), false);
+        } else if (lost_next_ < lost_kv_.size() + lost_state_.size()) {
+            const std::string id =
+                std::move(lost_state_[lost_next_++ - lost_kv_.size()]);
+            const Node* node = Find(id);
+            --budget;
+            // Its state may have been dropped and attached again since.
+            if (node == nullptr ||
+                !any_lost(node->tenant_id, node->state_keys)) {
+                continue;
+            }
+            spend(*node);
+            DropState(id, effects);
+        } else {
+            lost_active_ = false;
+            lost_next_ = 0;
+            lost_kv_.clear();
+            lost_state_.clear();
+            lost_parent_.clear();
+            return false;
         }
     }
-    for (const auto& id : lost_kv) {
-        const Node* node = Find(id);
-        if (node == nullptr) continue;  // in a subtree freed already
-        const std::string parent = node->parent;
-        FreeSubtree(id, effects);
-        FreeCascade(parent, effects);
+    return true;
+}
+
+bool SnapshotTable::Doomed(const std::string& id) const {
+    const Node* node = Find(id);
+    return node != nullptr && Doomed(*node);
+}
+
+bool SnapshotTable::Doomed(const Node& node) const {
+    if (lost_kv_.empty()) return false;
+    for (const Node* n = &node; n != nullptr; n = Find(n->parent)) {
+        if (n->doomed) return true;
     }
-    for (const auto& id : lost_state) DropState(id, effects);
+    return false;
 }
 
 size_t SnapshotTable::Clear(const std::string& ns, const TenantId& tenant,
@@ -551,12 +651,19 @@ std::vector<std::string> SnapshotTable::Import(
     Effects* effects) {
     ApplyDeferredTouches();
     nodes_.clear();
+    order_.clear();
     lru_.clear();
     kv_leaves_.clear();
     aliases_.clear();
     tombstones_.clear();
     tombstone_fifo_.clear();
     to_free_.clear();
+    lost_active_ = false;
+    lost_unscanned_ = lost_next_ = 0;
+    lost_kv_.clear();
+    lost_state_.clear();
+    lost_stack_.clear();
+    lost_parent_.clear();
     registry_.clear();
     restored_ = 0;
     for (const auto& spec : image.registry) (void)Register(spec);
@@ -743,7 +850,7 @@ uint64_t SnapshotTable::ResolveHint(const std::string& anchor,
         const std::string* node_id = cur;
         const Node* node = kv_prefix ? Resolve(*cur, &node_id) : Find(*cur);
         const bool usable = node != nullptr && (kv_prefix || node->has_state) &&
-                            Ready(*node, readable);
+                            !Doomed(*node) && Ready(*node, readable);
         if (steps == 0) *missed = !usable;
         if (node == nullptr) {
             auto tomb = tombstones_.find(*cur);
@@ -861,7 +968,7 @@ SnapshotMatchResponse SnapshotTable::Match(const SnapshotMatchRequest& request,
                 spec->resume == kResumeKvPrefix ? Resolve(id) : Find(id);
             return node != nullptr &&
                    (spec->resume == kResumeKvPrefix || node->has_state) &&
-                   Ready(*node, readable);
+                   !Doomed(*node) && Ready(*node, readable);
         };
         // Hashes before `offset` were not sent: k > lo_k only.
         const uint64_t lo_k = std::max(best / g, offset / blocks_per_g);
