@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -28,6 +29,14 @@ enum class ClientLivenessObservation {
     // observation timestamp were left unchanged.
     OBSERVATION_WITHHELD,
 };
+
+// Advanced after every change that can flip whether a segment allocator is
+// serving, so a cached serving-segment list can be validated in O(1).
+inline std::atomic<uint64_t> g_serving_epoch{0};
+
+inline uint64_t ServingEpoch() { return g_serving_epoch.load(); }
+
+inline void AdvanceServingEpoch() { g_serving_epoch.fetch_add(1); }
 
 class ClientLivenessRecord {
    public:
@@ -147,6 +156,7 @@ class ClientLivenessRecord {
                         suspected_since_ = now;
                         state_.store(ClientLivenessState::SUSPECTED,
                                      std::memory_order_release);
+                        AdvanceServingEpoch();
                         transition = ClientLivenessTransition::BECAME_SUSPECTED;
                     }
                     break;
@@ -157,6 +167,7 @@ class ClientLivenessRecord {
                         std::forward<ReserveRetirement>(reserve_retirement)();
                         state_.store(ClientLivenessState::OFFLINE,
                                      std::memory_order_release);
+                        AdvanceServingEpoch();
                         transition = ClientLivenessTransition::BECAME_OFFLINE;
                     }
                     break;
@@ -180,6 +191,7 @@ class ClientLivenessRecord {
         if (current_state == ClientLivenessState::SUSPECTED) {
             state_.store(ClientLivenessState::ACTIVE,
                          std::memory_order_release);
+            AdvanceServingEpoch();
             return ClientLivenessObservation::RECOVERED_ACTIVE;
         }
         return ClientLivenessObservation::REFRESHED_ACTIVE;

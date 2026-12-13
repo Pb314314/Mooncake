@@ -235,6 +235,7 @@ ErrorCode ScopedSegmentAccess::MountSegment(
             segment_manager_->client_by_name_[segment.name] = client_id;
             segment_manager_->segment_id_by_name_[segment.name] = segment.id;
             AddHostSegment(segment_manager_->segments_by_host_, segment);
+            segment_manager_->allocator_snapshot_cache_.Invalidate();
 
             LOG(INFO) << "[CXL Segment Mounted Successfully] Segment name: "
                       << segment.name
@@ -278,6 +279,7 @@ ErrorCode ScopedSegmentAccess::MountSegment(
     segment_manager_->client_by_name_[segment.name] = client_id;
     segment_manager_->segment_id_by_name_[segment.name] = segment.id;
     AddHostSegment(segment_manager_->segments_by_host_, segment);
+    segment_manager_->allocator_snapshot_cache_.Invalidate();
     MasterMetricManager::instance().inc_total_mem_capacity(segment.name, size);
 
     return ErrorCode::OK;
@@ -459,6 +461,7 @@ ErrorCode ScopedSegmentAccess::PrepareUnmountSegment(
                                  segment.name, registration)) {
         segment_manager_->allocator_manager_.removeAllocator(segment.name,
                                                              registration);
+        segment_manager_->allocator_snapshot_cache_.Invalidate();
     }
     RemoveHostSegment(segment_manager_->segments_by_host_, segment);
 
@@ -510,6 +513,7 @@ ErrorCode ScopedSegmentAccess::PrepareGracefulUnmountSegment(
                                  segment.name, registration)) {
         segment_manager_->allocator_manager_.removeAllocator(segment.name,
                                                              registration);
+        segment_manager_->allocator_snapshot_cache_.Invalidate();
     }
     registration->SetAllocatable(false);
     RemoveHostSegment(segment_manager_->segments_by_host_, segment);
@@ -529,6 +533,7 @@ void ScopedSegmentAccess::ReindexSegmentNameAfterRemoval(
 
     segment_manager_->segment_id_by_name_.erase(indexed);
     segment_manager_->client_by_name_.erase(segment_name);
+    segment_manager_->allocator_snapshot_cache_.Invalidate();
 
     const auto bind_remaining = [&](bool require_ok) {
         for (const auto& [candidate_id, mounted] :
@@ -818,11 +823,13 @@ ErrorCode ScopedSegmentAccess::SetSegmentStatusByName(
         allocator_manager.addRegistration(name, registration);
         AddHostSegment(segment_manager_->segments_by_host_,
                        mounted_segment.segment);
+        segment_manager_->allocator_snapshot_cache_.Invalidate();
     } else if (!should_be_allocatable && is_allocatable) {
         allocator_manager.removeAllocator(name, registration);
         registration->SetAllocatable(false);
         RemoveHostSegment(segment_manager_->segments_by_host_,
                           mounted_segment.segment);
+        segment_manager_->allocator_snapshot_cache_.Invalidate();
     }
 
     mounted_segment.status = status;

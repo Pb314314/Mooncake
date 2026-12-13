@@ -898,6 +898,91 @@ TEST_F(SegmentTest, DetachedAllocationDoesNotBlockLivenessTransition) {
     EXPECT_EQ(allocation.get(), nullptr);
 }
 
+// Allocation snapshots share one cached copy of the allocators. They must
+// still see every mount, unmount, owner and serving-state change exactly as
+// a fresh copy would.
+TEST_F(SegmentTest, AllocationSnapshotFollowsMountsAndServingState) {
+    SegmentManager segment_manager(BufferAllocatorType::OFFSET);
+    auto make_segment = [](const std::string& name, uintptr_t base) {
+        Segment segment;
+        segment.id = generate_uuid();
+        segment.name = name;
+        segment.base = base;
+        segment.size = 16 * 1024 * 1024;
+        segment.te_endpoint = name;
+        return segment;
+    };
+    const Segment a = make_segment("snapshot_a", 0x100000000);
+    const Segment b = make_segment("snapshot_b", 0x200000000);
+    const Segment c = make_segment("snapshot_c", 0x300000000);
+    const UUID client_a = generate_uuid();
+    const UUID client_b = generate_uuid();
+    auto liveness_b = std::make_shared<ClientLivenessRecord>(
+        ClientLivenessRecord::Clock::now());
+    auto snapshot = [&] {
+        auto allocator_access = segment_manager.getAllocatorAccess();
+        return allocator_access.SnapshotAllocatorManager();
+    };
+    auto serving = [](const AllocatorManager& manager) {
+        auto names = manager.getServingNames();
+        std::sort(names.begin(), names.end());
+        return names;
+    };
+    using Names = std::vector<std::string>;
+    {
+        auto segment_access = segment_manager.getSegmentAccess();
+        ASSERT_EQ(segment_access.MountSegment(a, client_a, client_liveness_),
+                  ErrorCode::OK);
+        ASSERT_EQ(segment_access.MountSegment(b, client_b, liveness_b),
+                  ErrorCode::OK);
+    }
+    const AllocatorManager before = snapshot();
+    EXPECT_EQ(serving(before), (Names{a.name, b.name}));
+    EXPECT_EQ(before.GetOwnerClientId(b.name), client_b);
+
+    ASSERT_EQ(liveness_b->Evaluate(ClientLivenessRecord::Clock::now(),
+                                   std::chrono::seconds::zero(),
+                                   std::chrono::hours(1)),
+              ClientLivenessTransition::BECAME_SUSPECTED);
+    EXPECT_EQ(serving(snapshot()), (Names{a.name}));
+    EXPECT_EQ(serving(before), (Names{a.name}));
+
+    ASSERT_EQ(liveness_b->Observe(ClientLivenessRecord::Clock::now()),
+              ClientLivenessObservation::RECOVERED_ACTIVE);
+    EXPECT_EQ(serving(snapshot()), (Names{a.name, b.name}));
+
+    {
+        auto segment_access = segment_manager.getSegmentAccess();
+        ASSERT_EQ(segment_access.SetSegmentStatusByName(
+                      a.name, SegmentStatus::DRAINING),
+                  ErrorCode::OK);
+    }
+    EXPECT_EQ(serving(snapshot()), (Names{b.name}));
+    EXPECT_EQ(snapshot().getAllocators(a.name), nullptr);
+
+    size_t metrics_dec_capacity = 0;
+    {
+        auto segment_access = segment_manager.getSegmentAccess();
+        ASSERT_EQ(segment_access.MountSegment(c, client_a, client_liveness_),
+                  ErrorCode::OK);
+        ASSERT_EQ(
+            segment_access.PrepareUnmountSegment(b.id, metrics_dec_capacity),
+            ErrorCode::OK);
+    }
+    EXPECT_EQ(serving(snapshot()), (Names{c.name}));
+    EXPECT_EQ(snapshot().GetOwnerClientId(b.name), client_b);
+    {
+        auto segment_access = segment_manager.getSegmentAccess();
+        ASSERT_EQ(segment_access.CommitUnmountSegment(b.id, client_b,
+                                                      metrics_dec_capacity),
+                  ErrorCode::OK);
+    }
+    EXPECT_EQ(snapshot().GetOwnerClientId(b.name), std::nullopt);
+    // A snapshot keeps the segments it was taken with.
+    EXPECT_NE(before.getAllocators(b.name), nullptr);
+    EXPECT_EQ(before.getAllocators(c.name), nullptr);
+}
+
 TEST_F(SegmentTest, SharedNameIndexesSurviveReverseUnmountOrder) {
     SegmentManager segment_manager;
 

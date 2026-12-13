@@ -59,6 +59,7 @@ void SegmentAllocatorRegistration::BindClientLiveness(
     std::shared_ptr<ClientLivenessRecord> record) {
     std::atomic_store_explicit(&client_liveness_, std::move(record),
                                std::memory_order_release);
+    AdvanceServingEpoch();
 }
 
 void SegmentAllocatorRegistration::BindBuffer(AllocatedBuffer& buffer) const {
@@ -74,11 +75,13 @@ bool SegmentAllocatorRegistration::OwnsBuffer(
 
 void SegmentAllocatorRegistration::SetAllocatable(bool allocatable) {
     allocation_lifetime_.setAvailable(allocatable);
+    AdvanceServingEpoch();
 }
 
 void SegmentAllocatorRegistration::Invalidate() {
     allocation_lifetime_.setAvailable(false);
     buffer_lifetime_.setAvailable(false);
+    AdvanceServingEpoch();
 }
 
 }  // namespace mooncake

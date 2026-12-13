@@ -3,6 +3,8 @@
 #include <boost/functional/hash.hpp>
 #include <chrono>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <ostream>
 #include <optional>
 #include <set>
@@ -297,6 +299,35 @@ class ScopedNoFSegmentAccess {
 };
 
 /**
+ * @brief One immutable copy of the allocators and segment owners, shared by
+ *        every allocation snapshot until the next mount, unmount or owner
+ *        change, so taking a snapshot does not copy every mounted segment.
+ *        Get() runs under the shared segment lock, Invalidate() under the
+ *        exclusive one.
+ */
+class AllocatorSnapshotCache {
+   public:
+    std::shared_ptr<const AllocatorManager> Get(
+        const AllocatorManager& allocator_manager,
+        const std::unordered_map<std::string, UUID>& owners) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!snapshot_) {
+            snapshot_ = allocator_manager.SharedSnapshot(&owners);
+        }
+        return snapshot_;
+    }
+
+    void Invalidate() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        snapshot_.reset();
+    }
+
+   private:
+    std::mutex mutex_;
+    std::shared_ptr<const AllocatorManager> snapshot_;
+};
+
+/**
  * @brief RAII-style access to allocators for thread-safe allocator usage
  */
 class ScopedAllocatorAccess {
@@ -309,10 +340,12 @@ class ScopedAllocatorAccess {
         const AllocatorManager& allocator_manager,
         const HostSegmentIndex& segments_by_host,
         const std::unordered_map<std::string, UUID>& client_by_name,
-        std::shared_mutex& mutex)
+        std::shared_mutex& mutex,
+        AllocatorSnapshotCache* snapshot_cache = nullptr)
         : allocator_manager_(allocator_manager),
           segments_by_host_(&segments_by_host),
           client_by_name_(&client_by_name),
+          snapshot_cache_(snapshot_cache),
           lock_(mutex) {}
 
     const AllocatorManager& getAllocatorManager() const {
@@ -320,6 +353,10 @@ class ScopedAllocatorAccess {
     }
 
     AllocatorManager SnapshotAllocatorManager() const {
+        if (snapshot_cache_ != nullptr) {
+            return AllocatorManager::View(
+                snapshot_cache_->Get(allocator_manager_, *client_by_name_));
+        }
         return allocator_manager_.Snapshot(client_by_name_);
     }
 
@@ -332,6 +369,7 @@ class ScopedAllocatorAccess {
     const AllocatorManager& allocator_manager_;
     const HostSegmentIndex* segments_by_host_{nullptr};
     const std::unordered_map<std::string, UUID>* client_by_name_{nullptr};
+    AllocatorSnapshotCache* snapshot_cache_{nullptr};
     std::shared_lock<std::shared_mutex> lock_;
 };
 
@@ -372,7 +410,8 @@ class SegmentManager {
      */
     ScopedAllocatorAccess getAllocatorAccess() {
         return ScopedAllocatorAccess(allocator_manager_, segments_by_host_,
-                                     client_by_name_, segment_mutex_);
+                                     client_by_name_, segment_mutex_,
+                                     &allocator_snapshot_cache_);
     }
 
     /**
@@ -428,6 +467,8 @@ class SegmentManager {
         segment_id_by_name_;             // segment name -> segment_id
     HostSegmentIndex segments_by_host_;  // host_id -> segment name -> segment
                                          // ids for allocatable segments
+    // Invalidate on every change to allocator_manager_ or client_by_name_.
+    AllocatorSnapshotCache allocator_snapshot_cache_;
     friend class ScopedSegmentAccess;
     friend class SegmentTest;  // for unit tests
 };

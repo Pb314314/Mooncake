@@ -1,7 +1,10 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -150,8 +153,34 @@ class AllocatorManager {
         return snapshot;
     }
 
+    /**
+     * @brief Like `Snapshot()`, for sharing among many readers: it caches
+     *        its serving names until a serving state changes. The result
+     *        must not be mutated.
+     */
+    std::shared_ptr<const AllocatorManager> SharedSnapshot(
+        const std::unordered_map<std::string, UUID>* owners) const {
+        auto snapshot = std::make_shared<AllocatorManager>(Snapshot(owners));
+        snapshot->serving_cache_ = std::make_shared<ServingCache>();
+        return snapshot;
+    }
+
+    /**
+     * @brief An O(1) snapshot that reads `shared` instead of copying it.
+     *        Only the HCA affinity is local to the view.
+     */
+    static AllocatorManager View(
+        std::shared_ptr<const AllocatorManager> shared) {
+        AllocatorManager view;
+        view.shared_ = std::move(shared);
+        return view;
+    }
+
     [[nodiscard]] std::optional<UUID> GetOwnerClientId(
         const std::string& name) const {
+        if (shared_) {
+            return shared_->GetOwnerClientId(name);
+        }
         const auto owner = owner_by_name_.find(name);
         return owner == owner_by_name_.end()
                    ? std::nullopt
@@ -163,9 +192,69 @@ class AllocatorManager {
      *        names so that we can randomly pick a segment without traversing.
      * @return a vector of names of all mounted segments
      */
-    const std::vector<std::string>& getNames() const { return names_; }
+    const std::vector<std::string>& getNames() const {
+        return shared_ ? shared_->getNames() : names_;
+    }
 
     [[nodiscard]] std::vector<std::string> getServingNames() const {
+        return *getServingNamesShared();
+    }
+
+    [[nodiscard]] std::shared_ptr<const std::vector<std::string>>
+    getServingNamesShared() const {
+        if (shared_) {
+            return shared_->getServingNamesShared();
+        }
+        if (!serving_cache_) {
+            return std::make_shared<const std::vector<std::string>>(
+                ScanServingNames());
+        }
+        // The epoch is read before the scan, so a change during the scan
+        // leaves this entry stale under an older epoch, never the reverse.
+        auto cached = serving_cache_->names.load();
+        if (cached && cached->epoch == ServingEpoch()) {
+            return {cached, &cached->names};
+        }
+        // One caller rescans per epoch while the others wait for it.
+        std::lock_guard<std::mutex> lock(serving_cache_->mutex);
+        const uint64_t epoch = ServingEpoch();
+        cached = serving_cache_->names.load();
+        if (!cached || cached->epoch != epoch) {
+            cached = std::make_shared<const ServingNames>(
+                ServingNames{epoch, ScanServingNames()});
+            serving_cache_->names.store(cached);
+        }
+        return {cached, &cached->names};
+    }
+
+    /**
+     * @brief Get allocator registrations belonging to the given segment name.
+     * @return a vector of registrations belonging to the segment name
+     */
+    const std::vector<std::shared_ptr<SegmentAllocatorRegistration>>*
+    getAllocators(const std::string& name) const {
+        if (shared_) {
+            return shared_->getAllocators(name);
+        }
+        auto it = allocators_.find(name);
+        if (it != allocators_.end()) {
+            return &it->second;
+        } else {
+            return nullptr;
+        }
+    }
+
+   private:
+    struct ServingNames {
+        uint64_t epoch;
+        std::vector<std::string> names;
+    };
+    struct ServingCache {
+        std::atomic<std::shared_ptr<const ServingNames>> names;
+        std::mutex mutex;
+    };
+
+    [[nodiscard]] std::vector<std::string> ScanServingNames() const {
         std::vector<std::string> serving_names;
         serving_names.reserve(names_.size());
         for (const auto& name : names_) {
@@ -180,21 +269,6 @@ class AllocatorManager {
         return serving_names;
     }
 
-    /**
-     * @brief Get allocator registrations belonging to the given segment name.
-     * @return a vector of registrations belonging to the segment name
-     */
-    const std::vector<std::shared_ptr<SegmentAllocatorRegistration>>*
-    getAllocators(const std::string& name) const {
-        auto it = allocators_.find(name);
-        if (it != allocators_.end()) {
-            return &it->second;
-        } else {
-            return nullptr;
-        }
-    }
-
-   private:
     void addRegistration(
         const std::string& name,
         const std::shared_ptr<SegmentAllocatorRegistration>& registration) {
@@ -212,6 +286,10 @@ class AllocatorManager {
         allocators_;
     std::unordered_map<std::string, UUID> owner_by_name_;
     std::vector<std::string> preferred_hcas_;
+    // Set on a View(): every read goes to the shared snapshot.
+    std::shared_ptr<const AllocatorManager> shared_;
+    // Set on a SharedSnapshot().
+    std::shared_ptr<ServingCache> serving_cache_;
     friend class ScopedSegmentAccess;
 };
 
@@ -322,7 +400,8 @@ class RandomAllocationStrategy : public AllocationStrategy {
         }
 
         // Check available segments.
-        const auto names = allocator_manager.getServingNames();
+        const auto serving_names = allocator_manager.getServingNamesShared();
+        const auto& names = *serving_names;
         if (names.empty()) {
             return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
         }
@@ -489,7 +568,8 @@ class RankedAllocationStrategy : public RandomAllocationStrategy {
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
 
-        const auto names = allocator_manager.getServingNames();
+        const auto serving_names = allocator_manager.getServingNamesShared();
+        const auto& names = *serving_names;
         if (names.empty()) {
             return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
         }
