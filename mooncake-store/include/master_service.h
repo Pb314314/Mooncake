@@ -1724,8 +1724,9 @@ class MasterService {
                                     size_t count);
     void RefreshSnapshotKeyPrefixesLocked();
     // A use of `id` by --snapshot_state_touch: under the exclusive lock, or
-    // (returns whether it did) under the shared lock.
-    void TouchSnapshotLocked(const std::string& id);
+    // (an engine match; returns whether it did) under the shared lock.
+    // `read`: an engine match, not a commit (SnapshotTable::RankMode).
+    void TouchSnapshotLocked(const std::string& id, bool read = false);
     bool TouchSnapshotShared(const std::string& id) const;
     // Releases references, deletes objects left unreferenced (skipping keys
     // in `lost`) and logs the changed nodes; returns the bytes freed.
@@ -1772,6 +1773,7 @@ class MasterService {
     static SnapshotStateTouch SnapshotStateTouchFlag();
     const SnapshotStateTouch snapshot_state_touch_{SnapshotStateTouchFlag()};
     size_t SnapshotDeferredTouches() const;
+    static SnapshotTable::RankMode SnapshotRankModeFlag();
     SnapshotTable snapshot_table_{
         SnapshotTombstoneCap(), SnapshotDeferredTouches()};  // snapshot_mutex_
     // Bytes of referenced / pending objects.

@@ -24,6 +24,7 @@
 DECLARE_uint64(snapshot_pending_timeout_ms);
 DECLARE_uint64(snapshot_evict_hold_us);
 DECLARE_string(snapshot_state_touch);
+DECLARE_string(snapshot_rank_mode);
 
 namespace mooncake::test {
 
@@ -81,6 +82,7 @@ class MasterServiceSnapshotTest : public MasterServiceTest {
         FLAGS_snapshot_pending_timeout_ms = 10000;
         FLAGS_snapshot_evict_hold_us = 500;
         FLAGS_snapshot_state_touch = "node";
+        FLAGS_snapshot_rank_mode = "read_deadline";
         if (!tenant_policy_.empty()) std::filesystem::remove(tenant_policy_);
         MasterServiceTest::TearDown();
     }
@@ -1092,6 +1094,8 @@ TEST_F(MasterServiceSnapshotTest, KvPrefixEngineMatchTakesTheSharedLockOnly) {
     ASSERT_TRUE(Commit(*service, p, "", {"p"}, {}, 16));
     ASSERT_TRUE(Commit(*service, a, p, {"a"}, {}, 32));
     ASSERT_TRUE(Commit(*service, b, p, {"b"}, {}, 32));  // a: oldest leaf
+    // read_deadline ranks uses within one ms alike: match a ms later.
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
     auto match_holding_shared = [&](SnapshotMatchRequest request,
                                     std::chrono::milliseconds wait) {
         request.touch = true;
@@ -1471,6 +1475,8 @@ TEST_F(MasterServiceSnapshotTest, KvPrefixEvictionTrimsLeavesOneUnitAtATime) {
     ASSERT_TRUE(unit(3, "", "p"));
     ASSERT_TRUE(unit(7, "kv/" + H(3), "a1"));
     ASSERT_TRUE(unit(11, "kv/" + H(7), "a2"));
+    // read_deadline ranks uses within one ms alike: b1 a ms later.
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
     ASSERT_TRUE(unit(107, "kv/" + H(3), "b1"));
     auto a_tokens = [&] {
         return service->SnapshotMatch(MatchRequest("m", 12, 1000)).m_tokens;
@@ -2181,6 +2187,344 @@ TEST(SnapshotTableTest, DeferredTouchesApplyInClockOrder) {
     }
     EXPECT_EQ(out_of_order, 0u);
     EXPECT_EQ(table.Size(), 0u);
+}
+
+// --snapshot_rank_mode on the table, with a manual clock (ms) and a read
+// TTL of 10 s. Every victim, drained with leases ignored.
+namespace {
+
+using RankMode = SnapshotTable::RankMode;
+
+std::vector<std::string> DrainVictims(SnapshotTable& table) {
+    std::vector<std::string> order;
+    for (const std::string* victim; (victim = table.LruVictim(INT64_MAX));) {
+        order.push_back(*victim);
+        SnapshotTable::Effects effects;
+        table.EvictState(order.back(), &effects);
+        while (table.FreeSome(64, &effects)) {
+        }
+    }
+    return order;
+}
+
+// Inserts as SnapshotCommitLocked does: Insert, then a commit's touch.
+void CommitTo(SnapshotTable& table, const std::string& id,
+              const std::string& parent, bool node_touch = true) {
+    SnapshotCommitRequest request{
+        .id = id, .parent = parent, .keys = {"k" + id}};
+    if (id.starts_with("st/")) request.state_keys = {"s" + id};
+    table.Insert(request, TenantId::Default());
+    node_touch ? table.TouchNode(id) : table.Touch(id);
+}
+
+// kv_prefix chain a0 -> a1 committed at 1 s and matched (node touch) at
+// 2 s, root b committed at 3 s, root c at 20 s (after a1's read deadline
+// of 12 s).
+std::vector<std::string> KvPrefixScenario(RankMode mode, bool restore = false) {
+    SnapshotTable table(0);
+    int64_t now = 0;
+    table.SetRankMode(mode, 10000, [&now] { return now; });
+    EXPECT_TRUE(table.Register(Spec("m", "kv", 16, "kv_prefix")));
+    now = 1000;
+    CommitTo(table, "kv/a0", "");
+    CommitTo(table, "kv/a1", "kv/a0");
+    now = 2000;
+    EXPECT_TRUE(table.TouchShared("kv/a1", /*node_only=*/true));
+    now = 3000;
+    CommitTo(table, "kv/b", "");
+    now = 20000;
+    CommitTo(table, "kv/c", "");
+    if (restore) {
+        SnapshotTable copy(0);
+        copy.SetRankMode(mode, 10000, [&now] { return now; });
+        SnapshotTable::Effects effects;
+        copy.Import(
+            table.Export(), [](const TenantId&, const auto&) { return true; },
+            &effects);
+        return DrainVictims(copy);
+    }
+    return DrainVictims(table);
+}
+
+}  // namespace
+
+// clock: the latest use goes last, so fresh b and c outlive a's chain, read
+// at 2 s. read_deadline: a1 ranks at its read deadline (12 s), above b
+// (3 s) but below c (20 s); a0 inherits it once a1 goes.
+TEST(SnapshotTableTest, RankModeOrdersReadsAgainstFreshCommits) {
+    using V = std::vector<std::string>;
+    EXPECT_EQ(KvPrefixScenario(RankMode::kClock),
+              (V{"kv/a1", "kv/a0", "kv/b", "kv/c"}));
+    EXPECT_EQ(KvPrefixScenario(RankMode::kReadDeadline),
+              (V{"kv/b", "kv/a1", "kv/a0", "kv/c"}));
+}
+
+// A restore keeps the exported order: ranks 1, 2, ... in its LRU order.
+TEST(SnapshotTableTest, RankModeRestoreKeepsTheOrder) {
+    for (const auto mode : {RankMode::kClock, RankMode::kReadDeadline}) {
+        EXPECT_EQ(KvPrefixScenario(mode, /*restore=*/true),
+                  KvPrefixScenario(mode))
+            << static_cast<int>(mode);
+    }
+}
+
+// The touch mode still decides which nodes a match ranks: chain (Touch,
+// or deferred) raises state s above x's, node (TouchNode) x alone. State
+// chain s -> x committed at 1 s and 2 s, root y at 3 s, x matched at 4 s.
+TEST(SnapshotTableTest, RankModeKeepsTheTouchScope) {
+    using V = std::vector<std::string>;
+    for (const std::string touch : {"chain", "deferred", "node"}) {
+        SnapshotTable table(0, touch == "deferred" ? 16 : 0);
+        int64_t now = 1000;
+        table.SetRankMode(RankMode::kReadDeadline, 10000,
+                          [&now] { return now; });
+        ASSERT_TRUE(table.Register(Spec("m", "st", 16, "state")));
+        CommitTo(table, "st/s", "", touch == "node");
+        now = 2000;
+        CommitTo(table, "st/x", "st/s", touch == "node");
+        now = 3000;
+        CommitTo(table, "st/y", "", touch == "node");
+        now = 4000;
+        if (touch == "chain") {
+            table.Touch("st/x", /*read=*/true);
+        } else if (touch == "deferred") {
+            ASSERT_TRUE(table.TouchDeferred("st/x"));
+        } else {
+            table.TouchNode("st/x", /*read=*/true);
+        }
+        // chain: s and x both read at 4 s, s (touched first) older.
+        EXPECT_EQ(DrainVictims(table), touch == "node"
+                                           ? (V{"st/s", "st/y", "st/x"})
+                                           : (V{"st/y", "st/s", "st/x"}))
+            << touch;
+    }
+}
+
+// A commit's touch never lowers a read rank: x read at 1 s (deadline 11 s)
+// and re-touched by a child's commit at 2 s still outlives y (3 s).
+TEST(SnapshotTableTest, RankModeCommitTouchKeepsAReadRank) {
+    SnapshotTable table(0);
+    int64_t now = 1000;
+    table.SetRankMode(RankMode::kReadDeadline, 10000, [&now] { return now; });
+    ASSERT_TRUE(table.Register(Spec("m", "st", 16, "state")));
+    CommitTo(table, "st/x", "", /*node_touch=*/false);
+    table.Touch("st/x", /*read=*/true);
+    now = 2000;
+    CommitTo(table, "st/c", "st/x", /*node_touch=*/false);  // touches x too
+    now = 3000;
+    CommitTo(table, "st/y", "", /*node_touch=*/false);
+    EXPECT_EQ(DrainVictims(table),
+              (std::vector<std::string>{"st/c", "st/y", "st/x"}));
+}
+
+// Uses within one ms rank alike and states that tie go in last-use order:
+// a, b, a read at the same time leave b the victim.
+TEST(SnapshotTableTest, RankModeTiesGoInLastUseOrder) {
+    SnapshotTable table(0);
+    int64_t now = 1000;
+    table.SetRankMode(RankMode::kReadDeadline, 10000, [&now] { return now; });
+    ASSERT_TRUE(table.Register(Spec("m", "st", 16, "state")));
+    CommitTo(table, "st/a", "");
+    CommitTo(table, "st/b", "");
+    for (const char* id : {"st/a", "st/b", "st/a"}) {
+        table.TouchNode(id, /*read=*/true);
+    }
+    EXPECT_EQ(DrainVictims(table), (std::vector<std::string>{"st/b", "st/a"}));
+}
+
+// A huge ttl is capped: a read's rank does not wrap below a later commit.
+TEST(SnapshotTableTest, RankModeCapsTheTtl) {
+    SnapshotTable table(0);
+    int64_t now = 1000;
+    table.SetRankMode(RankMode::kReadDeadline, UINT64_MAX,
+                      [&now] { return now; });
+    ASSERT_TRUE(table.Register(Spec("m", "st", 16, "state")));
+    CommitTo(table, "st/a", "");
+    table.TouchNode("st/a", /*read=*/true);
+    now = 2000;
+    CommitTo(table, "st/b", "");
+    EXPECT_EQ(DrainVictims(table), (std::vector<std::string>{"st/b", "st/a"}));
+}
+
+// Random commits, matches (every touch path), commit touches, leases,
+// evictions and restores with a clock that jumps 0-3 s: under read_deadline
+// every victim still has the lowest rank of the unleased candidates (states
+// by last_used, kv_prefix leaves by subtree_used).
+TEST(SnapshotTableTest, RankModeVictimIsTheLowestRank) {
+    size_t victims = 0;
+    for (uint64_t seed = 0; seed < 200; ++seed) {
+        RandomEngine rng(seed);
+        auto pick = [&](size_t n) { return randomIndex(n, rng); };
+        int64_t now = 1;
+        SnapshotTable table(1000, seed % 2 ? 64 : 0);
+        table.SetRankMode(RankMode::kReadDeadline, 10000,
+                          [&now] { return now; });
+        for (const auto& [ns, resume] :
+             {std::pair{"kv", "kv_prefix"}, std::pair{"st", "state"}}) {
+            ASSERT_TRUE(table.Register(Spec("m", ns, 16, resume)));
+        }
+        auto live = [&] {
+            std::vector<std::string> ids;
+            for (const auto& r : table.Export().nodes) ids.push_back(r.id);
+            std::sort(ids.begin(), ids.end());
+            return ids;
+        };
+        int next = 0;
+        for (int op = 0; op < 600; ++op) {
+            now += static_cast<int64_t>(pick(3000));
+            const auto ids = live();
+            const size_t r = pick(100);
+            if (r < 30 || ids.empty()) {
+                const std::string id =
+                    (pick(2) ? "kv/" : "st/") + std::to_string(next++);
+                const std::string parent =
+                    ids.empty() || pick(4) == 0 ? "" : ids[pick(ids.size())];
+                CommitTo(table, id, parent, pick(2) == 0);
+            } else if (r < 60) {
+                const std::string& id = ids[pick(ids.size())];
+                const auto* node = table.Find(id);
+                if (!node->kv_prefix && !node->has_state) continue;
+                if (pick(4) == 0) table.Lease(id, now + pick(5000));
+                switch (pick(4)) {
+                    case 0:
+                        if (table.TouchShared(id, pick(2) == 0)) break;
+                        [[fallthrough]];
+                    case 1:
+                        table.Touch(id, /*read=*/true);
+                        break;
+                    case 2:
+                        table.TouchNode(id, /*read=*/true);
+                        break;
+                    default:
+                        if (!table.TouchDeferred(id)) {
+                            table.Touch(id, /*read=*/true);
+                        }
+                }
+            } else if (r < 70) {
+                table.Touch(ids[pick(ids.size())]);  // a re-commit
+            } else if (r < 97) {
+                const std::string* victim = table.LruVictim(now);
+                uint64_t lowest = UINT64_MAX;
+                for (const auto& id : live()) {
+                    const auto* node = table.Find(id);
+                    if (node->lease_until_ms > now) continue;
+                    if (node->kv_prefix && node->children.empty()) {
+                        lowest = std::min(lowest, node->subtree_used.load());
+                    } else if (!node->kv_prefix && node->has_state) {
+                        lowest = std::min(lowest, node->last_used);
+                    }
+                }
+                if (victim == nullptr) {
+                    ASSERT_EQ(lowest, UINT64_MAX) << seed << " " << op;
+                    continue;
+                }
+                const auto* node = table.Find(*victim);
+                ASSERT_EQ(node->kv_prefix ? node->subtree_used.load()
+                                          : node->last_used,
+                          lowest)
+                    << seed << " " << op;
+                ++victims;
+                SnapshotTable::Effects effects;
+                table.EvictState(std::string(*victim), &effects);
+                while (table.FreeSome(64, &effects)) {
+                }
+            } else {
+                SnapshotTable::Effects effects;
+                table.Import(
+                    table.Export(),
+                    [](const TenantId&, const auto&) { return true; },
+                    &effects);
+            }
+        }
+    }
+    EXPECT_GT(victims, 10000u);
+}
+
+// The flag end to end, --snapshot_state_touch=node, KV lease 300 ms: chain
+// p -> a whose a an engine matched, then a fresh root b; once a's lease ran
+// out, read_deadline (the default) evicts b first (a's read outranks a
+// commit within the lease ttl), clock a (b is newer).
+TEST_F(MasterServiceSnapshotTest, RankModeFlagOrdersEviction) {
+    FLAGS_snapshot_state_touch = "node";
+    const std::string by_default =
+        gflags::GetCommandLineFlagInfoOrDie("snapshot_rank_mode").default_value;
+    EXPECT_EQ(by_default, "read_deadline");
+    for (const std::string mode : {by_default, std::string("clock")}) {
+        FLAGS_snapshot_rank_mode = mode;
+        auto service = MakeService(0.95, 1.0 / 16, 16 * kBlock, 300);
+        ASSERT_TRUE(
+            service->SnapshotRegister(Spec("m", "kv", 16, "kv_prefix")));
+        for (const char* key : {"p", "a", "b"}) ASSERT_TRUE(Put(*service, key));
+        const std::string p = "kv/" + H(0), a = "kv/" + H(1),
+                          b = "kv/" + H(100);
+        ASSERT_TRUE(Commit(*service, p, "", {"p"}, {}, 16));
+        ASSERT_TRUE(Commit(*service, a, p, {"a"}, {}, 32));
+        auto request = MatchRequest("m", 2, 33);
+        request.touch = true;
+        ASSERT_EQ(service->SnapshotMatch(request).snapshot_id, a);
+        ASSERT_TRUE(Commit(*service, b, "", {"b"}, {}, 16));
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        Evict(*service);
+        const auto nodes = Nodes(*service);
+        EXPECT_EQ(nodes.count(a), mode == "clock" ? 0u : 1u) << mode;
+        EXPECT_EQ(nodes.count(b), mode == "clock" ? 1u : 0u) << mode;
+        EXPECT_EQ(nodes.count(p), 1u) << mode;
+        ExpectInvariant(*service);
+    }
+}
+
+// A re-commit of a node with state reads that node alone, also under chain
+// touch: state chain s -> x and root y committed, x re-committed, then root
+// z. clock: the re-commit's chain touch makes s and x newer than y.
+// read_deadline: s gets a commit's rank (below z), x a read's (above z).
+TEST_F(MasterServiceSnapshotTest, RankModeReCommitReadsTheNodeAlone) {
+    FLAGS_snapshot_state_touch = "chain";
+    for (const std::string mode : {"clock", "read_deadline"}) {
+        FLAGS_snapshot_rank_mode = mode;
+        auto service = MakeService(0.95, 1.0 / 16, 16 * kBlock, 300);
+        ASSERT_TRUE(service->SnapshotRegister(Spec("m", "st", 16, "state")));
+        std::map<std::string, std::string> labels;
+        auto commit = [&](const std::string& name, int hash,
+                          const std::string& parent) {
+            const std::string id = "st/" + H(hash);
+            const std::string k = "eng@k" + id, st = "eng@s" + id;
+            if (!labels.count(id)) {
+                EXPECT_TRUE(Put(*service, k));
+                EXPECT_TRUE(Put(*service, st));
+            }
+            labels[id] = name;
+            EXPECT_TRUE(Commit(*service, id, parent, {k}, {st}, 16));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            return id;
+        };
+        const std::string s = commit("s", 1, "");
+        commit("x", 2, s);
+        commit("y", 3, "");
+        commit("x", 2, s);
+        commit("z", 4, "");
+        std::vector<std::string> order;
+        auto stateful = Nodes(*service);
+        while (!stateful.empty()) {
+            Evict(*service);
+            const auto now = Nodes(*service);
+            std::vector<std::string> step;
+            for (const auto& [id, has_state] : stateful) {
+                auto it = now.find(id);
+                if (has_state && (it == now.end() || !it->second)) {
+                    step.push_back(labels[id]);
+                }
+            }
+            ASSERT_FALSE(step.empty()) << mode;
+            std::sort(step.begin(), step.end());
+            order.insert(order.end(), step.begin(), step.end());
+            stateful = now;
+        }
+        EXPECT_EQ(order, mode == "clock"
+                             ? (std::vector<std::string>{"y", "s", "x", "z"})
+                             : (std::vector<std::string>{"y", "s", "z", "x"}))
+            << mode;
+        ExpectInvariant(*service);
+    }
 }
 
 // Checkpoints stay readable by a master without the snapshot tree (the

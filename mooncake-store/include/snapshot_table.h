@@ -14,6 +14,10 @@
 // use had touched its whole chain. TouchDeferred moves states the same way
 // from the shared lock: it takes their clocks and queues them, and the next
 // mutation applies the queue first.
+// Clocks are ranks: the LRU victim is the unleased state or kv_prefix leaf of
+// lowest rank. RankMode says what a use ranks at; every mode only ever raises
+// a rank, so the max a freed node passes up and the lazily re-keyed leaves
+// stay valid.
 // MasterService keeps the per-object refcounts (ObjectMetadata) and
 // serializes mutations; const methods may run under a shared lock.
 
@@ -145,6 +149,23 @@ YLT_REFL(SnapshotTableImage, nodes, lru, registry);
 
 class SnapshotTable {
    public:
+    // What a use ranks a node at (MasterService sets it from
+    // --snapshot_rank_mode, default kReadDeadline):
+    //   kReadDeadline: steady clock ms. A commit ranks at its time, a match
+    //     (and a re-commit of a node with state, for that node alone: the
+    //     store leases a key put again, not its prefix) at its time + ttl,
+    //     the KV lease a read grants. As the KV lease index, which evicts
+    //     never-read objects first: a fresh unread commit goes before a
+    //     prefix read within the last ttl. Uses within one ms rank alike
+    //     (states that tie go in last-use order); the ttl is capped at
+    //     kMaxReadTtlMs.
+    //   kClock: the next value of a logical clock, commit or match alike.
+    // A restore ranks the image's nodes in its LRU order (1, 2, ... in
+    // kReadDeadline), below any later use: no read credit survives it, as
+    // leases are not persisted either.
+    enum class RankMode { kClock, kReadDeadline };
+    static constexpr uint64_t kMaxReadTtlMs = uint64_t{1} << 62;
+
     static constexpr size_t kMaxNamespaces = 4096;
     static constexpr size_t kMaxKeyPrefixes = 64;
     static constexpr size_t kMaxMatchHashes = 1 << 17;
@@ -159,9 +180,10 @@ class SnapshotTable {
         std::vector<std::string> aliases;
         uint64_t position{0};
         std::unordered_set<std::string> children;
-        std::list<std::string>::iterator lru_it;  // state, while has_state
+        // State, while has_state.
+        std::multimap<uint64_t, std::string>::iterator lru_it;
         bool kv_prefix{false};
-        uint64_t last_used{0};  // `state`: LRU clock of the state
+        uint64_t last_used{0};  // `state`: LRU clock (rank) of the state
         // Clock of the last use of this node or of a descendant freed since:
         // a kv_prefix node's LRU clock. Raised under the shared lock (see
         // TouchShared).
@@ -190,6 +212,12 @@ class SnapshotTable {
     // `deferred_touches`: queue slots of TouchDeferred (0: none).
     explicit SnapshotTable(size_t tombstone_cap, size_t deferred_touches = 0);
 
+    // Before any node exists (kClock until set). `now_ms`: the steady clock
+    // (in ms) unless set.
+    void SetRankMode(RankMode mode, uint64_t read_ttl_ms,
+                     std::function<int64_t()> now_ms = nullptr);
+    RankMode rank_mode() const { return rank_mode_; }
+
     const Node* Find(const std::string& id) const;
     // The node `id` or, for an alias, the first live node listing it.
     const Node* Resolve(const std::string& id,
@@ -197,18 +225,20 @@ class SnapshotTable {
     std::optional<SnapshotNodeRecord> RecordOf(const std::string& id) const;
     // Marks `id` and its ancestors recently used, `id` newest (vLLM's HBM
     // snapshot cache does the same for a finished full-attention request).
-    void Touch(const std::string& id);
+    // `read`: the use is a match (see RankMode), not a commit.
+    void Touch(const std::string& id, bool read = false);
     // Marks `id` alone recently used (vLLM's HBM snapshot cache does the
     // same for a hybrid state).
-    void TouchNode(const std::string& id);
-    // Touch (TouchNode if `node_only`) of a kv_prefix `id` whose ancestors
-    // hold no state (any kv_prefix `id` if `node_only`), under the shared
-    // lock; returns false (touching nothing) for any other `id`.
+    void TouchNode(const std::string& id, bool read = false);
+    // A match's Touch (TouchNode if `node_only`) of a kv_prefix `id` whose
+    // ancestors hold no state (any kv_prefix `id` if `node_only`), under the
+    // shared lock; returns false (touching nothing) for any other `id`.
     bool TouchShared(const std::string& id, bool node_only = false) const;
-    // Touch under the shared lock: the clocks are taken now, and the states
-    // they move are queued until the next mutation or Export, which applies
-    // them first, so victims and their order are Touch's. Returns false
-    // (touching nothing) if the queue has no room for the chain's states.
+    // A match's Touch under the shared lock: the clocks are taken now, and
+    // the states they move are queued until the next mutation or Export,
+    // which applies them first, so victims and their order are Touch's.
+    // Returns false (touching nothing) if the queue has no room for the
+    // chain's states.
     bool TouchDeferred(const std::string& id) const;
     // `request` keys are distinct and referenced; the parent exists.
     void Insert(const SnapshotCommitRequest& request, const TenantId& tenant);
@@ -273,6 +303,13 @@ class SnapshotTable {
                                 const Readable& readable) const;
 
    private:
+    // The rank of a use now (kClock: takes the next clock value).
+    uint64_t UseRank(bool read) const;
+    // Raises a state's rank to `rank` and refiles it in lru_ (kClock: sets
+    // it, ranks only grow there).
+    void RankState(Node& node, uint64_t rank);
+    void InsertAt(const SnapshotCommitRequest& request, const TenantId& tenant,
+                  uint64_t rank);
     bool Ready(const Node& node, const Readable& readable) const;
     // `*missed`: the anchor itself is not a resume point. `hashes` start at
     // block `offset`.
@@ -282,7 +319,7 @@ class SnapshotTable {
                          const Readable& readable,
                          SnapshotMatchResponse* response, bool* missed) const;
     // A use of `node` alone: a state's clock or a kv_prefix node's.
-    void TouchOne(Node& node);
+    void TouchOne(Node& node, bool read);
     // Applies TouchDeferred's queue, oldest clock first. Every mutation
     // calls it first, so a queued node is alive and has state.
     void ApplyDeferredTouches();
@@ -294,7 +331,8 @@ class SnapshotTable {
     void EraseTombstone(const std::string& id);
 
     std::unordered_map<std::string, Node> nodes_;
-    std::list<std::string> lru_;  // front: most recently used
+    // States by last_used, least recently used first.
+    std::multimap<uint64_t, std::string> lru_;
     // By subtree_used when entered: a use since makes the key stale (lower),
     // and LruVictim re-keys stale entries it reaches.
     std::multimap<uint64_t, std::string> kv_leaves_;
@@ -319,9 +357,13 @@ class SnapshotTable {
     struct DeferredTouch {
         const Node* node{nullptr};
         uint64_t clock{0};
+        uint64_t rank{0};  // kClock: the clock
     };
     mutable std::vector<DeferredTouch> deferred_;
     mutable std::atomic<size_t> deferred_size_{0};
+    RankMode rank_mode_{RankMode::kClock};
+    uint64_t read_ttl_ms_{0};
+    std::function<int64_t()> now_ms_;
 };
 
 }  // namespace mooncake

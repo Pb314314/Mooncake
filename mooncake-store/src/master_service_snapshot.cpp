@@ -35,6 +35,18 @@ DEFINE_validator(snapshot_state_touch, [](const char*,
                                           const std::string& value) {
     return value == "chain" || value == "deferred" || value == "node";
 });
+DEFINE_string(snapshot_rank_mode, "read_deadline",
+              "The order snapshot LRU eviction takes victims in, by the rank "
+              "a use gives the nodes --snapshot_state_touch says: "
+              "read_deadline (a commit ranks at its time; an engine match, or "
+              "a re-commit of a node with state for that node alone, at its "
+              "time + --default_kv_lease_ttl, so a fresh unread commit is "
+              "evicted before a prefix read within the last lease ttl, as "
+              "the KV lease index does) or clock (the latest use goes last, "
+              "commit or match alike).");
+DEFINE_validator(snapshot_rank_mode, [](const char*, const std::string& value) {
+    return value == "read_deadline" || value == "clock";
+});
 
 namespace mooncake {
 
@@ -85,11 +97,17 @@ size_t MasterService::SnapshotDeferredTouches() const {
                : 0;
 }
 
-void MasterService::TouchSnapshotLocked(const std::string& id) {
+SnapshotTable::RankMode MasterService::SnapshotRankModeFlag() {
+    return FLAGS_snapshot_rank_mode == "clock"
+               ? SnapshotTable::RankMode::kClock
+               : SnapshotTable::RankMode::kReadDeadline;
+}
+
+void MasterService::TouchSnapshotLocked(const std::string& id, bool read) {
     if (snapshot_state_touch_ == SnapshotStateTouch::kNode) {
-        snapshot_table_.TouchNode(id);
+        snapshot_table_.TouchNode(id, read);
     } else {
-        snapshot_table_.Touch(id);
+        snapshot_table_.Touch(id, read);
     }
 }
 
@@ -433,7 +451,13 @@ tl::expected<void, ErrorCode> MasterService::SnapshotCommitLocked(
             return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
         }
         if (node->has_state) {
+            // A re-commit is a read of `id` alone, as a put of a key the
+            // store holds leases that key; the rest of the touch is a use.
             TouchSnapshotLocked(id);
+            if (snapshot_table_.rank_mode() ==
+                SnapshotTable::RankMode::kReadDeadline) {
+                snapshot_table_.TouchNode(id, /*read=*/true);
+            }
             return {};
         }
         auto record = *snapshot_table_.RecordOf(id);
@@ -633,7 +657,7 @@ SnapshotMatchResponse MasterService::SnapshotMatch(
         if (response.m_tokens > 0 &&
             resume_point(response.snapshot_id, &node_id)) {
             snapshot_table_.Lease(*node_id, SteadyMs() + default_kv_lease_ttl_);
-            TouchSnapshotLocked(*node_id);
+            TouchSnapshotLocked(*node_id, /*read=*/true);
         }
     }
     timer.LogResponse("error=", response.error,

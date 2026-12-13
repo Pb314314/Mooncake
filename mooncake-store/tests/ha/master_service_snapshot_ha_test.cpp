@@ -20,6 +20,7 @@
 #include "master_service_test_fixture.h"
 
 DECLARE_string(snapshot_state_touch);
+DECLARE_string(snapshot_rank_mode);
 
 namespace mooncake::test {
 namespace {
@@ -105,6 +106,7 @@ class MasterServiceSnapshotHATest : public MasterServiceTest {
 
     void TearDown() override {
         FLAGS_snapshot_state_touch = "node";
+        FLAGS_snapshot_rank_mode = "read_deadline";
         MasterServiceTest::TearDown();
     }
 
@@ -272,6 +274,36 @@ TEST_F(MasterServiceSnapshotHATest, FailoverKeepsTableRefsAndRegistry) {
     ASSERT_TRUE(
         promoted->ReMountSegment({MakeSegment(kSegment)}, generate_uuid()));
     EXPECT_EQ(MatchTokens(*promoted), 96u);
+}
+
+// Ranks are not replicated: a promoted master ranks the restored nodes in
+// the replayed image's LRU order, below any use after the failover, under
+// either rank mode.
+TEST_F(MasterServiceSnapshotHATest, FailoverRanksRestoredNodesInImageOrder) {
+    FLAGS_snapshot_state_touch = "chain";
+    for (const std::string mode : {"read_deadline", "clock"}) {
+        FLAGS_snapshot_rank_mode = mode;
+        const std::string cluster = "snap_ha_rank_" + mode;
+        auto primary = MakePrimary(cluster);
+        Populate(*primary);
+        auto standby = Replay(cluster, *primary);
+        const auto image = standby->SnapshotNodes();
+        const std::string root = "st/" + H(1), leaf = "st/" + H(5);
+        ASSERT_EQ(image.lru, (std::vector<std::string>{root, leaf, "st/sib"}))
+            << mode;
+        auto promoted = Promote(std::move(standby));
+        EXPECT_EQ(promoted->ExportSnapshotTable().lru, image.lru) << mode;
+        // A re-commit of the root after the failover ranks it above them.
+        ASSERT_EQ(Commit(*promoted, {.id = root,
+                                     .keys = {"a"},
+                                     .state_keys = {"s0"},
+                                     .position = 32}),
+                  ErrorCode::OK)
+            << mode;
+        EXPECT_EQ(promoted->ExportSnapshotTable().lru,
+                  (std::vector<std::string>{leaf, "st/sib", root}))
+            << mode;
+    }
 }
 
 TEST_F(MasterServiceSnapshotHATest, BatchCommitReplays) {

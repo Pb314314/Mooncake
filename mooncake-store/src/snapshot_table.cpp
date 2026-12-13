@@ -1,6 +1,7 @@
 #include "snapshot_table.h"
 
 #include <algorithm>
+#include <cassert>
 #include <chrono>
 #include <tuple>
 
@@ -64,6 +65,37 @@ SnapshotTable::SnapshotTable(size_t tombstone_cap, size_t deferred_touches)
       epoch_(std::chrono::system_clock::now().time_since_epoch().count()),
       deferred_(deferred_touches) {}
 
+void SnapshotTable::SetRankMode(RankMode mode, uint64_t read_ttl_ms,
+                                std::function<int64_t()> now_ms) {
+    assert(nodes_.empty());
+    rank_mode_ = mode;
+    // Capped so a read rank does not wrap.
+    read_ttl_ms_ = std::min(read_ttl_ms, kMaxReadTtlMs);
+    now_ms_ = now_ms ? std::move(now_ms) : [] {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    };
+}
+
+uint64_t SnapshotTable::UseRank(bool read) const {
+    if (rank_mode_ == RankMode::kClock) return ++clock_;
+    const uint64_t now = static_cast<uint64_t>(std::max<int64_t>(0, now_ms_()));
+    return read ? now + read_ttl_ms_ : now;
+}
+
+void SnapshotTable::RankState(Node& node, uint64_t rank) {
+    RaiseTo(node.subtree_used, rank);
+    // An equal rank refiles too: ties go in last-use order.
+    if (rank_mode_ == RankMode::kReadDeadline && rank < node.last_used) {
+        return;
+    }
+    node.last_used = rank;
+    auto entry = lru_.extract(node.lru_it);
+    entry.key() = rank;
+    node.lru_it = lru_.insert(lru_.end(), std::move(entry));
+}
+
 const SnapshotTable::Node* SnapshotTable::Find(const std::string& id) const {
     auto it = nodes_.find(id);
     return it == nodes_.end() ? nullptr : &it->second;
@@ -95,7 +127,7 @@ std::optional<SnapshotNodeRecord> SnapshotTable::RecordOf(
                               .position = node->position};
 }
 
-void SnapshotTable::Touch(const std::string& id) {
+void SnapshotTable::Touch(const std::string& id, bool read) {
     ApplyDeferredTouches();
     std::vector<Node*> chain;
     for (auto it = nodes_.find(id); it != nodes_.end();
@@ -107,14 +139,14 @@ void SnapshotTable::Touch(const std::string& id) {
     for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
         Node& node = **it;
         if (*it == chain.front() || (!node.kv_prefix && node.has_state)) {
-            TouchOne(node);
+            TouchOne(node, read);
         }
     }
 }
 
-void SnapshotTable::TouchNode(const std::string& id) {
+void SnapshotTable::TouchNode(const std::string& id, bool read) {
     ApplyDeferredTouches();
-    TouchOne(nodes_.at(id));
+    TouchOne(nodes_.at(id), read);
 }
 
 bool SnapshotTable::TouchShared(const std::string& id, bool node_only) const {
@@ -125,7 +157,7 @@ bool SnapshotTable::TouchShared(const std::string& id, bool node_only) const {
         if (!n->kv_prefix && n->has_state) return false;
     }
     // kv_leaves_ is re-sorted by LruVictim.
-    RaiseTo(node->subtree_used, ++clock_);
+    RaiseTo(node->subtree_used, UseRank(/*read=*/true));
     return true;
 }
 
@@ -142,13 +174,17 @@ bool SnapshotTable::TouchDeferred(const std::string& id) const {
         slot = deferred_size_.fetch_add(n, std::memory_order_relaxed);
         if (slot + n > deferred_.size()) return false;
     }
-    // Touch's clocks: root first, the target newest.
+    // Touch's clocks: root first, the target newest. They order the queue;
+    // kReadDeadline ranks every node of the use alike.
     const uint64_t last =
         clock_.fetch_add(n + target->kv_prefix) + n + target->kv_prefix;
+    const bool clock = rank_mode_ == RankMode::kClock;
+    const uint64_t rank = clock ? 0 : UseRank(/*read=*/true);
     for (size_t i = 0; i < n; ++i) {
-        deferred_[slot + i] = {states[i], last - target->kv_prefix - i};
+        const uint64_t c = last - target->kv_prefix - i;
+        deferred_[slot + i] = {states[i], c, clock ? c : rank};
     }
-    if (target->kv_prefix) RaiseTo(target->subtree_used, last);
+    if (target->kv_prefix) RaiseTo(target->subtree_used, clock ? last : rank);
     return true;
 }
 
@@ -165,23 +201,18 @@ void SnapshotTable::ApplyDeferredTouches() {
     for (auto it = deferred_.begin(); it != deferred_.begin() + n; ++it) {
         if (it->node != nullptr) {
             // Only this table's nodes are queued.
-            Node& node = const_cast<Node&>(*it->node);
-            node.last_used = it->clock;
-            RaiseTo(node.subtree_used, it->clock);
-            lru_.splice(lru_.begin(), lru_, node.lru_it);
+            RankState(const_cast<Node&>(*it->node), it->rank);
         }
         *it = {};
     }
     deferred_size_.store(0, std::memory_order_relaxed);
 }
 
-void SnapshotTable::TouchOne(Node& node) {
+void SnapshotTable::TouchOne(Node& node, bool read) {
     if (node.kv_prefix) {
-        RaiseTo(node.subtree_used, ++clock_);
+        RaiseTo(node.subtree_used, UseRank(read));
     } else if (node.has_state) {
-        node.last_used = ++clock_;
-        RaiseTo(node.subtree_used, node.last_used);
-        lru_.splice(lru_.begin(), lru_, node.lru_it);
+        RankState(node, UseRank(read));
     }
 }
 
@@ -191,9 +222,9 @@ const std::string* SnapshotTable::LruVictim(int64_t now_ms) {
         return node.lease_until_ms.load(std::memory_order_acquire) > now_ms;
     };
     const std::string* victim = nullptr;
-    for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) {
-        if (!leased(nodes_.at(*it))) {
-            victim = &*it;
+    for (auto& entry : lru_) {
+        if (!leased(nodes_.at(entry.second))) {
+            victim = &entry.second;
             break;
         }
     }
@@ -227,6 +258,11 @@ void SnapshotTable::Lease(const std::string& id, int64_t until_ms) const {
 void SnapshotTable::Insert(const SnapshotCommitRequest& request,
                            const TenantId& tenant) {
     ApplyDeferredTouches();
+    InsertAt(request, tenant, UseRank(/*read=*/false));
+}
+
+void SnapshotTable::InsertAt(const SnapshotCommitRequest& request,
+                             const TenantId& tenant, uint64_t rank) {
     const std::string& id = request.id;
     EraseTombstone(id);
     if (!request.parent.empty()) {
@@ -245,13 +281,12 @@ void SnapshotTable::Insert(const SnapshotCommitRequest& request,
     node.position = request.position;
     node.aliases = request.aliases;
     node.kv_prefix = IsKvPrefix(id);
-    node.last_used = ++clock_;
-    node.subtree_used.store(node.last_used, std::memory_order_relaxed);
+    node.last_used = rank;
+    node.subtree_used.store(rank, std::memory_order_relaxed);
     if (node.kv_prefix) {
-        node.leaf_it = kv_leaves_.emplace(node.last_used, id);
+        node.leaf_it = kv_leaves_.emplace(rank, id);
     } else {
-        lru_.push_front(id);
-        node.lru_it = lru_.begin();
+        node.lru_it = lru_.emplace_hint(lru_.end(), rank, id);
     }
     for (const auto& alias : node.aliases) {
         aliases_[alias].push_back(id);
@@ -265,9 +300,8 @@ void SnapshotTable::AttachState(const std::string& id,
     Node& node = nodes_.at(id);
     node.state_keys = std::move(state_keys);
     node.has_state = true;
-    node.last_used = ++clock_;
-    lru_.push_front(id);
-    node.lru_it = lru_.begin();
+    node.last_used = UseRank(/*read=*/false);
+    node.lru_it = lru_.emplace_hint(lru_.end(), node.last_used, id);
 }
 
 void SnapshotTable::DropStateOnly(const std::string& id, Node& node,
@@ -544,6 +578,14 @@ std::vector<std::string> SnapshotTable::Import(
             order.insert(order.end(), it->second.begin(), it->second.end());
         }
     }
+    // kReadDeadline: the image's LRU order as ranks 1, 2, ... (below any use
+    // from now on), given at insertion since ranks only grow.
+    std::unordered_map<std::string_view, uint64_t> restored_rank;
+    if (rank_mode_ == RankMode::kReadDeadline) {
+        for (size_t i = 0; i < image.lru.size(); ++i) {
+            restored_rank.emplace(image.lru[i], i + 1);
+        }
+    }
     std::vector<std::string> dropped;
     for (const auto* entry : order) {
         const SnapshotNodeRecord& record = *entry;
@@ -560,14 +602,20 @@ std::vector<std::string> SnapshotTable::Import(
             has_state = false;
             dropped.push_back(record.id);
         }
-        Insert({.id = record.id,
-                .parent = record.parent,
-                .keys = record.keys,
-                .state_keys =
-                    has_state ? record.state_keys : std::vector<std::string>{},
-                .aliases = record.aliases,
-                .position = record.position},
-               tenant);
+        uint64_t rank =
+            rank_mode_ == RankMode::kClock ? UseRank(/*read=*/false) : 0;
+        if (auto it = restored_rank.find(record.id);
+            it != restored_rank.end()) {
+            rank = it->second;
+        }
+        InsertAt({.id = record.id,
+                  .parent = record.parent,
+                  .keys = record.keys,
+                  .state_keys = has_state ? record.state_keys
+                                          : std::vector<std::string>{},
+                  .aliases = record.aliases,
+                  .position = record.position},
+                 tenant, rank);
         Node& node = nodes_.at(record.id);
         node.restored = true;
         ++restored_;
@@ -576,9 +624,11 @@ std::vector<std::string> SnapshotTable::Import(
             lru_.erase(node.lru_it);
         }
     }
-    for (const auto& id : image.lru) {
-        if (auto it = nodes_.find(id); it != nodes_.end()) {
-            TouchOne(it->second);
+    if (rank_mode_ == RankMode::kClock) {
+        for (const auto& id : image.lru) {
+            if (auto it = nodes_.find(id); it != nodes_.end()) {
+                TouchOne(it->second, /*read=*/false);
+            }
         }
     }
     std::vector<std::string> leaves;

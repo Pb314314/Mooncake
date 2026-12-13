@@ -35,26 +35,43 @@ feature: puts, eviction and removal take no snapshot path.
     frees leaves only, so the resumable positions of a prefix are always one
     run from 0.
 - **Eviction.** One LRU over all snapshots, run by the eviction thread under
-  memory pressure after ordinary object eviction. Freeing a node releases its
-  references; the objects then go through normal eviction. A freed id leaves
-  a tombstone `id -> parent` for hint walks.
+  memory pressure after ordinary object eviction: the victim is the
+  unleased state or `kv_prefix` leaf of lowest rank (see Rank). Freeing a
+  node releases its references; the objects then go through normal
+  eviction. A freed id leaves a tombstone `id -> parent` for hint walks.
 - **Recency.** A use touches the used node: an engine match (`touch=True`)
   its hit, a commit the committed node. A node that is not a victim
   candidate yet (a `kv_prefix` node with children) is ordered, once it
-  becomes one, by the last use of it or of any descendant. So a `kv_prefix`
-  use moves only the used node's clock, and a freed node passes its clock
-  to its parent: the same victims, in the same order, as touching the whole
-  chain. `--snapshot_state_touch` chooses how a use (engine match and commit
-  alike) treats the states on the chain: `node` (default: only the used
-  node is touched; a state that later turns only pass through ages from its
-  own last use, so superseded states and fork points kept hot only by their
-  descendants' uses are evicted earlier, and more conversations fit; vLLM's
-  HBM snapshot cache ranks hybrid states the same way, as vLLM's block mode
-  does), `chain` (every state on the chain is moved at the use, the node
-  newest, so a shared prefix such as a system prompt is refreshed by every
-  request that resumes deeper) or `deferred` (the same victims and order as
-  `chain`; an engine match takes the clocks in its shared hold and queues
-  the states, and the next mutation of the table applies the queue first).
+  becomes one, by the highest rank of it or of any descendant. So a
+  `kv_prefix` use raises only the used node's rank, and a freed node passes
+  its rank to its parent: the same victims, in the same order, as touching
+  the whole chain. `--snapshot_state_touch` chooses how a use (engine match
+  and commit alike) treats the states on the chain: `node` (default: only
+  the used node is touched; a state that later turns only pass through ages
+  from its own last use, so superseded states and fork points kept hot only
+  by their descendants' uses are evicted earlier, and more conversations
+  fit; vLLM's HBM snapshot cache ranks hybrid states the same way, as vLLM's
+  block mode does), `chain` (every state on the chain is moved at the use,
+  the node newest, so a shared prefix such as a system prompt is refreshed
+  by every request that resumes deeper) or `deferred` (the same victims and
+  order as `chain`; an engine match takes the clocks in its shared hold and
+  queues the states, and the next mutation of the table applies the queue
+  first).
+- **Rank.** A use raises the rank of each node it touches (see Recency) and
+  never lowers it. `--snapshot_rank_mode` says what a use ranks at:
+  - `read_deadline` (default): steady-clock milliseconds. A commit ranks at
+    its time, an engine match (`touch=True`) at its time +
+    `--default_kv_lease_ttl`, the deadline of the read lease it grants. A
+    re-commit of a node that has state is a read of that node alone (the
+    store leases a key put again, not its prefix); the rest of its touch
+    ranks as a commit. This is the order of the store's KV lease index,
+    which evicts never-read objects first: a node read at time `t` outlives
+    every node only committed before `t + ttl`, so a prefix read again is
+    kept over the unread tails committed on it within the ttl, and the tail
+    of a conversation nobody resumed goes first. Uses within one millisecond
+    rank alike (states that tie go in last-use order).
+  - `clock`: a logical clock, commit and match alike: the latest use goes
+    last, so a fresh commit outlives an older read. For rollback and A/B.
 - **Pending objects.** An object put under a registered `key_prefixes` entry
   is kept from ordinary eviction until a commit references it, or for
   `--snapshot_pending_timeout_ms` after its PutEnd.
@@ -239,9 +256,9 @@ One reader-writer lock guards the table of every namespace.
 | eviction | exclusive in chunks of `--snapshot_evict_hold_us`, only for bytes the table holds (not objects only a commit in flight references); object releases after each chunk |
 | register, clear, HA export and restore | exclusive |
 
-A `kv_prefix` touch only raises the node's clock. The leaf index is kept in
-the order of the clocks the leaves had when indexed, and the eviction thread
-re-sorts a leaf when it reaches one whose clock has moved since. Queued
+A `kv_prefix` touch only raises the node's rank. The leaf index is kept in
+the order of the ranks the leaves had when indexed, and the eviction thread
+re-sorts a leaf when it reaches one whose rank has moved since. Queued
 `deferred` touches are applied in clock order before the next change to the
 table or export. The lock prefers readers: routers matching in a tight
 loop can hold off commits and eviction.
@@ -255,6 +272,7 @@ loop can hold off commits and eviction.
 | `--snapshot_evict_hold_us` | 500 | snapshot eviction and batch commits release the lock after about this long |
 | `--default_kv_lease_ttl` | 10000 (ms) | the store's read lease, also the lease of a `touch=True` hit |
 | `--snapshot_state_touch` | `node` | how a use refreshes the states on its chain: `node` (the used node only), `chain` (every state on the chain) or `deferred` (the same order as `chain`, engine matches off the exclusive lock); see Recency |
+| `--snapshot_rank_mode` | `read_deadline` | what a use ranks the nodes it touches at: `read_deadline` (a commit at its time; an engine match, or a re-commit of a node with state for that node alone, at its time + `--default_kv_lease_ttl`) or `clock` (the latest use goes last); see Rank |
 
 ## High availability
 
@@ -264,5 +282,7 @@ it, re-takes the object references, drops nodes whose objects are missing,
 and matches a restored node only once its objects are readable. Leases and
 tombstones are soft state and are not replicated: after a failover a stale
 hint falls back to a plain search, and LRU order (updated on standbys by
-mutations only, not by matches) is approximate. A checkpoint applies queued
-`deferred` touches before it exports the order.
+mutations only, not by matches) is approximate. Ranks are not replicated
+either: a restore ranks the image's nodes 1, 2, ... in its LRU order, below
+any later use, so no read credit outlives a failover. A checkpoint applies
+queued `deferred` touches before it exports the order.

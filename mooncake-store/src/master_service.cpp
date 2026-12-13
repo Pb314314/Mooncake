@@ -557,6 +557,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
     }
     weight_manager_.SetImportIdleTimeoutMs(
         config.weight_import_idle_timeout_ms);
+    snapshot_table_.SetRankMode(SnapshotRankModeFlag(), default_kv_lease_ttl_);
 
     // Initialize the HTTP metadata key prefix from its component-owned
     // startup configuration.
