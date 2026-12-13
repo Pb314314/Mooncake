@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -2413,6 +2414,49 @@ TEST(SnapshotTableTest, LostDrainEndsWithinItsStartBound) {
         const auto* n = table.Find(node);
         EXPECT_TRUE(n == nullptr || !table.Doomed(node)) << node;
     }
+}
+
+// Between a drain's scan and its frees, a hint walk skips the nodes the
+// scan doomed (or whose ancestor it doomed) and the states it found lost,
+// as the search does.
+TEST(SnapshotTableTest, HintSkipsNodesTheDrainFoundLost) {
+    SnapshotTable table(0);
+    ASSERT_TRUE(table.Register(Spec("m", "st", 32, "state")));
+    // H(1) -> H(3) (state S) -> H(5) (KV K) -> H(7).
+    const std::vector<std::array<std::string, 3>> chain{
+        {"st/" + H(1), "k1", "s1"},
+        {"st/" + H(3), "k3", "S"},
+        {"st/" + H(5), "K", "s5"},
+        {"st/" + H(7), "k7", "s7"}};
+    for (size_t i = 0; i < chain.size(); ++i) {
+        table.Insert({.id = chain[i][0],
+                      .parent = i == 0 ? "" : chain[i - 1][0],
+                      .keys = {chain[i][1]},
+                      .state_keys = {chain[i][2]},
+                      .position = 32 * (i + 1)},
+                     TenantId::Default());
+    }
+    const auto readable = [](const TenantId&, const std::string&) {
+        return true;
+    };
+    auto request = MatchRequest("m", 8, 129);
+    request.hint_position = 128;
+    auto response = table.Match(request, readable);
+    EXPECT_EQ(response.hint_used, "resolved");
+    EXPECT_EQ(response.m_tokens, 128u);
+
+    const std::unordered_set<std::string> lost{
+        TenantId::Default().MakeScopedKey("K"),
+        TenantId::Default().MakeScopedKey("S")};
+    SnapshotTable::Effects effects;
+    // The scan's budget: a unit per node and per key.
+    ASSERT_TRUE(table.ObjectsLostSome(lost, 3 * chain.size(), &effects));
+    ASSERT_TRUE(effects.changed.empty());
+    ASSERT_TRUE(table.Doomed(chain[3][0]));
+    response = table.Match(request, readable);
+    EXPECT_EQ(response.hint_used, "walked");
+    EXPECT_EQ(response.m_tokens, 32u);
+    EXPECT_EQ(response.snapshot_id, chain[0][0]);
 }
 
 // Holders of the shared lock take their clocks and queue slots in either
