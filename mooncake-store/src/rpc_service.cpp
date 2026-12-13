@@ -1,10 +1,13 @@
 #include "rpc_service.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <string_view>
 #include <type_traits>
 
+#include <gflags/gflags.h>
 #include <ylt/coro_rpc/coro_rpc_server.hpp>
 #include <ylt/util/tl/expected.hpp>
 
@@ -17,8 +20,87 @@
 #include "common/scoped_vlog_timer.h"
 #include "version.h"
 
+DECLARE_uint32(put_start_eviction_wait_ms);
+
 namespace mooncake {
 namespace {
+
+// With --put_start_eviction_wait_ms > 0, PutStart keys that fail with
+// NO_AVAILABLE_HANDLE wait for an eviction round that started after the
+// failure, then retry once.
+struct PutRetryStats {
+    std::atomic<uint64_t> waits{0};
+    std::atomic<uint64_t> served{0};
+    std::atomic<uint64_t> retried_keys{0};
+    std::atomic<uint64_t> retry_successes{0};
+    std::atomic<uint64_t> wait_us_total{0};
+    std::atomic<uint64_t> wait_us_max{0};
+    std::atomic<int64_t> last_log_ms{0};
+};
+PutRetryStats g_put_retry_stats;
+
+void WaitForEvictionAfterPutFailure(MasterService& master_service) {
+    const auto start = std::chrono::steady_clock::now();
+    const bool served = master_service.WaitForMemEvictionRound(
+        master_service.MemAllocFailureEpoch(),
+        std::chrono::milliseconds(FLAGS_put_start_eviction_wait_ms));
+    const auto wait_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start)
+            .count());
+    auto& stats = g_put_retry_stats;
+    stats.waits.fetch_add(1, std::memory_order_relaxed);
+    if (served) stats.served.fetch_add(1, std::memory_order_relaxed);
+    stats.wait_us_total.fetch_add(wait_us, std::memory_order_relaxed);
+    uint64_t max_us = stats.wait_us_max.load(std::memory_order_relaxed);
+    while (wait_us > max_us &&
+           !stats.wait_us_max.compare_exchange_weak(max_us, wait_us)) {
+    }
+}
+
+// Logs the cumulative stats at most once a second.
+void RecordPutRetry(size_t retried, size_t succeeded) {
+    auto& stats = g_put_retry_stats;
+    stats.retried_keys.fetch_add(retried, std::memory_order_relaxed);
+    stats.retry_successes.fetch_add(succeeded, std::memory_order_relaxed);
+    const int64_t now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    int64_t last = stats.last_log_ms.load(std::memory_order_relaxed);
+    if (now_ms - last < 1000 ||
+        !stats.last_log_ms.compare_exchange_strong(last, now_ms)) {
+        return;
+    }
+    const uint64_t waits = stats.waits.load(std::memory_order_relaxed);
+    const uint64_t wait_us_total =
+        stats.wait_us_total.load(std::memory_order_relaxed);
+    LOG(INFO) << "[PUT-RETRY] waits=" << waits
+              << " served=" << stats.served.load(std::memory_order_relaxed)
+              << " retried_keys="
+              << stats.retried_keys.load(std::memory_order_relaxed)
+              << " retry_successes="
+              << stats.retry_successes.load(std::memory_order_relaxed)
+              << " wait_us_avg=" << (waits ? wait_us_total / waits : 0)
+              << " wait_us_max="
+              << stats.wait_us_max.load(std::memory_order_relaxed);
+}
+
+// Runs a first PutStart attempt with its put_start_alloc_failures increments
+// held back in `alloc_failures`: they count only if the key is not retried.
+template <typename Fn>
+auto PutStartDeferringAllocFailures(Fn&& put_start, int64_t& alloc_failures) {
+    MasterService::DeferredPutStartAllocFailures deferred;
+    auto result = put_start();
+    alloc_failures = deferred.count();
+    return result;
+}
+
+void CountPutStartAllocFailures(int64_t count) {
+    if (count > 0) {
+        MasterMetricManager::instance().inc_put_start_alloc_failures(count);
+    }
+}
 
 tl::expected<TenantId, ErrorCode> ResolveRequestTenantId(std::string_view raw) {
     TenantId tenant_id{std::string(raw)};
@@ -471,16 +553,29 @@ WrappedMasterService::PutStart(const UUID& client_id, const std::string& key,
                                const uint64_t slice_length,
                                const ReplicateConfig& config,
                                const std::string& tenant_id) {
+    auto put_start = [&] {
+        return WithWriteTenant(
+            tenant_id, master_service_.IsTenantQuotaEnabled(),
+            [&](const TenantId& resolved_tenant_id) {
+                return master_service_.PutStart(
+                    client_id, key, resolved_tenant_id, slice_length, config);
+            });
+    };
     auto result = execute_rpc(
         "PutStart",
         [&] {
-            return WithWriteTenant(tenant_id,
-                                   master_service_.IsTenantQuotaEnabled(),
-                                   [&](const TenantId& resolved_tenant_id) {
-                                       return master_service_.PutStart(
-                                           client_id, key, resolved_tenant_id,
-                                           slice_length, config);
-                                   });
+            if (FLAGS_put_start_eviction_wait_ms == 0) return put_start();
+            int64_t alloc_failures = 0;
+            auto first =
+                PutStartDeferringAllocFailures(put_start, alloc_failures);
+            if (first || first.error() != ErrorCode::NO_AVAILABLE_HANDLE) {
+                CountPutStartAllocFailures(alloc_failures);
+                return first;
+            }
+            WaitForEvictionAfterPutFailure(master_service_);
+            auto retried = put_start();
+            RecordPutRetry(1, retried ? 1 : 0);
+            return retried;
         },
         [&](auto& timer) {
             timer.LogRequest("client_id=", client_id, ", key=", key,
@@ -557,6 +652,23 @@ WrappedMasterService::BatchPutStart(const UUID& client_id,
     auto resolved_tenant_id = ResolveTenantIdForWrite(
         tenant_id, master_service_.IsTenantQuotaEnabled());
 
+    const bool retry_no_handle = FLAGS_put_start_eviction_wait_ms > 0;
+    std::vector<int64_t> alloc_failures(keys.size(), 0);
+    // Same-node mode sets preferred_segment once the first key succeeds; the
+    // retry reuses it.
+    ReplicateConfig key_config = config;
+    auto put_start = [&](size_t i) {
+        key_config.SetKeyIds(config, i);
+        return master_service_.PutStart(client_id, keys[i],
+                                        resolved_tenant_id.value(),
+                                        slice_lengths[i], key_config);
+    };
+    auto first_put_start = [&](size_t i) {
+        if (!retry_no_handle) return put_start(i);
+        return PutStartDeferringAllocFailures([&] { return put_start(i); },
+                                              alloc_failures[i]);
+    };
+
     if (keys.size() != slice_lengths.size()) {
         LOG(ERROR) << "BatchPutStart: keys.size()=" << keys.size()
                    << " != slice_lengths.size()=" << slice_lengths.size();
@@ -573,12 +685,8 @@ WrappedMasterService::BatchPutStart(const UUID& client_id,
         results.assign(keys.size(),
                        tl::make_unexpected(resolved_tenant_id.error()));
     } else if (config.prefer_alloc_in_same_node) {
-        ReplicateConfig new_config = config;
         for (size_t i = 0; i < keys.size(); ++i) {
-            new_config.SetKeyIds(config, i);
-            auto result = master_service_.PutStart(
-                client_id, keys[i], resolved_tenant_id.value(),
-                slice_lengths[i], new_config);
+            auto result = first_put_start(i);
             results.emplace_back(result);
             if ((i == 0) && result.has_value()) {
                 std::string preferred_segment;
@@ -592,17 +700,36 @@ WrappedMasterService::BatchPutStart(const UUID& client_id,
                     }
                 }
                 if (!preferred_segment.empty()) {
-                    new_config.preferred_segment = preferred_segment;
+                    key_config.preferred_segment = preferred_segment;
                 }
             }
         }
     } else {
-        ReplicateConfig key_config = config;
         for (size_t i = 0; i < keys.size(); ++i) {
-            key_config.SetKeyIds(config, i);
-            results.emplace_back(master_service_.PutStart(
-                client_id, keys[i], resolved_tenant_id.value(),
-                slice_lengths[i], key_config));
+            results.emplace_back(first_put_start(i));
+        }
+    }
+
+    if (retry_no_handle && resolved_tenant_id) {
+        std::vector<size_t> no_handle;
+        int64_t final_alloc_failures = 0;
+        for (size_t i = 0; i < results.size(); ++i) {
+            if (!results[i] &&
+                results[i].error() == ErrorCode::NO_AVAILABLE_HANDLE) {
+                no_handle.push_back(i);
+            } else {
+                final_alloc_failures += alloc_failures[i];
+            }
+        }
+        CountPutStartAllocFailures(final_alloc_failures);
+        if (!no_handle.empty()) {
+            WaitForEvictionAfterPutFailure(master_service_);
+            size_t succeeded = 0;
+            for (size_t i : no_handle) {
+                results[i] = put_start(i);
+                if (results[i]) ++succeeded;
+            }
+            RecordPutRetry(no_handle.size(), succeeded);
         }
     }
 

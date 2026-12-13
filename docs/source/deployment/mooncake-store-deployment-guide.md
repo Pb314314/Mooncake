@@ -830,6 +830,8 @@ mooncake_master \
 | `--allow_evict_soft_pinned_objects` | `true` | Allow evicting soft-pinned objects |
 | `--eviction_ratio` | `0.05` | Fraction evicted at high watermark |
 | `--eviction_high_watermark_ratio` | `0.90` | Usage ratio triggering eviction |
+| `--put_start_eviction_wait_ms` | `0` | If > 0, a memory allocation failure wakes the eviction thread, and a `PutStart`/`BatchPutStart` key that fails with `NO_AVAILABLE_HANDLE` waits up to this long for an eviction round that started after the failure, then retries once; `0` disables both |
+| `--put_start_eviction_min_gap_ms` | `1` | Minimum gap between eviction rounds started early by allocation failures (at most the 10 ms round interval) |
 | `--client_ttl` | `10` s | Seconds before a silent client is considered disconnected |
 
 ### Tenant Quota

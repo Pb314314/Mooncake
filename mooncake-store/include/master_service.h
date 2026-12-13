@@ -129,6 +129,34 @@ class MasterService {
         return tenant_quota_policy_.get();
     }
 
+    // Memory allocation failures that asked for eviction so far.
+    uint64_t MemAllocFailureEpoch() const {
+        return mem_alloc_failure_epoch_.load();
+    }
+    // Waits until an eviction round that started once the failure epoch had
+    // reached `epoch` has finished, or `timeout`. Holds no master lock.
+    // Returns whether such a round finished (false on timeout or shutdown).
+    bool WaitForMemEvictionRound(uint64_t epoch,
+                                 std::chrono::milliseconds timeout);
+    // While alive, PutStart calls on this thread add their
+    // put_start_alloc_failures increments here instead of to the metric, so a
+    // caller that retries can count each request once.
+    class DeferredPutStartAllocFailures {
+       public:
+        DeferredPutStartAllocFailures();
+        ~DeferredPutStartAllocFailures();
+        DeferredPutStartAllocFailures(const DeferredPutStartAllocFailures&) =
+            delete;
+        DeferredPutStartAllocFailures& operator=(
+            const DeferredPutStartAllocFailures&) = delete;
+        void Add() { ++count_; }
+        int64_t count() const { return count_; }
+
+       private:
+        DeferredPutStartAllocFailures* prev_;
+        int64_t count_ = 0;
+    };
+
     WeightMetadataStore::Result<WeightRevisionLease> AcquireWeightRevisionLease(
         const AcquireWeightRevisionLeaseRequest& request);
     WeightMetadataStore::Result<WeightRevisionLease> RenewWeightRevisionLease(
@@ -1550,6 +1578,14 @@ class MasterService {
 
     // Eviction thread function
     void EvictionThreadFunc();
+    // Records a memory allocation failure and wakes the eviction thread.
+    void NoteMemAllocFailure();
+    void PublishMemEvictionRound(uint64_t round_epoch);
+    // Wakes the eviction thread and PutStart waiters, e.g. on shutdown.
+    void WakeEvictionWaiters();
+    // Sleeps until the next eviction round; a memory allocation failure
+    // after `round_epoch` was read starts it early.
+    void WaitForNextEvictionRound(uint64_t round_epoch);
     void NofHeartbeatThreadFunc();
     bool TryUnmountNoFSegmentByHeartbeat(
         const MountedNoFSegmentSnapshot& snapshot,
@@ -1635,6 +1671,15 @@ class MasterService {
         false};  // Set to trigger memory eviction when allocation fails
     std::atomic<bool> need_nof_eviction_{
         false};  // Set to trigger NoF eviction when allocation fails
+    // Memory allocation failures (see NoteMemAllocFailure), and the failure
+    // epoch read at the start of the last finished eviction round.
+    std::atomic<uint64_t> mem_alloc_failure_epoch_{0};
+    // Guarded by eviction_round_mutex_.
+    uint64_t mem_eviction_served_epoch_ = 0;
+    std::mutex eviction_wake_mutex_;
+    std::condition_variable eviction_wake_cv_;
+    std::mutex eviction_round_mutex_;
+    std::condition_variable eviction_round_cv_;
     const double eviction_ratio_;                 // in range [0.0, 1.0]
     const double eviction_high_watermark_ratio_;  // in range [0.0, 1.0]
     const double nof_eviction_ratio_;             // in range [0.0, 1.0]
