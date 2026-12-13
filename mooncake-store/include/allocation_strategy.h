@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -87,6 +88,7 @@ class AllocatorManager {
     bool removeAllocator(
         const std::string& name,
         const std::shared_ptr<SegmentAllocatorRegistration>& registration) {
+        assert(!shared_);
         auto it = allocators_.find(name);
         if (it == allocators_.end()) {
             return false;
@@ -119,6 +121,7 @@ class AllocatorManager {
     };
 
     bool replaceAllocators(const std::vector<Replacement>& replacements) {
+        assert(!shared_);
         std::vector<decltype(allocators_)::mapped_type::iterator> targets;
         targets.reserve(replacements.size());
         for (const auto& replacement : replacements) {
@@ -144,6 +147,7 @@ class AllocatorManager {
 
     AllocatorManager Snapshot(
         const std::unordered_map<std::string, UUID>* owners = nullptr) const {
+        assert(!shared_);
         AllocatorManager snapshot;
         snapshot.names_ = names_;
         snapshot.allocators_ = allocators_;
@@ -272,6 +276,7 @@ class AllocatorManager {
     void addRegistration(
         const std::string& name,
         const std::shared_ptr<SegmentAllocatorRegistration>& registration) {
+        assert(!shared_);
         if (!allocators_.contains(name)) {
             names_.push_back(name);
         }

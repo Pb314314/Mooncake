@@ -98,6 +98,12 @@ class PrefetchTaskMasterTest;
  * The recompute lock serializes the capacity snapshot and the corresponding
  * quota-table update. The segment mutex is released before entering the
  * quota table, so these two locks are never nested.
+ *
+ * Three leaf mutexes take no other lock while held:
+ * retaining_client_ids_mutex_ (under client_mutex_), the SegmentManager's
+ * AllocatorSnapshotCache mutex (under segment_mutex_) and the serving-name
+ * cache mutex of a shared allocator snapshot (AllocatorManager::ServingCache,
+ * with or without segment_mutex_).
  */
 
 class MasterService {
