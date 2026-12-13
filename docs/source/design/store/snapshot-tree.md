@@ -50,13 +50,16 @@ feature: puts, eviction and removal take no snapshot path.
   the used node is touched; a state that later turns only pass through ages
   from its own last use, so superseded states and fork points kept hot only
   by their descendants' uses are evicted earlier, and more conversations
-  fit; vLLM's HBM snapshot cache ranks hybrid states the same way, as vLLM's
-  block mode does), `chain` (every state on the chain is moved at the use,
-  the node newest, so a shared prefix such as a system prompt is refreshed
-  by every request that resumes deeper) or `deferred` (the same victims and
-  order as `chain`; an engine match takes the clocks in its shared hold and
-  queues the states, and the next mutation of the table applies the queue
-  first).
+  fit; vLLM's HBM snapshot cache touches the same nodes for hybrid states,
+  but ranks a use when its pin is released, as vLLM's block mode does: the
+  master holds no pins: a match is protected by its read lease, and under
+  the default `read_deadline` it ranks at the match + the lease ttl, a
+  commit at its time; see Rank), `chain` (every state on the chain is moved
+  at the use, the node newest, so a shared prefix such as a system prompt is
+  refreshed by every request that resumes deeper) or `deferred` (the same
+  victims and order as `chain`; an engine match takes the clocks in its
+  shared hold and queues the states, and the next mutation of the table
+  applies the queue first).
 - **Rank.** A use raises the rank of each node it touches (see Recency) and
   never lowers it. `--snapshot_rank_mode` says what a use ranks at:
   - `read_deadline` (default): steady-clock milliseconds. A commit ranks at

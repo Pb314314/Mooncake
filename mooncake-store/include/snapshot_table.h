@@ -223,12 +223,17 @@ class SnapshotTable {
     const Node* Resolve(const std::string& id,
                         const std::string** node_id = nullptr) const;
     std::optional<SnapshotNodeRecord> RecordOf(const std::string& id) const;
-    // Marks `id` and its ancestors recently used, `id` newest (vLLM's HBM
-    // snapshot cache does the same for a finished full-attention request).
+    // Marks `id` and its ancestors recently used, `id` newest. vLLM's HBM
+    // snapshot cache touches the same nodes for a finished full-attention
+    // request, but ranks them when the request's pin is released (block
+    // mode's order); the master holds no pins, so a use ranks as it happens
+    // (under kReadDeadline: a match at its time + the read lease ttl, which
+    // is what protects it, a commit at its time).
     // `read`: the use is a match (see RankMode), not a commit.
     void Touch(const std::string& id, bool read = false);
-    // Marks `id` alone recently used (vLLM's HBM snapshot cache does the
-    // same for a hybrid state).
+    // Marks `id` alone recently used. vLLM's HBM snapshot cache touches the
+    // same node for a hybrid state, ranked when its pin is released (see
+    // Touch for the master's rank).
     void TouchNode(const std::string& id, bool read = false);
     // A match's Touch (TouchNode if `node_only`) of a kv_prefix `id` whose
     // ancestors hold no state (any kv_prefix `id` if `node_only`), under the

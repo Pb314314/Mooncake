@@ -1801,6 +1801,9 @@ class MasterService {
     // Tests only: runs between an engine match's shared hold and its wait
     // for the exclusive lock.
     std::function<void()> snapshot_match_gap_hook_;
+    // Tests only: runs as a snapshot eviction round starts, with its
+    // allocation_pressure.
+    std::function<void(bool)> snapshot_evict_round_hook_;
     // Tests only, under snapshot_mutex_: engine matches whose hit was gone
     // by the exclusive section, so it searched again.
     uint64_t snapshot_match_researches_{0};

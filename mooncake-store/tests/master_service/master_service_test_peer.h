@@ -213,6 +213,12 @@ class MasterServiceTestPeer {
     static const auto& EvictionThread(const MasterService& service) {
         return service.eviction_thread_;
     }
+    // Starts the eviction thread again after a test stopped it.
+    static void StartEvictionThread(MasterService& service) {
+        service.eviction_running_ = true;
+        service.eviction_thread_ =
+            std::thread(&MasterService::EvictionThreadFunc, &service);
+    }
 
     static auto& LocalSsdManager(MasterService& service) {
         return service.local_ssd_manager_;
@@ -254,15 +260,6 @@ class MasterServiceTestPeer {
     }
     static const auto& NeedMemEviction(const MasterService& service) {
         return service.need_mem_eviction_;
-    }
-    static uint64_t MemAllocFailures(const MasterService& service) {
-        return service.mem_alloc_failures_.load();
-    }
-    // The eviction thread's step after snapshot eviction answered
-    // allocation pressure in a round that started at `round_failures`.
-    static void ClearAnsweredAllocationPressure(MasterService& service,
-                                                uint64_t round_failures) {
-        service.ClearAnsweredAllocationPressure(round_failures);
     }
 
     static auto& NofSegmentManager(MasterService& service) {
@@ -363,6 +360,11 @@ class MasterServiceTestPeer {
     static void SetSnapshotMatchGapHook(MasterService& service,
                                         std::function<void()> hook) {
         service.snapshot_match_gap_hook_ = std::move(hook);
+    }
+    // Without the eviction thread running.
+    static void SetSnapshotEvictRoundHook(MasterService& service,
+                                          std::function<void(bool)> hook) {
+        service.snapshot_evict_round_hook_ = std::move(hook);
     }
     // An eviction chunk in its phases, as SnapshotLruEvict runs them. Caller
     // holds SnapshotMutex: evicts `id` and frees what that frees.

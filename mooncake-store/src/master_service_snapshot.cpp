@@ -756,6 +756,9 @@ bool MasterService::SnapshotPendingProtects(
 uint64_t MasterService::SnapshotLruEvict(bool allocation_pressure,
                                          uint64_t object_released_bytes) {
     if (!snapshot_registered_.load(std::memory_order_relaxed)) return 0;
+    if (snapshot_evict_round_hook_) {
+        snapshot_evict_round_hook_(allocation_pressure);
+    }
     const StorageUsage usage = segment_manager_.GetMemoryUsage();
     const double capacity = static_cast<double>(usage.capacity_bytes);
     const double referenced = static_cast<double>(snapshot_referenced_bytes_);

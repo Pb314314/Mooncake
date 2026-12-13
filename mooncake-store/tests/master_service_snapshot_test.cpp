@@ -1156,7 +1156,6 @@ TEST_F(MasterServiceSnapshotTest, PutFailureEvictsOneRoundNotTheTable) {
 // round, and clears it once no failure is new.
 TEST_F(MasterServiceSnapshotTest, PutFailureDuringARoundKeepsTheSignal) {
     auto service = MakeService();
-    // The rounds are driven here, as the eviction thread runs them.
     MasterServiceTestPeer::EvictionRunning(*service).store(false);
     MasterServiceTestPeer::EvictionThread(*service).join();
     int committed = 0;
@@ -1167,22 +1166,30 @@ TEST_F(MasterServiceSnapshotTest, PutFailureDuringARoundKeepsTheSignal) {
             Commit(*service, "t/n" + std::to_string(committed), "", {key}));
     }
     ASSERT_LT(committed, 32);
-    const auto& need = MasterServiceTestPeer::NeedMemEviction(*service);
-    ASSERT_TRUE(need.load());
-    auto round = [&](bool put_fails_during_round) {
-        const uint64_t round_failures =
-            MasterServiceTestPeer::MemAllocFailures(*service);
-        if (put_fails_during_round) {
-            EXPECT_FALSE(Put(*service, "late"));
-        }
-        EXPECT_GT(MasterServiceTestPeer::SnapshotLruEvict(*service, true, 0),
-                  0u);
-        MasterServiceTestPeer::ClearAnsweredAllocationPressure(*service,
-                                                               round_failures);
-        return need.load();
-    };
-    EXPECT_TRUE(round(true));
-    EXPECT_FALSE(round(false));
+    ASSERT_TRUE(MasterServiceTestPeer::NeedMemEviction(*service).load());
+    // The eviction thread's rounds by allocation pressure; a put fails as
+    // the first one starts.
+    std::mutex mutex;
+    std::vector<bool> pressure;
+    bool late_put = true;
+    MasterServiceTestPeer::SetSnapshotEvictRoundHook(
+        *service, [&](bool allocation_pressure) {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (pressure.empty()) late_put = Put(*service, "late");
+            pressure.push_back(allocation_pressure);
+        });
+    MasterServiceTestPeer::StartEvictionThread(*service);
+    EXPECT_TRUE(WaitFor([&] {
+        std::lock_guard<std::mutex> lock(mutex);
+        return pressure.size() >= 2 && !pressure.back();
+    }));
+    MasterServiceTestPeer::EvictionRunning(*service).store(false);
+    MasterServiceTestPeer::EvictionThread(*service).join();
+    EXPECT_FALSE(late_put);
+    ASSERT_GE(pressure.size(), 2u);
+    EXPECT_TRUE(pressure[0]);
+    EXPECT_TRUE(pressure[1]);
+    EXPECT_FALSE(pressure.back());
 }
 
 TEST_F(MasterServiceSnapshotTest, UnremovableReleasesAreNotEvictedAgain) {
