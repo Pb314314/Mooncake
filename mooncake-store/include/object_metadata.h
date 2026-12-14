@@ -160,6 +160,12 @@ struct ObjectMetadata {
     const bool hard_pinned{false};  // immutable, set at creation
     bool memory_cache_total_accounted{false};
     bool disk_cache_total_accounted{false};
+    // Prefix index (prefix_index.h): a node references the object, so
+    // ordinary eviction skips it and remove/upsert refuse it.
+    bool prefix_index_referenced{false};
+    // Put with ReplicateConfig::prefix_index_pending: kept from eviction
+    // until referenced or --prefix_index_pending_ttl_ms after put_start.
+    bool prefix_index_pending{false};
 
     struct DynamicReplicaRecord {
         std::chrono::system_clock::time_point created_at;

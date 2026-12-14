@@ -55,6 +55,9 @@ enum class SkipReason : uint8_t {
     kExternalEvict,
     // No replica the policy would release.
     kNothingToRelease,
+    // A prefix index node references it, or a commit is about to (a put
+    // with ReplicateConfig::prefix_index_pending).
+    kIndexReferenced,
 };
 
 class EvictionPolicy {

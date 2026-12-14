@@ -106,6 +106,9 @@ struct MasterConfig {
     uint64_t default_kv_soft_pin_ttl;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
     bool allow_evict_soft_pinned_objects;
+    // Prefix index (prefix_index.h); off by default.
+    bool enable_prefix_index = false;
+    uint64_t prefix_index_pending_ttl_ms = DEFAULT_PREFIX_INDEX_PENDING_TTL_MS;
     double eviction_ratio;
     double eviction_high_watermark_ratio;
     double tenant_eviction_high_watermark_ratio;
@@ -251,6 +254,8 @@ class MasterServiceSupervisorConfig {
     double tenant_eviction_high_watermark_ratio =
         DEFAULT_TENANT_EVICTION_HIGH_WATERMARK_RATIO;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
+    bool enable_prefix_index = false;
+    uint64_t prefix_index_pending_ttl_ms = DEFAULT_PREFIX_INDEX_PENDING_TTL_MS;
     std::string rpc_address = "0.0.0.0";
     std::chrono::steady_clock::duration rpc_conn_timeout = std::chrono::seconds(
         0);  // Client connection timeout. 0 = no timeout (infinite)
@@ -346,6 +351,8 @@ class MasterServiceSupervisorConfig {
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
         allow_evict_soft_pinned_objects =
             config.allow_evict_soft_pinned_objects;
+        enable_prefix_index = config.enable_prefix_index;
+        prefix_index_pending_ttl_ms = config.prefix_index_pending_ttl_ms;
         eviction_ratio = config.eviction_ratio;
         eviction_high_watermark_ratio = config.eviction_high_watermark_ratio;
         tenant_eviction_high_watermark_ratio =
@@ -538,6 +545,8 @@ class WrappedMasterServiceConfig {
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
     bool allow_evict_soft_pinned_objects =
         DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS;
+    bool enable_prefix_index = false;
+    uint64_t prefix_index_pending_ttl_ms = DEFAULT_PREFIX_INDEX_PENDING_TTL_MS;
     bool enable_metric_reporting = true;
     uint16_t http_port = 9003;
     double eviction_ratio = DEFAULT_EVICTION_RATIO;
@@ -633,6 +642,8 @@ class WrappedMasterServiceConfig {
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
         allow_evict_soft_pinned_objects =
             config.allow_evict_soft_pinned_objects;
+        enable_prefix_index = config.enable_prefix_index;
+        prefix_index_pending_ttl_ms = config.prefix_index_pending_ttl_ms;
         enable_metric_reporting = config.metrics.enabled;
         http_port = static_cast<uint16_t>(config.metrics.port);
         eviction_ratio = config.eviction_ratio;
@@ -758,6 +769,8 @@ class WrappedMasterServiceConfig {
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
         allow_evict_soft_pinned_objects =
             config.allow_evict_soft_pinned_objects;
+        enable_prefix_index = config.enable_prefix_index;
+        prefix_index_pending_ttl_ms = config.prefix_index_pending_ttl_ms;
         enable_metric_reporting = metrics.enabled;
         http_port = static_cast<uint16_t>(metrics.port);
         eviction_ratio = config.eviction_ratio;
@@ -855,6 +868,8 @@ class MasterServiceConfigBuilder {
     uint64_t max_kv_soft_pin_ttl_ = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
     bool allow_evict_soft_pinned_objects_ =
         DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS;
+    bool enable_prefix_index_ = false;
+    uint64_t prefix_index_pending_ttl_ms_ = DEFAULT_PREFIX_INDEX_PENDING_TTL_MS;
     double eviction_ratio_ = DEFAULT_EVICTION_RATIO;
     double eviction_high_watermark_ratio_ =
         DEFAULT_EVICTION_HIGH_WATERMARK_RATIO;
@@ -933,6 +948,16 @@ class MasterServiceConfigBuilder {
     MasterServiceConfigBuilder& set_allow_evict_soft_pinned_objects(
         bool allow) {
         allow_evict_soft_pinned_objects_ = allow;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_enable_prefix_index(bool enable) {
+        enable_prefix_index_ = enable;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_prefix_index_pending_ttl_ms(uint64_t ms) {
+        prefix_index_pending_ttl_ms_ = ms;
         return *this;
     }
 
@@ -1207,6 +1232,8 @@ class MasterServiceConfig {
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
     bool allow_evict_soft_pinned_objects =
         DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS;
+    bool enable_prefix_index = false;
+    uint64_t prefix_index_pending_ttl_ms = DEFAULT_PREFIX_INDEX_PENDING_TTL_MS;
     double eviction_ratio = DEFAULT_EVICTION_RATIO;
     double eviction_high_watermark_ratio =
         DEFAULT_EVICTION_HIGH_WATERMARK_RATIO;
@@ -1302,6 +1329,8 @@ class MasterServiceConfig {
         max_kv_soft_pin_ttl = config.max_kv_soft_pin_ttl;
         allow_evict_soft_pinned_objects =
             config.allow_evict_soft_pinned_objects;
+        enable_prefix_index = config.enable_prefix_index;
+        prefix_index_pending_ttl_ms = config.prefix_index_pending_ttl_ms;
         eviction_ratio = config.eviction_ratio;
         eviction_high_watermark_ratio = config.eviction_high_watermark_ratio;
         tenant_eviction_high_watermark_ratio =
@@ -1406,6 +1435,8 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
     config.default_kv_soft_pin_ttl = default_kv_soft_pin_ttl_;
     config.max_kv_soft_pin_ttl = max_kv_soft_pin_ttl_;
     config.allow_evict_soft_pinned_objects = allow_evict_soft_pinned_objects_;
+    config.enable_prefix_index = enable_prefix_index_;
+    config.prefix_index_pending_ttl_ms = prefix_index_pending_ttl_ms_;
     config.eviction_ratio = eviction_ratio_;
     config.eviction_high_watermark_ratio = eviction_high_watermark_ratio_;
     config.tenant_eviction_high_watermark_ratio =
@@ -1476,6 +1507,7 @@ struct InProcMasterConfig {
     std::optional<int> http_metadata_port;
     std::optional<uint64_t> default_kv_lease_ttl;
     std::optional<bool> enable_offload;
+    std::optional<bool> enable_prefix_index;
     std::optional<bool> enable_cxl;
     std::optional<std::string> cxl_path;
     std::optional<size_t> cxl_size;
@@ -1495,6 +1527,7 @@ class InProcMasterConfigBuilder {
     std::optional<int> http_metadata_port_ = std::nullopt;
     std::optional<uint64_t> default_kv_lease_ttl_ = std::nullopt;
     std::optional<bool> enable_offload_ = std::nullopt;
+    std::optional<bool> enable_prefix_index_ = std::nullopt;
     std::optional<bool> enable_cxl_ = std::nullopt;
     std::optional<std::string> cxl_path_ = std::nullopt;
     std::optional<size_t> cxl_size_ = std::nullopt;
@@ -1530,6 +1563,11 @@ class InProcMasterConfigBuilder {
 
     InProcMasterConfigBuilder& set_enable_offload(bool enable) {
         enable_offload_ = enable;
+        return *this;
+    }
+
+    InProcMasterConfigBuilder& set_enable_prefix_index(bool enable) {
+        enable_prefix_index_ = enable;
         return *this;
     }
 
@@ -1594,6 +1632,7 @@ inline InProcMasterConfig InProcMasterConfigBuilder::build() const {
     config.http_metadata_port = http_metadata_port_;
     config.default_kv_lease_ttl = default_kv_lease_ttl_;
     config.enable_offload = enable_offload_;
+    config.enable_prefix_index = enable_prefix_index_;
     config.enable_cxl = enable_cxl_;
     config.cxl_path = cxl_path_;
     config.cxl_size = cxl_size_;
