@@ -934,6 +934,11 @@ was built with (the master checks its own):
 
 Ids are at most 4096 bytes, index names 256 and compat tokens 4096.
 
+`PREFIX_INDEX_NODE_KINDS` is `("tip", "checkpoint")`, the node kinds
+`prefix_commit_batch` takes. A client checks it before it sends `kind`: a
+client built before kinds has no such constant, and refuses a node with a
+`kind` field (`INVALID_PARAMS` for every node).
+
 ### create_prefix_index()
 
 ```python
@@ -957,9 +962,18 @@ prefix_commit_batch(name: str, nodes: Sequence[dict]) -> list[int]
 
 Each node is a dict with `id` and optionally `parent` (`None` or empty for a
 root), `keys`, `tail_keys` (`resume="tail"` only), `aliases` (`resume="node"`
-only: ids of earlier positions the node covers, each as long as `id`) and
-`resumable` (see below). Nodes commit in order, so a node may name an earlier
-one in the batch as its parent. Returns one code per node; a failure of the
+only: ids of earlier positions the node covers, each as long as `id`),
+`resumable` (see below) and `kind`. Nodes commit in order, so a node may name
+an earlier one in the batch as its parent.
+
+`kind` is `"checkpoint"` (the default) for a point other chains may fork
+from, or `"tip"` for the latest end of one chain, which later commits of the
+same chain extend. With `resume="tail"`, index eviction takes the tail of a
+tip with exactly one child (the chain moved past it) before any other, then
+the rest in least-recently-used order (see the
+[design page](../../design/store/prefix-index.md#superseded-tails-first)). A
+node stays a checkpoint once any commit names it one (or names no kind); a
+master older than `kind` ignores it. Returns one code per node; a failure of the
 whole call (disabled, unknown index, malformed argument, RPC error) is
 repeated for every node.
 
@@ -1021,7 +1035,8 @@ store.put("chunk-0", chunk0, config)
 store.put("summary-0", summary0, config)
 codes = store.prefix_commit_batch(
     "chat",
-    [{"id": b"c0", "parent": None, "keys": ["chunk-0"], "tail_keys": ["summary-0"]}],
+    [{"id": b"c0", "parent": None, "keys": ["chunk-0"], "tail_keys": ["summary-0"],
+      "kind": "tip"}],
 )
 hit = store.prefix_match("chat", b"c0c1", id_len=2)
 # hit["deepest_index"] == 0

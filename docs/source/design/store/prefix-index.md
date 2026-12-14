@@ -28,11 +28,14 @@ resume point needs.
   with a resume rule and an opaque `compat_token`. Creating it again with
   another rule or token fails with `PREFIX_INDEX_CONFLICT`, so writers with
   different layouts cannot share one by accident.
-- **Node.** `{id, parent, keys, tail_keys, aliases}`. The **id** is an opaque
+- **Node.** `{id, parent, keys, tail_keys, aliases, kind}`. The **id** is an opaque
   byte string the client chooses (say, a hash of the prefix); the **parent**
   is the node before it (empty for a root); **keys** are the objects this step
   adds; **tail_keys** are objects needed only to resume exactly here;
-  **aliases** are ids of earlier positions this node's keys also cover.
+  **aliases** are ids of earlier positions this node's keys also cover;
+  **kind** is `checkpoint` (the default), a point other chains may fork from,
+  or `tip`, the latest end of one chain, which a later commit of the same
+  chain extends. Once any commit names a node a checkpoint, it stays one.
   A node has at most 2048 keys, tail keys and aliases, which bounds one lock
   step. A longer step is split by the client: with `node` into a chain of
   nodes; with `tail` (where every node needs a tail) into *segments*, nodes
@@ -119,8 +122,8 @@ The index evicts what it references, by node:
   node with neither a tail nor children is then freed, and so is each ancestor
   this leaves the same way.
 
-The victim is the unleased node with the lowest rank. A rank is a *read
-deadline*: a commit ranks a node at its time; a leasing match, or a commit of
+Apart from superseded tails (below), the victim is the unleased node with the
+lowest rank. A rank is a *read deadline*: a commit ranks a node at its time; a leasing match, or a commit of
 a node that already exists, at its time plus the KV lease TTL; a node that
 becomes a leaf keeps the latest rank in its subtree. Only the node used is
 touched, so a match is one atomic raise under the shared lock. A leased node
@@ -132,7 +135,8 @@ and watermarks, and a goal in bytes:
 - **Pool rounds (`BatchEvict`).** Ordinary eviction runs first. The index
   then frees the rest of one goal for the whole pool: the round's target ratio
   of the memory in use, minus what the objects released, taking victims
-  across all tenants' indexes in rank order.
+  across all tenants' indexes in victim order. Memory earlier rounds let go
+  of that is not free yet (below) is subtracted too.
 - **Tenant quota rounds (`EvictNamespaceMemory`).** The tenant's objects go
   first, then its own indexes, up to the same byte goal.
 
@@ -142,9 +146,39 @@ replica in use or a managed weight keeps it, and `offload_on_evict` queues it
 for local disk. Either way it counts toward the goal: its memory is ordinary
 eviction's again, and more victims would not free it sooner. A victim whose
 objects hold no memory (shared, on disk only, or lost) counts nothing; a
-round gives up after 64 of them. The index's share of a round is one eviction
+round gives up after 64 of them.
+
+An object kept this way is marked *kept* (a flag in existing metadata
+padding, and a master counter of kept bytes) until its last memory replica
+goes, it is erased, or a node references it again. Pool rounds subtract the
+kept bytes from their goal, so they do not take more victims for memory that
+is already on its way out. Superseded tails make this common: a tail
+superseded a moment ago is usually still under its object lease. Quota
+rounds keep the plain goal: a tenant over its quota needs the bytes now. The index's share of a round is one eviction
 run (one report, so the offload cap applies to it whole), and waits only for
 its own victims' frees.
+
+### Superseded tails first
+
+With `tail`, a client that resumes a conversation commits each turn as a tip
+below the previous one. The previous turn's tail then only serves a request
+that resumes exactly there, which the client no longer sends: the chain has
+moved past it. The tail of a node committed as a `tip` (never as a
+`checkpoint`), with a non-empty tail and exactly one child, is *superseded*.
+The unleased superseded tail of lowest rank is the victim before any other,
+across all the indexes a round covers; the other victims follow in rank
+order. Its eviction drops the tail only: the node's keys and the chain below
+stay.
+
+A fork point (two or more children) is not superseded, nor is a checkpoint:
+a client marks a shared prefix that others continue (a document many
+requests read) as a checkpoint, and its tail keeps its place in rank order.
+A node without a `kind` is a checkpoint, so a client that does not send
+kinds gets rank order alone. With `node` there are no tails.
+
+Supersession is part of a victim's key: a superseded node's key is its rank
+shifted below every rank, and a commit or a drop that changes a node's
+children or kind re-keys that node in the same step. Nothing scans.
 
 ## Relation to existing primitives
 
@@ -173,12 +207,13 @@ commit lag. An expired put is evicted as an ordinary object
 
 ## Cost
 
-- **Off:** `ObjectMetadata` keeps its size (the two flags fill padding; a unit
-  test checks it). Put, remove, upsert, the eviction filter and the round gain
-  a branch on a null pointer or a flag. No lock, thread or allocation.
+- **Off:** `ObjectMetadata` keeps its size (the three flags fill padding; a
+  unit test checks it). Put, remove, upsert, replica removal, the eviction
+  filter and the round gain a branch on a null pointer or a flag. No lock, thread or allocation.
 - **On:** one `PrefixIndexManager`: a node per committed step, a reverse map
   from each referenced object to its nodes (losses without scanning, and the
-  shared-object refcount), and a victim order per index. A tenant's indexes
+  shared-object refcount), a victim order per index, and one counter of kept
+  bytes in the master. A tenant's indexes
   hold at most 1,048,576 nodes (`PREFIX_INDEX_LIMIT` past it). With vLLM's
   node sizes (1.5 to 3 KB of master memory per node) that is 1.5 to 3 GB.
 
@@ -218,6 +253,8 @@ Leases use `--default_kv_lease_ttl`. The limits are listed in the
 | `master_prefix_index_match_hits_total` | counter | Matches that found a node |
 | `master_prefix_index_evicted_nodes_total` | counter | Eviction victims |
 | `master_prefix_index_evicted_bytes_total` | counter | Memory of the objects those victims let go of |
+| `master_prefix_index_superseded_victims_total` | counter | Eviction victims that were superseded tails |
+| `master_prefix_index_kept_bytes` | gauge | Memory eviction let go of that a pin, a lease or a queued offload still holds |
 | `master_prefix_index_pending_expired_total` | counter | Pending puts evicted before a commit referenced them |
 | `master_prefix_indexes` | gauge | Indexes |
 | `master_prefix_index_nodes` | gauge | Nodes held |
