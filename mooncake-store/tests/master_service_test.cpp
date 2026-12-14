@@ -4987,6 +4987,22 @@ TEST_F(MasterServiceTest, PutStartEvictionWaitHoldsNoLockAndStopsWithoutRetry) {
     EXPECT_FALSE(inner.WaitForEvictionSince(inner.MemAllocFailures() - 1));
 }
 
+TEST_F(MasterServiceTest, PutStartEvictionWaitRejectsInvalidConfig) {
+    auto wait_config = [](uint32_t wait_ms) {
+        return MasterServiceConfig::builder().set_put_start_eviction_wait_ms(
+            wait_ms);
+    };
+    EXPECT_THROW(
+        MasterService(wait_config(MAX_PUT_START_EVICTION_WAIT_MS + 1).build()),
+        std::invalid_argument);
+    EXPECT_THROW(
+        MasterService(
+            wait_config(50).set_put_start_eviction_max_waiters(0).build()),
+        std::invalid_argument);
+    EXPECT_THROW(MasterService(wait_config(50).set_eviction_ratio(0.0).build()),
+                 std::invalid_argument);
+}
+
 }  // namespace mooncake::test
 
 int main(int argc, char** argv) {

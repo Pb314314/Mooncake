@@ -583,6 +583,18 @@ MasterService::MasterService(const MasterServiceConfig& config)
         throw std::invalid_argument(
             "Invalid tenant eviction high watermark ratio");
     }
+    if (put_start_eviction_wait_ms_ > MAX_PUT_START_EVICTION_WAIT_MS ||
+        (put_start_eviction_wait_ms_ > 0 &&
+         (put_start_eviction_max_waiters_ == 0 || eviction_ratio_ <= 0.0))) {
+        LOG(ERROR) << "put_start_eviction_wait_ms must be at most "
+                   << MAX_PUT_START_EVICTION_WAIT_MS
+                   << ", and when > 0 needs put_start_eviction_max_waiters > 0 "
+                      "and eviction_ratio > 0, current values: "
+                   << put_start_eviction_wait_ms_ << ", "
+                   << put_start_eviction_max_waiters_ << ", "
+                   << eviction_ratio_;
+        throw std::invalid_argument("Invalid put_start_eviction_wait_ms");
+    }
     // Multi-tenancy is the namespace policy every namespace is created under,
     // so it is in place before the first one is.
     if (enable_multi_tenants_) {
