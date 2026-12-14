@@ -106,6 +106,8 @@ static constexpr double DEFAULT_EVICTION_HIGH_WATERMARK_RATIO = 0.90;
 // the pre-existing behaviour, where only the pool-wide watermark can trigger
 // background eviction. Inert unless enable_multi_tenants is set.
 static constexpr double DEFAULT_TENANT_EVICTION_HIGH_WATERMARK_RATIO = 0.90;
+static constexpr uint32_t DEFAULT_PUT_START_EVICTION_WAIT_MS = 0;  // off
+static constexpr uint32_t DEFAULT_PUT_START_EVICTION_MAX_WAITERS = 8;
 static constexpr double DEFAULT_NOF_EVICTION_RATIO = 0.05;
 static constexpr double DEFAULT_NOF_EVICTION_HIGH_WATERMARK_RATIO = 0.90;
 static constexpr int64_t DEFAULT_MASTER_VIEW_LEASE_TTL_SEC = 5;  // in seconds

@@ -391,6 +391,24 @@ MasterMetricManager::MasterMetricManager()
           "Total size of memory replicas in discarded but not yet released "
           "PutStart operations"),
 
+      // PutStart Eviction Wait Metrics
+      put_start_eviction_waiters_(
+          "master_put_start_eviction_waiters",
+          "Current number of PutStart requests waiting for an eviction round "
+          "after a memory allocation failure"),
+      put_start_eviction_waits_(
+          "master_put_start_eviction_waits_total",
+          "Total number of PutStart requests that waited for an eviction "
+          "round after a memory allocation failure"),
+      put_start_eviction_wait_timeouts_(
+          "master_put_start_eviction_wait_timeouts_total",
+          "Total number of PutStart eviction waits that ended before an "
+          "eviction round finished"),
+      put_start_eviction_retry_successes_(
+          "master_put_start_eviction_retry_successes_total",
+          "Total number of keys whose retry after an eviction wait "
+          "allocated"),
+
       // Promotion-on-hit Metrics
       promotion_in_flight_metric_(
           "master_promotion_in_flight",
@@ -593,6 +611,7 @@ void MasterMetricManager::update_metrics_for_zero_output() {
     mem_cache_nums_.update(0);
     file_cache_nums_.update(0);
     put_start_discarded_staging_size_.update(0);
+    put_start_eviction_waiters_.update(0);
     promotion_in_flight_metric_.update(0);
     weight_active_leases_.update(0);
     weight_pending_operations_.update(0);
@@ -732,6 +751,9 @@ void MasterMetricManager::update_metrics_for_zero_output() {
 
     // Update PutStart Discard Metrics
     put_start_discard_cnt_.inc(0);
+    put_start_eviction_waits_.inc(0);
+    put_start_eviction_wait_timeouts_.inc(0);
+    put_start_eviction_retry_successes_.inc(0);
     put_start_release_cnt_.inc(0);
 
     // Update Histogram (use observe(0) to mark as changed)
@@ -1828,6 +1850,35 @@ int64_t MasterMetricManager::get_put_start_discarded_staging_size() {
     return put_start_discarded_staging_size_.value();
 }
 
+// --- PutStart Eviction Wait Metrics ---
+void MasterMetricManager::inc_put_start_eviction_waiters() {
+    put_start_eviction_waiters_.inc();
+}
+void MasterMetricManager::dec_put_start_eviction_waiters() {
+    put_start_eviction_waiters_.dec();
+}
+void MasterMetricManager::inc_put_start_eviction_waits(bool timed_out) {
+    put_start_eviction_waits_.inc();
+    if (timed_out) {
+        put_start_eviction_wait_timeouts_.inc();
+    }
+}
+void MasterMetricManager::inc_put_start_eviction_retry_successes(int64_t val) {
+    put_start_eviction_retry_successes_.inc(val);
+}
+int64_t MasterMetricManager::get_put_start_eviction_waiters() {
+    return put_start_eviction_waiters_.value();
+}
+int64_t MasterMetricManager::get_put_start_eviction_waits() {
+    return put_start_eviction_waits_.value();
+}
+int64_t MasterMetricManager::get_put_start_eviction_wait_timeouts() {
+    return put_start_eviction_wait_timeouts_.value();
+}
+int64_t MasterMetricManager::get_put_start_eviction_retry_successes() {
+    return put_start_eviction_retry_successes_.value();
+}
+
 // --- Promotion-on-hit Metrics Getters ---
 int64_t MasterMetricManager::get_promotion_in_flight() {
     return promotion_in_flight_metric_.value();
@@ -2312,6 +2363,12 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(put_start_discard_cnt_);
     serialize_metric(put_start_release_cnt_);
     serialize_metric(put_start_discarded_staging_size_);
+
+    // Serialize PutStart Eviction Wait Metrics
+    serialize_metric(put_start_eviction_waiters_);
+    serialize_metric(put_start_eviction_waits_);
+    serialize_metric(put_start_eviction_wait_timeouts_);
+    serialize_metric(put_start_eviction_retry_successes_);
 
     // Serialize Promotion-on-hit Metrics
     serialize_metric(promotion_in_flight_metric_);

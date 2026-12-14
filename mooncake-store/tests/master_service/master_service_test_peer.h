@@ -253,6 +253,9 @@ class MasterServiceTestPeer {
     static const auto& NeedMemEviction(const MasterService& service) {
         return service.need_mem_eviction_;
     }
+    static void WakeEvictionWaiters(MasterService& service) {
+        service.WakeEvictionWaiters();
+    }
 
     static auto& NofSegmentManager(MasterService& service) {
         return service.nof_segment_manager_;

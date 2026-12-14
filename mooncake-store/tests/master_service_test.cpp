@@ -4674,6 +4674,198 @@ TEST_F(MasterServiceTest, StopHttpMetadataCleanupIsNoOpWhenNeverStarted) {
     service.StopHttpMetadataCleanup();
 }
 
+// put_start_eviction_wait_ms. The pools below hold two completed, unleased
+// 2 MiB objects in 4 MiB and the watermark is 1.0, so only an allocation
+// failure asks for eviction.
+constexpr size_t kFullPoolSegmentSize = 4 * 1024 * 1024;
+constexpr size_t kFullPoolObjectSize = 2 * 1024 * 1024;
+// The wait ends when the eviction round finishes; the long bound only keeps
+// the tests robust on slow machines.
+constexpr uint32_t kRobustEvictionWaitMs = 5000;
+
+std::unique_ptr<WrappedMasterService> MakeFullWrappedPool(
+    const Segment& segment, const UUID& client_id, uint32_t wait_ms) {
+    WrappedMasterServiceConfig config;
+    config.default_kv_lease_ttl = 0;
+    config.enable_metric_reporting = false;
+    config.eviction_high_watermark_ratio = 1.0;
+    config.put_start_eviction_wait_ms = wait_ms;
+    auto service = std::make_unique<WrappedMasterService>(config);
+    EXPECT_TRUE(service->MountSegment(segment, client_id).has_value());
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;
+    for (const std::string key : {"full_pool_a", "full_pool_b"}) {
+        EXPECT_TRUE(
+            service->PutStart(client_id, key, kFullPoolObjectSize, replicate)
+                .has_value());
+        EXPECT_TRUE(service
+                        ->PutEnd(client_id, ObjectMeta{key, std::nullopt},
+                                 ReplicaType::MEMORY)
+                        .has_value());
+    }
+    return service;
+}
+
+// Stops the eviction thread but leaves the service running, so no eviction
+// round answers a waiter.
+void StallEvictionThread(MasterService& service) {
+    auto& running = MasterServiceTestPeer::EvictionRunning(service);
+    running.store(false);
+    if (MasterServiceTestPeer::EvictionThread(service).joinable()) {
+        MasterServiceTestPeer::EvictionThread(service).join();
+    }
+    running.store(true);
+}
+
+void ReleaseEvictionWaiters(MasterService& service) {
+    MasterServiceTestPeer::EvictionRunning(service).store(false);
+    MasterServiceTestPeer::WakeEvictionWaiters(service);
+}
+
+TEST_F(MasterServiceTest, PutStartWaitsForEvictionAndRetriesOnce) {
+    const UUID client_id = generate_uuid();
+    auto service =
+        MakeFullWrappedPool(MakeSegment("full_pool_retry", kDefaultSegmentBase,
+                                        kFullPoolSegmentSize),
+                            client_id, kRobustEvictionWaitMs);
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;
+    auto& metrics = MasterMetricManager::instance();
+    const int64_t put_start_failures = metrics.get_put_start_failures();
+    const int64_t waits = metrics.get_put_start_eviction_waits();
+    const int64_t successes = metrics.get_put_start_eviction_retry_successes();
+
+    auto put = service->PutStart(client_id, "full_pool_single_retry",
+                                 kFullPoolObjectSize, replicate);
+    ASSERT_TRUE(put.has_value()) << toString(put.error());
+
+    // The pool is full again: one completed object, one in flight.
+    auto puts = service->BatchPutStart(client_id, {"full_pool_batch_retry"},
+                                       {kFullPoolObjectSize}, replicate);
+    ASSERT_EQ(puts.size(), 1u);
+    ASSERT_TRUE(puts[0].has_value()) << toString(puts[0].error());
+
+    EXPECT_EQ(metrics.get_put_start_failures(), put_start_failures);
+    EXPECT_EQ(metrics.get_put_start_eviction_waits(), waits + 2);
+    EXPECT_EQ(metrics.get_put_start_eviction_retry_successes(), successes + 2);
+}
+
+// Off by default: a full pool fails PutStart and BatchPutStart at once with
+// NO_AVAILABLE_HANDLE, counted as before, with no wait and no retry.
+TEST_F(MasterServiceTest, PutStartEvictionWaitOffByDefaultFailsAtOnce) {
+    EXPECT_EQ(WrappedMasterServiceConfig{}.put_start_eviction_wait_ms, 0u);
+    EXPECT_EQ(MasterServiceConfig{}.put_start_eviction_wait_ms, 0u);
+    const UUID client_id = generate_uuid();
+    auto service = MakeFullWrappedPool(
+        MakeSegment("full_pool_off", kDefaultSegmentBase, kFullPoolSegmentSize),
+        client_id, WrappedMasterServiceConfig{}.put_start_eviction_wait_ms);
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;
+    auto& metrics = MasterMetricManager::instance();
+    const int64_t alloc_failures = metrics.get_put_start_alloc_failures();
+    const int64_t waits = metrics.get_put_start_eviction_waits();
+
+    auto put = service->PutStart(client_id, "full_pool_off_single",
+                                 kFullPoolObjectSize, replicate);
+    ASSERT_FALSE(put.has_value());
+    EXPECT_EQ(put.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+    auto puts = service->BatchPutStart(client_id, {"full_pool_off_batch"},
+                                       {kFullPoolObjectSize}, replicate);
+    ASSERT_EQ(puts.size(), 1u);
+    ASSERT_FALSE(puts[0].has_value());
+    EXPECT_EQ(puts[0].error(), ErrorCode::NO_AVAILABLE_HANDLE);
+
+    EXPECT_EQ(metrics.get_put_start_alloc_failures(), alloc_failures + 2);
+    EXPECT_EQ(metrics.get_put_start_eviction_waits(), waits);
+}
+
+// A key that eviction cannot make room for is retried once, then fails.
+TEST_F(MasterServiceTest, PutStartEvictionRetryHappensOnce) {
+    const UUID client_id = generate_uuid();
+    auto service =
+        MakeFullWrappedPool(MakeSegment("full_pool_once", kDefaultSegmentBase,
+                                        kFullPoolSegmentSize),
+                            client_id, kRobustEvictionWaitMs);
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;
+    auto& metrics = MasterMetricManager::instance();
+    const int64_t put_start_failures = metrics.get_put_start_failures();
+    const int64_t alloc_failures = metrics.get_put_start_alloc_failures();
+    const int64_t waits = metrics.get_put_start_eviction_waits();
+    const int64_t successes = metrics.get_put_start_eviction_retry_successes();
+
+    auto put = service->PutStart(client_id, "too_big_for_the_pool",
+                                 2 * kFullPoolSegmentSize, replicate);
+    ASSERT_FALSE(put.has_value());
+    EXPECT_EQ(put.error(), ErrorCode::NO_AVAILABLE_HANDLE);
+
+    EXPECT_EQ(metrics.get_put_start_failures(), put_start_failures + 1);
+    // One wait, then both attempts failed to allocate.
+    EXPECT_EQ(metrics.get_put_start_eviction_waits(), waits + 1);
+    EXPECT_EQ(metrics.get_put_start_alloc_failures(), alloc_failures + 2);
+    EXPECT_EQ(metrics.get_put_start_eviction_retry_successes(), successes);
+}
+
+// Past put_start_eviction_max_waiters a failed PutStart does not wait.
+TEST_F(MasterServiceTest, PutStartEvictionWaitersAreCapped) {
+    MasterService service(MasterServiceConfig::builder()
+                              .set_put_start_eviction_wait_ms(30000)
+                              .set_put_start_eviction_max_waiters(1)
+                              .build());
+    StallEvictionThread(service);
+    auto& metrics = MasterMetricManager::instance();
+    const int64_t waiters = metrics.get_put_start_eviction_waiters();
+    const int64_t waits = metrics.get_put_start_eviction_waits();
+    const uint64_t epoch = service.MemAllocFailureEpoch() + 1;
+
+    auto waiter = std::async(std::launch::async, [&] {
+        return service.WaitForEvictionAfterAllocFailure(epoch);
+    });
+    WaitUntil([&] {
+        return metrics.get_put_start_eviction_waiters() == waiters + 1;
+    });
+
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_FALSE(service.WaitForEvictionAfterAllocFailure(epoch));
+    EXPECT_LT(std::chrono::steady_clock::now() - start,
+              std::chrono::seconds(5));
+    EXPECT_EQ(metrics.get_put_start_eviction_waits(), waits);
+    EXPECT_EQ(waiter.wait_for(std::chrono::seconds(0)),
+              std::future_status::timeout);
+
+    // Shutdown releases the waiter long before its bound, without a retry.
+    ReleaseEvictionWaiters(service);
+    EXPECT_FALSE(waiter.get());
+    EXPECT_EQ(metrics.get_put_start_eviction_waiters(), waiters);
+    EXPECT_EQ(metrics.get_put_start_eviction_waits(), waits + 1);
+}
+
+// Other requests, including ones that take the master lock exclusively, run
+// while a PutStart waits for an eviction round.
+TEST_F(MasterServiceTest, PutStartEvictionWaitHoldsNoMasterLock) {
+    MasterService service(MasterServiceConfig::builder()
+                              .set_put_start_eviction_wait_ms(30000)
+                              .build());
+    StallEvictionThread(service);
+    auto waiter = std::async(std::launch::async, [&] {
+        return service.WaitForEvictionAfterAllocFailure(
+            service.MemAllocFailureEpoch() + 1);
+    });
+
+    const auto context = PrepareSimpleSegment(service, "no_lock_segment");
+    ReplicateConfig replicate;
+    replicate.replica_num = 1;
+    PutCompletedObject(service, context.client_id, "no_lock_key", replicate);
+    auto exists = service.ExistKey("no_lock_key", TenantId::Default());
+    ASSERT_TRUE(exists.has_value());
+    EXPECT_TRUE(exists.value());
+    EXPECT_EQ(waiter.wait_for(std::chrono::seconds(0)),
+              std::future_status::timeout);
+
+    ReleaseEvictionWaiters(service);
+    EXPECT_FALSE(waiter.get());
+}
+
 }  // namespace mooncake::test
 
 int main(int argc, char** argv) {

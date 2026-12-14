@@ -129,6 +129,18 @@ class MasterService {
         return tenant_quota_policy_.get();
     }
 
+    // Memory allocation failures that asked for eviction so far.
+    uint64_t MemAllocFailureEpoch() const {
+        return mem_alloc_failure_epoch_.load();
+    }
+    // For a PutStart that failed to allocate memory and moved the failure
+    // count to `epoch`: waits, holding no lock, until an eviction round that
+    // started once the count had reached `epoch` has finished, or for at most
+    // put_start_eviction_wait_ms. Returns whether the caller should retry
+    // once; false without waiting when the wait is off or
+    // put_start_eviction_max_waiters requests are already waiting.
+    bool WaitForEvictionAfterAllocFailure(uint64_t epoch);
+
     WeightMetadataStore::Result<WeightRevisionLease> AcquireWeightRevisionLease(
         const AcquireWeightRevisionLeaseRequest& request);
     WeightMetadataStore::Result<WeightRevisionLease> RenewWeightRevisionLease(
@@ -1550,6 +1562,10 @@ class MasterService {
 
     // Eviction thread function
     void EvictionThreadFunc();
+    // Asks for memory eviction after an allocation failure.
+    void NoteMemAllocFailure();
+    // Wakes the eviction thread and the PutStart waiters.
+    void WakeEvictionWaiters();
     void NofHeartbeatThreadFunc();
     bool TryUnmountNoFSegmentByHeartbeat(
         const MountedNoFSegmentSnapshot& snapshot,
@@ -1640,6 +1656,18 @@ class MasterService {
     const double nof_eviction_ratio_;             // in range [0.0, 1.0]
     const double nof_eviction_high_watermark_ratio_;  // in range [0.0, 1.0]
 
+    // PutStart eviction wait (see WaitForEvictionAfterAllocFailure).
+    const uint32_t put_start_eviction_wait_ms_;
+    const uint32_t put_start_eviction_max_waiters_;
+    // Memory allocation failures that asked for eviction.
+    std::atomic<uint64_t> mem_alloc_failure_epoch_{0};
+    std::mutex eviction_signal_mutex_;
+    std::condition_variable eviction_signal_cv_;
+    // Guarded by eviction_signal_mutex_: the failure count read at the start
+    // of the last finished eviction round, and the PutStart waiters.
+    uint64_t mem_eviction_served_epoch_ = 0;
+    uint32_t put_start_eviction_waiters_ = 0;
+
     // Memory eviction (see eviction::Evictor) and what it is built from: the
     // policy, the reclaimer the HA and offload settings call for, and the
     // observers. Built once the settings are read, before the eviction thread
@@ -1654,6 +1682,8 @@ class MasterService {
     std::atomic<bool> eviction_running_{false};
     static constexpr uint64_t kEvictionThreadSleepMs =
         10;  // 10 ms sleep between eviction checks
+    // Minimum gap between rounds that allocation failures start early.
+    static constexpr uint64_t kEvictionWakeMinGapMs = 1;
 
     // Task cleanup thread related members
     std::thread task_cleanup_thread_;

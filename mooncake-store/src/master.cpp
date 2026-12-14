@@ -175,6 +175,18 @@ DEFINE_double(tenant_eviction_high_watermark_ratio,
               "quota sits at or below eviction_high_watermark_ratio reaches "
               "its own ceiling before the pool crosses the pool-wide "
               "watermark, so nothing ever reclaims on its behalf");
+DEFINE_uint32(put_start_eviction_wait_ms,
+              mooncake::DEFAULT_PUT_START_EVICTION_WAIT_MS,
+              "If > 0, a PutStart/BatchPutStart key that fails to allocate "
+              "memory wakes the eviction thread, waits up to this many ms "
+              "for an eviction round that started after the failure, and "
+              "retries once. 0 fails at once, as before");
+DEFINE_uint32(put_start_eviction_max_waiters,
+              mooncake::DEFAULT_PUT_START_EVICTION_MAX_WAITERS,
+              "Most PutStart/BatchPutStart requests that wait for eviction at "
+              "once (with -put_start_eviction_wait_ms > 0); past it a failed "
+              "request returns at once. Keep it below "
+              "handler_worker_thread_num");
 DEFINE_double(nof_eviction_ratio, mooncake::DEFAULT_NOF_EVICTION_RATIO,
               "Ratio of objects to evict when NoF SSD space is full");
 DEFINE_double(nof_eviction_high_watermark_ratio,
@@ -570,6 +582,12 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
         "tenant_eviction_high_watermark_ratio",
         &master_config.tenant_eviction_high_watermark_ratio,
         FLAGS_tenant_eviction_high_watermark_ratio);
+    default_config.GetUInt32("put_start_eviction_wait_ms",
+                             &master_config.put_start_eviction_wait_ms,
+                             FLAGS_put_start_eviction_wait_ms);
+    default_config.GetUInt32("put_start_eviction_max_waiters",
+                             &master_config.put_start_eviction_max_waiters,
+                             FLAGS_put_start_eviction_max_waiters);
     default_config.GetDouble("nof_eviction_ratio",
                              &master_config.nof_eviction_ratio,
                              FLAGS_nof_eviction_ratio);
@@ -914,6 +932,19 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.tenant_eviction_high_watermark_ratio =
             FLAGS_tenant_eviction_high_watermark_ratio;
+    }
+    if ((google::GetCommandLineFlagInfo("put_start_eviction_wait_ms", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.put_start_eviction_wait_ms =
+            FLAGS_put_start_eviction_wait_ms;
+    }
+    if ((google::GetCommandLineFlagInfo("put_start_eviction_max_waiters",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.put_start_eviction_max_waiters =
+            FLAGS_put_start_eviction_max_waiters;
     }
     if ((google::GetCommandLineFlagInfo("nof_eviction_ratio", &info) &&
          !info.is_default) ||
@@ -1598,6 +1629,10 @@ int main(int argc, char* argv[]) {
         << master_config.eviction_high_watermark_ratio
         << ", tenant_eviction_high_watermark_ratio="
         << master_config.tenant_eviction_high_watermark_ratio
+        << ", put_start_eviction_wait_ms="
+        << master_config.put_start_eviction_wait_ms
+        << ", put_start_eviction_max_waiters="
+        << master_config.put_start_eviction_max_waiters
         << ", enable_ha=" << master_config.enable_ha
         << ", enable_oplog=" << master_config.enable_oplog
         << ", weight_management_oplog_capability_confirmed="
