@@ -25,6 +25,8 @@ class WrappedMasterService {
         OrderedOpLogWriter::TerminalCallback callback);
     void StopBatchOpLogWriter();
     void StopHttpMetadataCleanup();
+    // See MasterService::StopEvictionWaits.
+    void StopEvictionWaits();
     // Restore lifecycle hooks (RFC #4700, slice 1). Serving means "committed
     // to normal operation, restore refused from here on", not "already
     // reachable": the non-HA path and EmbeddedMaster both run
@@ -433,6 +435,7 @@ class WrappedMasterService {
     KvEventPublisher::Stats GetKvEventStats() const;
 
    private:
+    friend class test::MasterServiceTestPeer;
     MasterService master_service_;
 };
 

@@ -1,6 +1,5 @@
 #include "rpc_service.h"
 
-#include <algorithm>
 #include <cstddef>
 #include <functional>
 #include <string_view>
@@ -102,16 +101,6 @@ auto WithWeightRequestTenant(Request request, std::string_view raw,
     return std::invoke(std::forward<Fn>(fn), request);
 }
 
-// Called after keys failed with NO_AVAILABLE_HANDLE, `epoch` being the
-// memory allocation failure count read before they were tried. Returns
-// whether to retry them once: a failure asked for eviction meanwhile and the
-// wait for an eviction round has run.
-bool WaitForEvictionSince(MasterService& master_service, uint64_t epoch) {
-    const uint64_t failure_epoch = master_service.MemAllocFailureEpoch();
-    return failure_epoch != epoch &&
-           master_service.WaitForEvictionAfterAllocFailure(failure_epoch);
-}
-
 }  // namespace
 
 WrappedMasterService::WrappedMasterService(
@@ -142,6 +131,10 @@ void WrappedMasterService::StopBatchOpLogWriter() {
 
 void WrappedMasterService::StopHttpMetadataCleanup() {
     master_service_.StopHttpMetadataCleanup();
+}
+
+void WrappedMasterService::StopEvictionWaits() {
+    master_service_.StopEvictionWaits();
 }
 
 void WrappedMasterService::MarkReadyForServing() {
@@ -488,20 +481,20 @@ WrappedMasterService::PutStart(const UUID& client_id, const std::string& key,
             return WithWriteTenant(
                 tenant_id, master_service_.IsTenantQuotaEnabled(),
                 [&](const TenantId& resolved_tenant_id) {
-                    const uint64_t epoch =
-                        master_service_.MemAllocFailureEpoch();
+                    // The eviction wait and retry live here, not in
+                    // MasterService::PutStart, so the wait holds no lock.
+                    const uint64_t failures =
+                        master_service_.MemAllocFailures();
                     auto put = master_service_.PutStart(client_id, key,
                                                         resolved_tenant_id,
                                                         slice_length, config);
                     if (!put && put.error() == ErrorCode::NO_AVAILABLE_HANDLE &&
-                        WaitForEvictionSince(master_service_, epoch)) {
+                        master_service_.WaitForEvictionSince(failures)) {
                         put = master_service_.PutStart(client_id, key,
                                                        resolved_tenant_id,
                                                        slice_length, config);
-                        if (put) {
-                            MasterMetricManager::instance()
-                                .inc_put_start_eviction_retry_successes();
-                        }
+                        MasterMetricManager::instance()
+                            .inc_put_start_eviction_retries(1, put ? 1 : 0);
                     }
                     return put;
                 });
@@ -580,8 +573,20 @@ WrappedMasterService::BatchPutStart(const UUID& client_id,
     results.reserve(keys.size());
     auto resolved_tenant_id = ResolveTenantIdForWrite(
         tenant_id, master_service_.IsTenantQuotaEnabled());
-    const uint64_t epoch = master_service_.MemAllocFailureEpoch();
-    std::string same_node_segment;
+    const uint64_t failures = master_service_.MemAllocFailures();
+    // Keys that failed to allocate memory while the failure count moved, with
+    // the config they were tried with, for one retry after the eviction wait.
+    std::vector<std::pair<size_t, ReplicateConfig>> retry_keys;
+    auto put_start = [&](size_t i, const ReplicateConfig& key_config) {
+        auto result = master_service_.PutStart(client_id, keys[i],
+                                               resolved_tenant_id.value(),
+                                               slice_lengths[i], key_config);
+        if (!result && result.error() == ErrorCode::NO_AVAILABLE_HANDLE &&
+            master_service_.MemAllocFailures() != failures) {
+            retry_keys.emplace_back(i, key_config);
+        }
+        return result;
+    };
 
     if (keys.size() != slice_lengths.size()) {
         LOG(ERROR) << "BatchPutStart: keys.size()=" << keys.size()
@@ -602,9 +607,7 @@ WrappedMasterService::BatchPutStart(const UUID& client_id,
         ReplicateConfig new_config = config;
         for (size_t i = 0; i < keys.size(); ++i) {
             new_config.SetKeyIds(config, i);
-            auto result = master_service_.PutStart(
-                client_id, keys[i], resolved_tenant_id.value(),
-                slice_lengths[i], new_config);
+            auto result = put_start(i, new_config);
             results.emplace_back(result);
             if ((i == 0) && result.has_value()) {
                 std::string preferred_segment;
@@ -619,7 +622,6 @@ WrappedMasterService::BatchPutStart(const UUID& client_id,
                 }
                 if (!preferred_segment.empty()) {
                     new_config.preferred_segment = preferred_segment;
-                    same_node_segment = preferred_segment;
                 }
             }
         }
@@ -627,36 +629,20 @@ WrappedMasterService::BatchPutStart(const UUID& client_id,
         ReplicateConfig key_config = config;
         for (size_t i = 0; i < keys.size(); ++i) {
             key_config.SetKeyIds(config, i);
-            results.emplace_back(master_service_.PutStart(
-                client_id, keys[i], resolved_tenant_id.value(),
-                slice_lengths[i], key_config));
+            results.emplace_back(put_start(i, key_config));
         }
     }
 
-    // Keys that failed to allocate are retried once after one wait for
-    // eviction, with the config the first pass gave them.
-    auto no_handle = [](const auto& result) {
-        return !result && result.error() == ErrorCode::NO_AVAILABLE_HANDLE;
-    };
-    if (std::any_of(results.begin(), results.end(), no_handle) &&
-        WaitForEvictionSince(master_service_, epoch)) {
-        ReplicateConfig key_config = config;
-        if (!same_node_segment.empty()) {
-            key_config.preferred_segment = same_node_segment;
-        }
-        for (size_t i = 0; i < results.size(); ++i) {
-            if (!no_handle(results[i])) {
-                continue;
-            }
-            key_config.SetKeyIds(config, i);
+    if (!retry_keys.empty() && master_service_.WaitForEvictionSince(failures)) {
+        int64_t retry_successes = 0;
+        for (const auto& [i, key_config] : retry_keys) {
             results[i] = master_service_.PutStart(client_id, keys[i],
                                                   resolved_tenant_id.value(),
                                                   slice_lengths[i], key_config);
-            if (results[i]) {
-                MasterMetricManager::instance()
-                    .inc_put_start_eviction_retry_successes();
-            }
+            retry_successes += results[i].has_value();
         }
+        MasterMetricManager::instance().inc_put_start_eviction_retries(
+            static_cast<int64_t>(retry_keys.size()), retry_successes);
     }
 
     size_t failure_count = 0;
