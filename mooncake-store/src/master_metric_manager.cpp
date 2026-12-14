@@ -174,6 +174,10 @@ MasterMetricManager::MasterMetricManager()
       prefix_index_evicted_bytes_(
           "master_prefix_index_evicted_bytes_total",
           "Memory of the objects prefix index eviction let go of"),
+      prefix_index_kept_bytes_(
+          "master_prefix_index_kept_bytes",
+          "Memory prefix index eviction let go of that a pin, a lease or a "
+          "queued offload still holds"),
       prefix_index_commit_nodes_("master_prefix_index_commit_nodes_total",
                                  "Prefix index nodes committed, by outcome",
                                  {"code"}),
@@ -1241,6 +1245,9 @@ void MasterMetricManager::inc_prefix_index_evictions(int64_t nodes,
     prefix_index_evicted_nodes_.inc(nodes);
     prefix_index_evicted_bytes_.inc(bytes);
 }
+void MasterMetricManager::set_prefix_index_kept_bytes(int64_t bytes) {
+    prefix_index_kept_bytes_.update(bytes);
+}
 void MasterMetricManager::inc_prefix_index_commit_nodes(const std::string& code,
                                                         int64_t val) {
     prefix_index_commit_nodes_.inc({code}, val);
@@ -2268,6 +2275,7 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(prefix_index_match_hits_);
     serialize_metric(prefix_index_evicted_nodes_);
     serialize_metric(prefix_index_evicted_bytes_);
+    serialize_metric(prefix_index_kept_bytes_);
     serialize_metric(prefix_index_commit_nodes_);
     serialize_metric(prefix_index_pending_expired_);
     serialize_metric(prefix_index_indexes_);

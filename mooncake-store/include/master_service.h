@@ -1310,8 +1310,8 @@ class MasterService {
 
     static bool HasCompletedMemoryCacheReplica(const ObjectMetadata& metadata);
     static bool HasCompletedDiskCacheReplica(const ObjectMetadata& metadata);
-    static void SyncCacheTotalAccounting(ObjectMetadata& metadata);
-    static void AccountCacheTotalRemoval(ObjectMetadata& metadata);
+    void SyncCacheTotalAccounting(ObjectMetadata& metadata);
+    void AccountCacheTotalRemoval(ObjectMetadata& metadata);
     std::vector<Replica> PopReplicasWithCacheTotalAccounting(
         ObjectMetadata& metadata,
         const std::function<bool(const Replica&)>& pred_fn);
@@ -1675,6 +1675,10 @@ class MasterService {
     std::unique_ptr<PrefixIndexManager::Objects> prefix_index_objects_;
     std::unique_ptr<PrefixIndexManager> prefix_index_;
     std::chrono::milliseconds prefix_index_pending_ttl_{0};
+    // TotalLength of the objects marked prefix_index_kept: memory the index
+    // has let go of that a later round must not count on freeing again.
+    std::atomic<uint64_t> prefix_index_kept_bytes_{0};
+    void ClearPrefixIndexKept(ObjectMetadata& metadata);
     // The prefix index let go of `key` (see Objects::ReleaseMode): clears
     // its mark. With `round`, then reclaims its memory as an eviction run
     // would, into that run's report, and returns the memory it held.

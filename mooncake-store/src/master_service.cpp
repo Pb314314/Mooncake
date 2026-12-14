@@ -483,6 +483,11 @@ uint64_t MasterService::ReleasePrefixIndexReference(
             effect = std::move(*reclaimed);
         }
     }
+    if (memory > 0 && hold->has_object() &&
+        HasCompletedMemoryCacheReplica(hold->metadata()) &&
+        !std::exchange(hold->metadata().prefix_index_kept, true)) {
+        prefix_index_kept_bytes_ += hold->metadata().TotalLength();
+    }
     hold.reset();
     return memory;
 }
@@ -1947,6 +1952,7 @@ void MasterService::SyncCacheTotalAccounting(ObjectMetadata& metadata) {
         MasterMetricManager::instance().dec_mem_cache_nums();
         metadata.memory_cache_total_accounted = false;
     }
+    if (!has_memory_cache_replica) ClearPrefixIndexKept(metadata);
 
     if (!metadata.disk_cache_total_accounted && has_disk_cache_replica) {
         MasterMetricManager::instance().inc_file_cache_nums();
@@ -1957,7 +1963,14 @@ void MasterService::SyncCacheTotalAccounting(ObjectMetadata& metadata) {
     }
 }
 
+void MasterService::ClearPrefixIndexKept(ObjectMetadata& metadata) {
+    if (std::exchange(metadata.prefix_index_kept, false)) {
+        prefix_index_kept_bytes_ -= metadata.TotalLength();
+    }
+}
+
 void MasterService::AccountCacheTotalRemoval(ObjectMetadata& metadata) {
+    ClearPrefixIndexKept(metadata);
     if (metadata.memory_cache_total_accounted) {
         MasterMetricManager::instance().dec_mem_cache_nums();
         metadata.memory_cache_total_accounted = false;
@@ -9842,6 +9855,8 @@ void MasterService::EvictionThreadFunc() {
         }
         if (prefix_index_ != nullptr) {
             prefix_index_->Maintain();
+            MasterMetricManager::instance().set_prefix_index_kept_bytes(
+                prefix_index_kept_bytes_.load());
         }
 
 #ifdef USE_NOF
@@ -10175,8 +10190,9 @@ void MasterService::BatchEvict(double evict_ratio_target,
         need_mem_eviction_.exchange(false, std::memory_order_relaxed);
 
     // The prefix index's share of the round, in bytes: the round's target
-    // ratio of the memory in use, less what the objects gave. One goal for
-    // the pool, met from all tenants' indexes in rank order.
+    // ratio of the memory in use, less what the objects gave and what
+    // earlier rounds let go of that is not free yet. One goal for the pool,
+    // met from all tenants' indexes in rank order.
     const uint64_t index_goal_bytes =
         prefix_index_ == nullptr
             ? 0
@@ -10204,9 +10220,11 @@ void MasterService::BatchEvict(double evict_ratio_target,
     // What the index let go of is ordinary eviction's again: progress, even
     // where a pin or a lease keeps it for now.
     std::optional<PrefixIndexRound> index;
-    if (index_goal_bytes > report.released_bytes) {
+    const uint64_t index_counted =
+        report.released_bytes + prefix_index_kept_bytes_.load();
+    if (index_goal_bytes > index_counted) {
         index.emplace(*this, eviction::Scope::All(),
-                      index_goal_bytes - report.released_bytes);
+                      index_goal_bytes - index_counted);
     }
     const bool made_progress =
         report.MadeProgress() || released_discarded > 0 ||

@@ -166,6 +166,9 @@ struct ObjectMetadata {
     // Put with ReplicateConfig::prefix_index_pending: kept from eviction
     // until referenced or --prefix_index_pending_ttl_ms after put_start.
     bool prefix_index_pending{false};
+    // Let go of by prefix index eviction while a pin, a lease or a queued
+    // offload kept its memory: counted until the memory goes.
+    bool prefix_index_kept{false};
 
     struct DynamicReplicaRecord {
         std::chrono::system_clock::time_point created_at;
