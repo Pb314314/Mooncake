@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -74,6 +75,16 @@ inline constexpr size_t kMaxPrefixNodeEntries = 2048;
 // All the strings of one commit call.
 inline constexpr size_t kMaxPrefixCommitBytes = size_t{16} << 20;
 
+// What a resumable node is to its chain. Sticky: once any commit names a
+// node a checkpoint, it stays one while it lives.
+enum class PrefixNodeKind : uint8_t {
+    // A point other chains fork from: its tail is never superseded.
+    kCheckpoint = 0,
+    // The latest end of one chain: once it has exactly one child, the chain
+    // has moved on and its tail is superseded.
+    kTip = 1,
+};
+
 // Later fields must be trailing struct_pack::compatible<> fields.
 struct PrefixNodeCommit {
     std::string id;
@@ -88,8 +99,11 @@ struct PrefixNodeCommit {
     // no match returns. A segment that ends the call without a committed
     // child is dropped then; otherwise it goes with the step's last node.
     bool resumable = true;
+    // Unset (an older client): kCheckpoint.
+    struct_pack::compatible<PrefixNodeKind, 1> kind;
 };
-YLT_REFL(PrefixNodeCommit, id, parent, keys, tail_keys, aliases, resumable);
+YLT_REFL(PrefixNodeCommit, id, parent, keys, tail_keys, aliases, resumable,
+         kind);
 
 // Later fields must be trailing struct_pack::compatible<> fields.
 struct PrefixMatchResult {
@@ -159,6 +173,7 @@ class PrefixIndexManager {
     // memory that went with them (EvictionRound::Evict).
     struct Evicted {
         uint64_t victims = 0;
+        uint64_t superseded = 0;  // of the victims
         uint64_t objects = 0;
         uint64_t bytes = 0;
     };
@@ -191,7 +206,8 @@ class PrefixIndexManager {
     // PREFIX_INDEX_PARENT_NOT_FOUND), so a failure also fails the nodes
     // below it in the batch. A node that exists is touched (ranked as read,
     // not leased) if resumable, or gets `tail_keys` as its tail (kTail); its
-    // other fields are ignored. INVALID_PARAMS for the whole call past
+    // other fields are ignored, but a kCheckpoint `kind` marks it a
+    // checkpoint. INVALID_PARAMS for the whole call past
     // kMaxPrefixCommitBytes.
     tl::expected<std::vector<ErrorCode>, ErrorCode> CommitBatch(
         const TenantId& tenant, const std::string& name,
@@ -271,6 +287,7 @@ class PrefixIndexManager {
         };
         std::vector<AliasSlot> aliases;
         bool has_tail = false;
+        bool tip = false;     // PrefixNodeKind::kTip
         bool doomed = false;  // in doomed_, out of index->nodes
         Filed filed = Filed::kNo;
         // Doomed by this eviction round: its objects go through it.
@@ -289,9 +306,9 @@ class PrefixIndexManager {
         // alias -> live nodes listing it, in no order.
         AliasMap aliases;
         // The victim order. kTail: nodes with a tail; kNode: leaves. Keyed by
-        // rank when filed: a key below the node's rank is stale, re-keyed
-        // when the scan meets it. A node the scan finds leased waits in
-        // `leased`, keyed by lease_until, until the lease runs out.
+        // VictimKey when filed: a key below it is stale, re-keyed when the
+        // scan meets it. A node the scan finds leased waits in `leased`,
+        // keyed by lease_until, until the lease runs out.
         VictimMap victims;
         VictimMap leased;
         // Dropped: unreachable by name, its nodes freed in steps.
@@ -327,7 +344,15 @@ class PrefixIndexManager {
                      Round* round = nullptr) REQUIRES(lock_);
     // Adds `delta` to the node count of `index`'s tenant.
     void CountNodes(const Index& index, int64_t delta) REQUIRES(lock_);
+    // Below every rank, so superseded tails come first across indexes.
+    static constexpr int64_t kSupersededKey =
+        std::numeric_limits<int64_t>::min() / 2;
+    static bool Superseded(const Node& node);
+    // The node's key in index->victims: its rank, offset if superseded.
+    static int64_t VictimKey(const Node& node);
     void File(Node& node) REQUIRES(lock_);
+    // Re-keys a filed victim whose supersession may have changed.
+    void Refile(Node& node) REQUIRES(lock_);
     void Unfile(Node& node) REQUIRES(lock_);
     void UnlinkAliases(Node& node) REQUIRES(lock_);
     void DropTail(Node& node, Round* round) REQUIRES(lock_);
@@ -339,8 +364,7 @@ class PrefixIndexManager {
     // sets `*late` if it stopped there.
     Node* VictimIn(Index& index, int64_t now, Clock::time_point deadline,
                    bool* late) REQUIRES(lock_);
-    // The unleased victim of lowest rank among `tenant`'s (all) indexes.
-    // Superseded-first (a later option) slots in here.
+    // The unleased victim of lowest key among `tenant`'s (all) indexes.
     Node* VictimLocked(const TenantId* tenant, int64_t now,
                        Clock::time_point deadline, bool* late) REQUIRES(lock_);
     // Lost objects, doomed nodes and retired indexes, a step at a time: at

@@ -140,6 +140,21 @@ class PrefixIndexTest : public ::testing::Test {
         return c;
     }
 
+    // Node with a tail and `kind`.
+    Commit Tail(const std::string& id, const std::string& parent,
+                PrefixNodeKind kind) {
+        Commit c = Node(id, parent, true);
+        c.kind = kind;
+        return c;
+    }
+
+    // The first object a round wanting one byte evicts: its victim's tail.
+    std::string EvictOne() {
+        objects_.evicted.clear();
+        EvictB(nullptr, 1);
+        return objects_.evicted.empty() ? "" : objects_.evicted.front();
+    }
+
     int32_t Match(const std::string& name, const std::vector<std::string>& ids,
                   bool lease = true, const TenantId& tenant = kTenant) {
         std::string packed;
@@ -159,6 +174,7 @@ class PrefixIndexTest : public ::testing::Test {
     }
 
     static constexpr int64_t kTtl = 100;
+    std::mt19937 rng_;
     FakeObjects objects_;
     int64_t now_ = 1000;
     std::unique_ptr<PrefixIndexManager> index_;
@@ -713,31 +729,200 @@ TEST_F(PrefixIndexTest, ThrowDuringCommitLeavesNoReference) {
     }
 }
 
+constexpr auto kTip = PrefixNodeKind::kTip;
+constexpr auto kCheckpoint = PrefixNodeKind::kCheckpoint;
+
+// An agentic chain: each turn commits a tip below the last one. Turn N's tail
+// goes once turn N+1 is in, before older tails that nothing moved past.
+TEST_F(PrefixIndexTest, SupersededTailGoesBeforeOlderTails) {
+    ASSERT_EQ(Create("t", PrefixResume::kTail), ErrorCode::OK);
+    ASSERT_EQ(CommitB(kTenant, "t", {Tail("old", "", kTip)}),
+              Codes{ErrorCode::OK});
+    now_ += 1;
+    ASSERT_EQ(CommitB(kTenant, "t", {Tail("a1", "", kTip)}),
+              Codes{ErrorCode::OK});
+    now_ += 1;
+    // a1 is the oldest-but-one tail and nothing moved past it yet.
+    ASSERT_EQ(CommitB(kTenant, "t", {Tail("a2", "a1", kTip)}),
+              Codes{ErrorCode::OK});
+    now_ += 1;
+    EXPECT_EQ(EvictOne(), "t:a1");
+    // The rest in rank order; a1 stays for a2 (its keys are a2's prefix).
+    EXPECT_EQ(EvictOne(), "t:old");
+    EXPECT_EQ(Match("t", {"a1", "a2"}), 1);
+    ExpectConsistent();
+}
+
+// A shared document: a checkpoint junction with one reader below it. The
+// junction is never superseded; the reader's own chain is.
+TEST_F(PrefixIndexTest, CheckpointJunctionIsNeverSuperseded) {
+    ASSERT_EQ(Create("t", PrefixResume::kTail), ErrorCode::OK);
+    for (const auto& c : {Tail("doc", "", kCheckpoint), Tail("r1", "doc", kTip),
+                          Tail("r2", "r1", kTip)}) {
+        ASSERT_EQ(CommitB(kTenant, "t", {c}), Codes{ErrorCode::OK});
+        now_ += 1;
+    }
+    EXPECT_EQ(EvictOne(), "t:r1");
+    // Nothing superseded is left: rank order, the junction first.
+    EXPECT_EQ(EvictOne(), "t:doc");
+    EXPECT_EQ(EvictOne(), "t:r2");
+    ExpectConsistent();
+}
+
+// A fork point (two children) is not superseded; it becomes so when one
+// branch goes, and stops being so when the last one goes.
+TEST_F(PrefixIndexTest, SupersessionFollowsTheChildren) {
+    ASSERT_EQ(Create("t", PrefixResume::kTail), ErrorCode::OK);
+    ASSERT_EQ(CommitB(kTenant, "t", {Tail("old", "", kTip)}),
+              Codes{ErrorCode::OK});
+    now_ += 1;
+    ASSERT_EQ(CommitB(kTenant, "t",
+                      {Tail("f", "", kTip), Tail("x", "f", kTip),
+                       Tail("y", "f", kTip)}),
+              Codes(3, ErrorCode::OK));
+    now_ += 1;
+    ASSERT_EQ(Match("t", {"y"}), 0);  // y leased
+    // A re-commit reads f: x goes before it.
+    ASSERT_EQ(CommitB(kTenant, "t", {Tail("f", "", kTip)}),
+              Codes{ErrorCode::OK});
+    EXPECT_EQ(EvictOne(), "t:old");
+    EXPECT_EQ(EvictOne(), "t:x");
+    // f now has one child: superseded. y still leased.
+    EXPECT_EQ(Match("t", {"f"}), 0);  // a leased superseded tail waits too
+    EXPECT_EQ(EvictOne(), "");
+    now_ += kTtl + 1;
+    EXPECT_EQ(EvictOne(), "t:f");
+    EXPECT_EQ(EvictOne(), "t:y");
+    EXPECT_EQ(index_->GetStats().nodes, 0u);
+    ExpectConsistent();
+}
+
+// A node without a kind is a checkpoint: an older client gets rank order.
+// A checkpoint stays one: a later tip commit of it changes nothing, and a
+// checkpoint commit of a tip makes it one.
+TEST_F(PrefixIndexTest, CheckpointIsTheDefaultAndSticky) {
+    ASSERT_EQ(Create("t", PrefixResume::kTail), ErrorCode::OK);
+    ASSERT_EQ(
+        CommitB(kTenant, "t", {Node("a", "", true), Node("b", "a", true)}),
+        Codes(2, ErrorCode::OK));
+    now_ += 1;
+    ASSERT_EQ(
+        CommitB(kTenant, "t", {Tail("c", "", kTip), Tail("d", "c", kTip)}),
+        Codes(2, ErrorCode::OK));
+    // A tip commit of the checkpoint a keeps it a checkpoint; a checkpoint
+    // commit of the tip c makes it one.
+    ASSERT_EQ(CommitB(kTenant, "t",
+                      {Tail("a", "", kTip), Tail("c", "", kCheckpoint)}),
+              Codes(2, ErrorCode::OK));
+    now_ += kTtl + 1;
+    // Rank order: b, d (committed), then a and c (re-committed: read).
+    EXPECT_EQ(EvictOne(), "t:b");
+    EXPECT_EQ(EvictOne(), "t:d");
+    ExpectConsistent();
+}
+
+// Superseded tails come first across indexes and tenants alike.
+TEST_F(PrefixIndexTest, SupersededTailsGoFirstAcrossIndexes) {
+    ASSERT_EQ(Create("t", PrefixResume::kTail), ErrorCode::OK);
+    ASSERT_EQ(Create("t", PrefixResume::kTail, kOther), ErrorCode::OK);
+    ASSERT_EQ(CommitB(kTenant, "t", {Tail("a", "", kTip)}),
+              Codes{ErrorCode::OK});
+    now_ += 1;
+    Commit b = Tail("b", "", kTip);
+    Commit c = Tail("c", "b", kTip);
+    for (const auto& key : {"k:b", "t:b", "k:c", "t:c"}) {
+        objects_.Put(kOther, key);
+    }
+    ASSERT_EQ(CommitB(kOther, "t", {b, c}), Codes(2, ErrorCode::OK));
+    EXPECT_EQ(EvictOne(), "t:b");
+    EXPECT_FALSE(objects_.Has(kOther, "t:b"));
+    EXPECT_TRUE(objects_.Has(kTenant, "t:a"));
+}
+
+// The commit struct's kind is a trailing compatible field: an older peer
+// reads the struct without it, and an older peer's struct reads as unset.
+struct OldCommit {
+    std::string id;
+    std::string parent;
+    std::vector<std::string> keys;
+    std::vector<std::string> tail_keys;
+    std::vector<std::string> aliases;
+    bool resumable = true;
+};
+YLT_REFL(OldCommit, id, parent, keys, tail_keys, aliases, resumable);
+
+TEST(PrefixIndexWireTest, KindReadsAcrossVersions) {
+    Commit tip{.id = "a", .parent = "p", .keys = {"k"}, .tail_keys = {"t"}};
+    tip.kind = PrefixNodeKind::kTip;
+    const auto args =
+        std::make_tuple(std::string("i"), std::vector<Commit>{tip, tip});
+    auto old_args = struct_pack::deserialize<
+        std::tuple<std::string, std::vector<OldCommit>>>(
+        struct_pack::serialize<std::string>(args));
+    ASSERT_TRUE(old_args.has_value());
+    ASSERT_EQ(std::get<1>(*old_args).size(), 2u);
+    EXPECT_EQ(std::get<1>(*old_args)[1].tail_keys,
+              std::vector<std::string>{"t"});
+
+    auto new_args =
+        struct_pack::deserialize<std::tuple<std::string, std::vector<Commit>>>(
+            struct_pack::serialize<std::string>(*old_args));
+    ASSERT_TRUE(new_args.has_value());
+    EXPECT_FALSE(std::get<1>(*new_args)[0].kind.has_value());
+    auto same =
+        struct_pack::deserialize<std::tuple<std::string, std::vector<Commit>>>(
+            struct_pack::serialize<std::string>(args));
+    ASSERT_TRUE(same.has_value());
+    EXPECT_EQ(std::get<1>(*same)[1].kind, PrefixNodeKind::kTip);
+}
+
 // The victim is always the unleased node of lowest rank: checked against a
 // model over random commits, matches, re-commits, losses and evictions.
+// With kinds, a superseded tail (a tip with a tail and one child) comes
+// before any other.
+struct VictimOrderCase {
+    PrefixResume resume;
+    bool kinds;  // commits carry random kinds
+};
+
 class VictimOrderTest : public PrefixIndexTest,
-                        public ::testing::WithParamInterface<PrefixResume> {};
+                        public ::testing::WithParamInterface<VictimOrderCase> {
+};
 
 TEST_P(VictimOrderTest, MatchesTheModel) {
-    const PrefixResume resume = GetParam();
+    const PrefixResume resume = GetParam().resume;
+    const bool kinds = GetParam().kinds;
     const bool tail_mode = resume == PrefixResume::kTail;
     struct M {
         std::string parent;
         bool tail = false;
+        bool tip = false;
         int64_t rank = 0;
         int64_t lease = 0;
         std::set<std::string> children;
     };
     std::map<std::string, M> model;
+    auto key = [&](const M& m) {
+        const bool superseded = m.tip && m.tail && m.children.size() == 1;
+        return std::pair<bool, int64_t>{!superseded, m.rank};
+    };
     auto victim_ok = [&](const std::string& id) {
         const M& v = model.at(id);
         const bool eligible = tail_mode ? v.tail : v.children.empty();
         if (!eligible || v.lease > now_) return false;
         for (const auto& [other, m] : model) {
             const bool e = tail_mode ? m.tail : m.children.empty();
-            if (e && m.lease <= now_ && m.rank < v.rank) return false;
+            if (e && m.lease <= now_ && key(m) < key(v)) return false;
         }
         return true;
+    };
+    auto kind = [&](Commit c, bool* tip) {
+        *tip = false;
+        if (kinds) {
+            *tip = rng_() % 2;
+            c.kind = *tip ? PrefixNodeKind::kTip : PrefixNodeKind::kCheckpoint;
+        }
+        return c;
     };
     std::function<void(const std::string&)> remove_subtree =
         [&](const std::string& id) {
@@ -768,7 +953,8 @@ TEST_P(VictimOrderTest, MatchesTheModel) {
 
     Reset(std::chrono::microseconds(0));
     ASSERT_EQ(Create("i", resume), ErrorCode::OK);
-    std::mt19937 rng(7 + static_cast<int>(resume));
+    std::mt19937& rng = rng_;
+    rng.seed(7 + static_cast<int>(resume) + 2 * kinds);
     int next_id = 0;
     auto pick = [&]() -> std::string {
         if (model.empty()) return "";
@@ -783,9 +969,12 @@ TEST_P(VictimOrderTest, MatchesTheModel) {
             std::string parent = rng() % 4 == 0 ? "" : pick();
             char id[16];
             snprintf(id, sizeof(id), "%06d", next_id++);
-            ASSERT_EQ(CommitB(kTenant, "i", {Node(id, parent, tail_mode)}),
+            bool tip;
+            ASSERT_EQ(CommitB(kTenant, "i",
+                              {kind(Node(id, parent, tail_mode), &tip)}),
                       Codes{ErrorCode::OK});
-            model[id] = {.parent = parent, .tail = tail_mode, .rank = now_};
+            model[id] = {
+                .parent = parent, .tail = tail_mode, .tip = tip, .rank = now_};
             if (!parent.empty()) model.at(parent).children.insert(id);
         } else if (op < 6) {
             const std::string id = pick();
@@ -808,8 +997,11 @@ TEST_P(VictimOrderTest, MatchesTheModel) {
         } else if (op < 7) {
             const std::string id = pick();
             M& m = model.at(id);
-            ASSERT_EQ(CommitB(kTenant, "i", {Node(id, m.parent, tail_mode)}),
+            bool tip;
+            ASSERT_EQ(CommitB(kTenant, "i",
+                              {kind(Node(id, m.parent, tail_mode), &tip)}),
                       Codes{ErrorCode::OK});
+            m.tip = m.tip && tip;  // a checkpoint stays one
             if (!tail_mode || m.tail) {
                 m.rank = std::max(m.rank, now_ + kTtl);
             } else {
@@ -861,9 +1053,12 @@ TEST_P(VictimOrderTest, MatchesTheModel) {
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(Resume, VictimOrderTest,
-                         ::testing::Values(PrefixResume::kNode,
-                                           PrefixResume::kTail));
+INSTANTIATE_TEST_SUITE_P(
+    Resume, VictimOrderTest,
+    ::testing::Values(VictimOrderCase{PrefixResume::kNode, false},
+                      VictimOrderCase{PrefixResume::kTail, false},
+                      VictimOrderCase{PrefixResume::kNode, true},
+                      VictimOrderCase{PrefixResume::kTail, true}));
 
 // Matches, commits, evictions and losses at once (run under TSAN too).
 TEST(PrefixIndexConcurrencyTest, ConcurrentUseKeepsTheReferencesExact) {

@@ -174,6 +174,9 @@ MasterMetricManager::MasterMetricManager()
       prefix_index_evicted_bytes_(
           "master_prefix_index_evicted_bytes_total",
           "Memory of the objects prefix index eviction let go of"),
+      prefix_index_superseded_victims_(
+          "master_prefix_index_superseded_victims_total",
+          "Prefix index eviction victims that were superseded tails"),
       prefix_index_kept_bytes_(
           "master_prefix_index_kept_bytes",
           "Memory prefix index eviction let go of that a pin, a lease or a "
@@ -1241,8 +1244,10 @@ void MasterMetricManager::inc_prefix_index_matches(bool hit) {
     if (hit) prefix_index_match_hits_.inc();
 }
 void MasterMetricManager::inc_prefix_index_evictions(int64_t nodes,
+                                                     int64_t superseded,
                                                      int64_t bytes) {
     prefix_index_evicted_nodes_.inc(nodes);
+    prefix_index_superseded_victims_.inc(superseded);
     prefix_index_evicted_bytes_.inc(bytes);
 }
 void MasterMetricManager::set_prefix_index_kept_bytes(int64_t bytes) {
@@ -2275,6 +2280,7 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(prefix_index_match_hits_);
     serialize_metric(prefix_index_evicted_nodes_);
     serialize_metric(prefix_index_evicted_bytes_);
+    serialize_metric(prefix_index_superseded_victims_);
     serialize_metric(prefix_index_kept_bytes_);
     serialize_metric(prefix_index_commit_nodes_);
     serialize_metric(prefix_index_pending_expired_);

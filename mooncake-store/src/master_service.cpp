@@ -505,7 +505,7 @@ struct MasterService::PrefixIndexRound final
         service.memory_eviction_->evictor.EndRun(scope, report);
         if (evicted.victims > 0) {
             MasterMetricManager::instance().inc_prefix_index_evictions(
-                evicted.victims, evicted.bytes);
+                evicted.victims, evicted.superseded, evicted.bytes);
         }
     }
 
@@ -10192,7 +10192,7 @@ void MasterService::BatchEvict(double evict_ratio_target,
     // The prefix index's share of the round, in bytes: the round's target
     // ratio of the memory in use, less what the objects gave and what
     // earlier rounds let go of that is not free yet. One goal for the pool,
-    // met from all tenants' indexes in rank order.
+    // met from all tenants' indexes in victim order.
     const uint64_t index_goal_bytes =
         prefix_index_ == nullptr
             ? 0

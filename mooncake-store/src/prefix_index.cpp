@@ -240,9 +240,16 @@ ErrorCode PrefixIndexManager::CommitLocked(Index& index,
                     })) {
         return ErrorCode::INVALID_PARAMS;
     }
+    const bool tip =
+        c.kind.value_or(PrefixNodeKind::kCheckpoint) == PrefixNodeKind::kTip;
     if (auto it = index.nodes.find(c.id); it != index.nodes.end()) {
         Node& node = it->second;
         if (!c.resumable) return ErrorCode::OK;
+        if (node.tip && !tip) {
+            // A checkpoint stays one: a tip commit of it changes nothing.
+            node.tip = false;
+            Refile(node);
+        }
         if (!tail_mode || node.has_tail) {
             // A re-commit reads the node, as a put of a held key touches it,
             // but leases nothing.
@@ -278,6 +285,7 @@ ErrorCode PrefixIndexManager::CommitLocked(Index& index,
     Node& node = it->second;
     node.index = &index;
     node.id = &it->first;
+    node.tip = tip && c.resumable;
     node.rank.store(now, std::memory_order_relaxed);
     bool counted = false;
     auto undo = [&]() REQUIRES(lock_) {
@@ -324,6 +332,7 @@ ErrorCode PrefixIndexManager::CommitLocked(Index& index,
         node.child_slot = static_cast<uint32_t>(parent->children.size());
         parent->children.push_back(&node);
         node.parent = parent;
+        Refile(*parent);
     }
     tails_ += node.has_tail;
     ++nodes_;
@@ -443,11 +452,29 @@ void PrefixIndexManager::ReleaseLast(Node& node, bool tail,
     refs_.erase(refs_.find(hold.ref->first));
 }
 
+bool PrefixIndexManager::Superseded(const Node& node) {
+    return node.tip && !node.tail.empty() && node.children.size() == 1;
+}
+
+int64_t PrefixIndexManager::VictimKey(const Node& node) {
+    const int64_t rank = node.rank.load(std::memory_order_relaxed);
+    return Superseded(node) ? kSupersededKey + rank : rank;
+}
+
 void PrefixIndexManager::File(Node& node) {
     if (node.filed != Filed::kNo || node.index->retired) return;
-    node.victim_it = node.index->victims.emplace(
-        node.rank.load(std::memory_order_relaxed), &node);
+    node.victim_it = node.index->victims.emplace(VictimKey(node), &node);
     node.filed = Filed::kVictim;
+}
+
+void PrefixIndexManager::Refile(Node& node) {
+    if (node.filed != Filed::kVictim || node.index->retired) return;
+    const int64_t key = VictimKey(node);
+    if (node.victim_it->first == key) return;
+    auto& victims = node.index->victims;
+    auto entry = victims.extract(node.victim_it);
+    entry.key() = key;
+    node.victim_it = victims.insert(std::move(entry));
 }
 
 void PrefixIndexManager::Unfile(Node& node) {
@@ -497,6 +524,7 @@ void PrefixIndexManager::Doom(Node& start, Round* round) {
             SwapRemove(
                 parent->children, node->child_slot,
                 [](Node*& child, uint32_t slot) { child->child_slot = slot; });
+            if (!parent->doomed) Refile(*parent);
         }
         node->doomed = true;
         node->round = round;
@@ -536,13 +564,13 @@ PrefixIndexManager::Node* PrefixIndexManager::VictimIn(
         if (!step()) return nullptr;
         auto entry = index.leased.extract(index.leased.begin());
         Node& node = *entry.mapped();
-        entry.key() = node.rank.load(std::memory_order_relaxed);
+        entry.key() = VictimKey(node);
         node.victim_it = victims.insert(std::move(entry));
         node.filed = Filed::kVictim;
     }
     for (auto it = victims.begin(); it != victims.end();) {
         Node& node = *it->second;
-        const int64_t rank = node.rank.load(std::memory_order_relaxed);
+        const int64_t key = VictimKey(node);
         const int64_t lease_until =
             node.lease_until.load(std::memory_order_relaxed);
         if (lease_until > now) {
@@ -551,11 +579,11 @@ PrefixIndexManager::Node* PrefixIndexManager::VictimIn(
             entry.key() = lease_until;
             node.victim_it = index.leased.insert(std::move(entry));
             node.filed = Filed::kLeased;
-        } else if (it->first < rank) {
+        } else if (it->first < key) {
             if (!step()) return nullptr;
             const int64_t stale = it->first;
             auto entry = victims.extract(it);
-            entry.key() = rank;
+            entry.key() = key;
             node.victim_it = victims.insert(std::move(entry));
             it = victims.lower_bound(stale);
         } else {
@@ -733,6 +761,7 @@ PrefixIndexManager::Evicted PrefixIndexManager::Evict(const TenantId* tenant,
                     break;
                 }
                 ++round.evicted.victims;
+                round.evicted.superseded += Superseded(*victim);
                 judging = round.evicted.bytes;
                 if (victim->index->options.resume == PrefixResume::kTail) {
                     DropTail(*victim, &round);
