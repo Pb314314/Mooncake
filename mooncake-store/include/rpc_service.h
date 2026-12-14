@@ -180,6 +180,18 @@ class WrappedMasterService {
         const std::vector<std::string>& keys, bool force = false,
         const std::string& tenant_id = "default");
 
+    // Prefix index; see MasterService.
+    tl::expected<void, ErrorCode> CreatePrefixIndex(
+        const std::string& name, const std::string& compat_token,
+        const PrefixIndexOptions& options,
+        const std::string& tenant_id = "default");
+    tl::expected<std::vector<ErrorCode>, ErrorCode> PrefixCommitBatch(
+        const std::string& name, const std::vector<PrefixNodeCommit>& nodes,
+        const std::string& tenant_id = "default");
+    tl::expected<PrefixMatchResult, ErrorCode> PrefixMatch(
+        const std::string& name, const std::string& packed_ids,
+        uint64_t id_size, bool lease, const std::string& tenant_id = "default");
+
     tl::expected<void, ErrorCode> MountSegment(const Segment& segment,
                                                const UUID& client_id);
 

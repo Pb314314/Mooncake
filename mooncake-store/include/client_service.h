@@ -441,6 +441,22 @@ class Client {
     std::vector<tl::expected<void, ErrorCode>> BatchRemove(
         const std::vector<ObjectKey>& keys, bool force = false);
 
+    // Prefix index; see MasterService.
+    tl::expected<void, ErrorCode> CreatePrefixIndex(
+        const std::string& name, const std::string& compat_token,
+        const PrefixIndexOptions& options) {
+        return master_client_.CreatePrefixIndex(name, compat_token, options);
+    }
+    tl::expected<std::vector<ErrorCode>, ErrorCode> PrefixCommitBatch(
+        const std::string& name, const std::vector<PrefixNodeCommit>& nodes) {
+        return master_client_.PrefixCommitBatch(name, nodes);
+    }
+    tl::expected<PrefixMatchResult, ErrorCode> PrefixMatch(
+        const std::string& name, const std::string& packed_ids,
+        uint64_t id_size, bool lease) {
+        return master_client_.PrefixMatch(name, packed_ids, id_size, lease);
+    }
+
     /**
      * @brief Notify master that a disk replica was evicted locally
      * @param key The evicted object key

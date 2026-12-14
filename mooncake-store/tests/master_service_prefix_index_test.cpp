@@ -11,6 +11,7 @@
 #include "master_service.h"
 #include "master_service/master_service_test_peer.h"
 #include "master_service_test_fixture.h"
+#include "rpc_service.h"
 
 namespace mooncake::test {
 namespace {
@@ -509,6 +510,27 @@ TEST_F(PrefixIndexServiceTest, UnfinishedPutIsNotCommitted) {
                     .has_value());
     EXPECT_EQ(Commit({{.id = "n", .keys = {"open"}}}),
               Codes{ErrorCode::OBJECT_NOT_FOUND});
+}
+
+// The tenant a client sends scopes its indexes only with multi-tenancy on;
+// without it every client is the default tenant.
+TEST_F(PrefixIndexServiceTest, RpcTenantScopesIndexesWithMultiTenancy) {
+    for (const bool tenants : {false, true}) {
+        WrappedMasterServiceConfig config =
+            tenants ? MakeStrictWrappedConfig({"a", "b"})
+                    : WrappedMasterServiceConfig{};
+        config.enable_prefix_index = true;
+        config.enable_metric_reporting = false;
+        config.default_kv_lease_ttl = 100;
+        WrappedMasterService rpc(config);
+        ASSERT_TRUE(rpc.CreatePrefixIndex("i", "", {}, "a").has_value());
+        auto other = rpc.PrefixMatch("i", "", 0, false, "b");
+        EXPECT_EQ(other.has_value(), !tenants) << tenants;
+        if (tenants) {
+            EXPECT_EQ(other.error(), ErrorCode::PREFIX_INDEX_NOT_FOUND);
+        }
+        EXPECT_TRUE(rpc.PrefixMatch("i", "", 0, false, "a").has_value());
+    }
 }
 
 // The index's two object flags fit in ObjectMetadata's padding: objects cost

@@ -368,6 +368,16 @@ class RealClient : public PyClient {
     std::vector<int> batchRemove(const std::vector<std::string> &keys,
                                  bool force = false);
 
+    tl::expected<void, ErrorCode> createPrefixIndex(
+        const std::string &name, const std::string &compat_token,
+        const PrefixIndexOptions &options) override;
+    tl::expected<std::vector<ErrorCode>, ErrorCode> prefixCommitBatch(
+        const std::string &name,
+        const std::vector<PrefixNodeCommit> &nodes) override;
+    tl::expected<PrefixMatchResult, ErrorCode> prefixMatch(
+        const std::string &name, const std::string &packed_ids,
+        uint64_t id_size, bool lease) override;
+
     int tearDownAll();
 
     // Test-only seam: when set, setup_internal() builds the NoF runtime from

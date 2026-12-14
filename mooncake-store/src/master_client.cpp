@@ -170,6 +170,33 @@ template <auto Method>
 inline constexpr bool kMayBeMissingOnMaster = false;
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::CreatePrefixIndex> {
+    static constexpr const char* value = "CreatePrefixIndex";
+};
+
+template <>
+inline constexpr bool
+    kMayBeMissingOnMaster<&WrappedMasterService::CreatePrefixIndex> = true;
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::PrefixCommitBatch> {
+    static constexpr const char* value = "PrefixCommitBatch";
+};
+
+template <>
+inline constexpr bool
+    kMayBeMissingOnMaster<&WrappedMasterService::PrefixCommitBatch> = true;
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::PrefixMatch> {
+    static constexpr const char* value = "PrefixMatch";
+};
+
+template <>
+inline constexpr bool
+    kMayBeMissingOnMaster<&WrappedMasterService::PrefixMatch> = true;
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::MountSegment> {
     static constexpr const char* value = "MountSegment";
 };
@@ -1025,6 +1052,26 @@ tl::expected<long, ErrorCode> MasterClient::RemoveAll(bool force) {
         force, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
+}
+
+tl::expected<void, ErrorCode> MasterClient::CreatePrefixIndex(
+    const std::string& name, const std::string& compat_token,
+    const PrefixIndexOptions& options) {
+    return invoke_rpc<&WrappedMasterService::CreatePrefixIndex, void>(
+        name, compat_token, options, tenant_id_.value());
+}
+
+tl::expected<std::vector<ErrorCode>, ErrorCode> MasterClient::PrefixCommitBatch(
+    const std::string& name, const std::vector<PrefixNodeCommit>& nodes) {
+    return invoke_rpc<&WrappedMasterService::PrefixCommitBatch,
+                      std::vector<ErrorCode>>(name, nodes, tenant_id_.value());
+}
+
+tl::expected<PrefixMatchResult, ErrorCode> MasterClient::PrefixMatch(
+    const std::string& name, const std::string& packed_ids, uint64_t id_size,
+    bool lease) {
+    return invoke_rpc<&WrappedMasterService::PrefixMatch, PrefixMatchResult>(
+        name, packed_ids, id_size, lease, tenant_id_.value());
 }
 
 std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchRemove(

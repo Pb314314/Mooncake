@@ -17,6 +17,7 @@
 #include "client_metric.h"
 #include "config/rpc_protocol_config.h"
 #include "config/rpc_timeout_config.h"
+#include "prefix_index.h"
 #include "replica.h"
 #include "segment.h"
 #include "types.h"
@@ -381,6 +382,19 @@ class MasterClient {
      */
     [[nodiscard]] std::vector<tl::expected<void, ErrorCode>> BatchRemove(
         const std::vector<std::string>& keys, bool force = false);
+
+    // Prefix index (MasterService). A master without these RPCs (an older
+    // version) answers NOT_SUPPORTED; one running without
+    // --enable_prefix_index answers PREFIX_INDEX_DISABLED.
+    [[nodiscard]] tl::expected<void, ErrorCode> CreatePrefixIndex(
+        const std::string& name, const std::string& compat_token,
+        const PrefixIndexOptions& options);
+    [[nodiscard]] tl::expected<std::vector<ErrorCode>, ErrorCode>
+    PrefixCommitBatch(const std::string& name,
+                      const std::vector<PrefixNodeCommit>& nodes);
+    [[nodiscard]] tl::expected<PrefixMatchResult, ErrorCode> PrefixMatch(
+        const std::string& name, const std::string& packed_ids,
+        uint64_t id_size, bool lease);
 
     /**
      * @brief Registers a segment to master for allocation
