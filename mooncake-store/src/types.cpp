@@ -82,7 +82,14 @@ const std::string& toString(ErrorCode errorCode) noexcept {
         {ErrorCode::DFS_PARTIAL_WRITE, "DFS_PARTIAL_WRITE"},
         {ErrorCode::TENANT_QUOTA_EXCEEDED, "TENANT_QUOTA_EXCEEDED"},
         {ErrorCode::TENANT_NOT_REGISTERED, "TENANT_NOT_REGISTERED"},
-        {ErrorCode::TENANT_NOT_EMPTY, "TENANT_NOT_EMPTY"}};
+        {ErrorCode::TENANT_NOT_EMPTY, "TENANT_NOT_EMPTY"},
+        {ErrorCode::OBJECT_REFERENCED, "OBJECT_REFERENCED"},
+        {ErrorCode::PREFIX_INDEX_DISABLED, "PREFIX_INDEX_DISABLED"},
+        {ErrorCode::PREFIX_INDEX_NOT_FOUND, "PREFIX_INDEX_NOT_FOUND"},
+        {ErrorCode::PREFIX_INDEX_CONFLICT, "PREFIX_INDEX_CONFLICT"},
+        {ErrorCode::PREFIX_INDEX_PARENT_NOT_FOUND,
+         "PREFIX_INDEX_PARENT_NOT_FOUND"},
+        {ErrorCode::PREFIX_INDEX_LIMIT, "PREFIX_INDEX_LIMIT"}};
 
     auto it = errorCodeMap.find(errorCode);
     static const std::string unknownError = "UNKNOWN_ERROR";

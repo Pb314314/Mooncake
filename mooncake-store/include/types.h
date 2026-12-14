@@ -98,6 +98,11 @@ static constexpr uint64_t DEFAULT_KV_SOFT_PIN_TTL_MS =
 static constexpr uint64_t DEFAULT_MAX_KV_SOFT_PIN_TTL_MS =
     7 * 24 * 60 * 60 * 1000;  // 7 days
 static constexpr bool DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS = true;
+// How long a put with ReplicateConfig::prefix_index_pending waits for a
+// prefix index commit, from its start, before eviction may take it.
+static constexpr uint64_t DEFAULT_PREFIX_INDEX_PENDING_TTL_MS = 10000;
+// Its upper bound: a longer wait would pin unreferenced puts at will.
+static constexpr uint64_t MAX_PREFIX_INDEX_PENDING_TTL_MS = 10 * 60 * 1000;
 static constexpr double DEFAULT_EVICTION_RATIO = 0.05;
 static constexpr double DEFAULT_EVICTION_HIGH_WATERMARK_RATIO = 0.90;
 // Per-tenant eviction watermark, as a fraction of a tenant's own effective
@@ -379,6 +384,7 @@ enum class ErrorCode : int32_t {
     PROMOTION_ALREADY_EXISTS =
         -715,  ///< A MEMORY replica or an in-flight promotion already exists
                ///< for the key; not an error for best-effort prefetch.
+    OBJECT_REFERENCED = -716,  ///< A prefix index node references the object.
 
     // Transfer errors (Range: -800 to -899)
     TRANSFER_FAIL = -800,  ///< Transfer operation failed.
@@ -444,6 +450,14 @@ enum class ErrorCode : int32_t {
     TENANT_QUOTA_EXCEEDED = -1700,    ///< Tenant memory quota exceeded.
     TENANT_NOT_REGISTERED = -1701,    ///< Tenant has no quota policy.
     TENANT_NOT_EMPTY = -1702,         ///< Tenant still owns objects or quota.
+
+    // Prefix index errors (Range: -1800 to -1899)
+    PREFIX_INDEX_DISABLED = -1800,  ///< The master runs without the index.
+    PREFIX_INDEX_NOT_FOUND =
+        -1801,  ///< No such index (or the master restarted).
+    PREFIX_INDEX_CONFLICT = -1802,  ///< Exists with another resume or token.
+    PREFIX_INDEX_PARENT_NOT_FOUND = -1803,  ///< The commit's parent is gone.
+    PREFIX_INDEX_LIMIT = -1804,             ///< Too many indexes or nodes.
 };
 
 int32_t toInt(ErrorCode errorCode) noexcept;
