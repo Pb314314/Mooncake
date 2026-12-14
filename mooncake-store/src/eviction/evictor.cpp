@@ -52,7 +52,7 @@ struct Evictor::Aim {
 // namespace's part began, and the objects its policy deferred.
 class Evictor::Pass {
    public:
-    Pass(const Evictor& evictor, metadata::Namespace& ns,
+    Pass(Evictor& evictor, metadata::Namespace& ns,
          std::unique_ptr<metadata::EvictionIndex::Cursor> cursor,
          const Aim& aim, Report& report, Clock::time_point now)
         : evictor_(evictor),
@@ -132,52 +132,15 @@ class Evictor::Pass {
             Skip(hold, SkipReason::kMoved);
             return {};
         }
-        auto plan = Judge(hold, /*fallback=*/entry == nullptr);
-        if (!plan) {
-            return {};
-        }
-        auto effect = evictor_.reclaimer_.Apply(ns_, hold, *plan, report_);
+        auto effect = evictor_.Reclaim(ns_, hold, now_,
+                                       /*fallback=*/entry == nullptr, report_);
         if (!effect) {
-            report_.stopped = true;
-            return {};
-        }
-        report_.Add(*effect);
-        const ObjectView view{ns_.id(), hold.key(), hold.metadata()};
-        for (EvictionObserver* observer : evictor_.observers_) {
-            observer->OnApplied(view, *effect);
-        }
-        if (effect->needs_teardown) {
-            evictor_.reclaimer_.TearDown(ns_, hold);
-        }
-        return std::move(effect->detached);
-    }
-
-    // The plan for the object `hold` holds, or why it is skipped. An object
-    // the policy defers on the walk is kept for the fallback.
-    tl::expected<Plan, SkipReason> Judge(const route::WriteGuard& hold,
-                                         bool fallback) {
-        const ObjectMetadata& metadata = hold.metadata();
-        // Not const: ObjectMetadata::IsLeaseExpired takes it by reference.
-        Clock::time_point now = now_;
-        SkipReason reason;
-        if (metadata.IsHardPinned()) {
-            reason = SkipReason::kHardPinned;
-        } else if (!metadata.IsLeaseExpired(now)) {
-            // A surviving shared group lease keeps every member alive.
-            reason = SkipReason::kLeaseActive;
-        } else {
-            auto plan = evictor_.policy_.Decide(
-                Candidate{ns_.id(), hold.key(), metadata, now_, fallback});
-            if (plan) {
-                return plan;
-            }
-            reason = plan.error();
-            if (reason == SkipReason::kDeferred && !fallback) {
+            if (effect.error() == SkipReason::kDeferred && entry != nullptr) {
                 deferred_.back().push_back(hold.ref());
             }
+            return {};
         }
-        Skip(hold, reason);
-        return tl::make_unexpected(reason);
+        return std::move(effect->detached);
     }
 
     void Skip(const route::WriteGuard& hold, SkipReason reason) {
@@ -187,7 +150,7 @@ class Evictor::Pass {
         }
     }
 
-    const Evictor& evictor_;
+    Evictor& evictor_;
     metadata::Namespace& ns_;
     const std::unique_ptr<metadata::EvictionIndex::Cursor> cursor_;
     // The keys the index filed when the run began.
@@ -226,6 +189,46 @@ Report Evictor::Run(const TenantId& tenant_id, const ByteGoal& goal) {
                   Aim{.in_bytes = true, .target_bytes = goal.target_bytes});
 }
 
+tl::expected<Effect, SkipReason> Evictor::Reclaim(metadata::Namespace& ns,
+                                                  const route::WriteGuard& hold,
+                                                  Clock::time_point now,
+                                                  bool fallback,
+                                                  Report& report) {
+    const ObjectMetadata& metadata = hold.metadata();
+    SkipReason reason;
+    if (metadata.IsHardPinned()) {
+        reason = SkipReason::kHardPinned;
+    } else if (!metadata.IsLeaseExpired(now)) {
+        // A surviving shared group lease keeps every member alive.
+        reason = SkipReason::kLeaseActive;
+    } else {
+        auto plan = policy_.Decide(
+            Candidate{ns.id(), hold.key(), metadata, now, fallback});
+        if (plan) {
+            auto effect = reclaimer_.Apply(ns, hold, *plan, report);
+            if (!effect) {
+                report.stopped = true;
+                return Effect{};
+            }
+            report.Add(*effect);
+            const ObjectView view{ns.id(), hold.key(), hold.metadata()};
+            for (EvictionObserver* observer : observers_) {
+                observer->OnApplied(view, *effect);
+            }
+            if (effect->needs_teardown) {
+                reclaimer_.TearDown(ns, hold);
+            }
+            return std::move(*effect);
+        }
+        reason = plan.error();
+    }
+    const ObjectView view{ns.id(), hold.key(), metadata};
+    for (EvictionObserver* observer : observers_) {
+        observer->OnSkipped(view, reason);
+    }
+    return tl::make_unexpected(reason);
+}
+
 Report Evictor::RunFor(const Scope& scope, const Aim& aim) {
     std::vector<metadata::Namespace*> namespaces;
     if (const TenantId* tenant_id = scope.tenant_id()) {
@@ -257,10 +260,14 @@ Report Evictor::RunFor(const Scope& scope, const Aim& aim) {
             .Run();
     }
 
+    EndRun(scope, report);
+    return report;
+}
+
+void Evictor::EndRun(const Scope& scope, const Report& report) {
     for (EvictionObserver* observer : observers_) {
         observer->OnRunEnd(scope, report);
     }
-    return report;
 }
 
 }  // namespace eviction
