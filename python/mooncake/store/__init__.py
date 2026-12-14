@@ -59,6 +59,7 @@ _CPP_EXPORTS = frozenset(
         "PREFIX_INDEX_MAX_COMMIT_BYTES",
         "PREFIX_INDEX_MAX_MATCH_BYTES",
         "PREFIX_INDEX_TAIL_WINDOW",
+        "PREFIX_INDEX_NODE_KINDS",
     }
 )
 
