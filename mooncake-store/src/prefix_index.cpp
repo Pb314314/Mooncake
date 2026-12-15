@@ -474,7 +474,11 @@ void PrefixIndexManager::Refile(Node& node) {
     auto& victims = node.index->victims;
     auto entry = victims.extract(node.victim_it);
     entry.key() = key;
-    node.victim_it = victims.insert(std::move(entry));
+    // A re-file changes whether the node is superseded, not its rank. It
+    // goes first among equal ranks, so a parent re-filed by its child's
+    // commit stays ahead of the child, as in rank-set order.
+    node.victim_it =
+        victims.insert(victims.lower_bound(key), std::move(entry));
 }
 
 void PrefixIndexManager::Unfile(Node& node) {
