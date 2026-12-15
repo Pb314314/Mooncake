@@ -847,6 +847,37 @@ Malformed requests return HTTP 400. An inactive service plane returns HTTP
 503. A transport timeout leaves the result unknown; callers must coordinate
 retries with newer commands because replaying a pin resets its deadline.
 
+### Prefix Index Match Endpoint
+
+`POST /api/v1/prefix_index/match` asks how much of a request a prefix index
+can resume, without changing anything: it never leases, so eviction is the
+same as without the call. It is served on the master's admin HTTP port and
+needs `--enable_prefix_index`.
+
+```bash
+curl -X POST http://localhost:9003/api/v1/prefix_index/match \
+  -H 'Content-Type: application/json' \
+  -d '{"tenant_id":"default","name":"vllm","ids":["9f1c...","04ab..."],"block_size":16}'
+```
+
+- `name` is the index; `tenant_id` defaults to `default`.
+- `ids` are the ids of one request's blocks in hex, all of one length,
+  shallowest first. Any id may name a position that is not a node: a caller
+  that only knows the token ids and the hash function sends every block's id.
+  At most 8 MiB of ids (decoded).
+- `block_size` (optional) is the number of tokens per id.
+
+HTTP 200 returns the deepest resumable id's position, or `-1`, and with
+`block_size` the tokens it covers:
+
+```json
+{"deepest_index":1,"matched_tokens":32}
+```
+
+A malformed request returns HTTP 400, an unknown index 404, a master without
+the prefix index 409, and an inactive service plane 503. A hit's objects can
+still be lost before a load, so a caller treats the answer as a hint.
+
 ### Data Deletion Endpoints
 
 #### `POST /api/v1/remove_all`

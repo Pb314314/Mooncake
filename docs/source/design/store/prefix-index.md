@@ -96,7 +96,10 @@ The API is in the [Python reference](../../api-reference/python/mooncake-store.m
   length and returns the deepest resumable one's position, in one shared lock
   hold. With `lease=true` (the default) the hit node is protected from index
   eviction for the KV lease TTL, so the load that follows finds it (a node
-  lease, not an object lease); `lease=false` is a pure probe.
+  lease, not an object lease); `lease=false` is a pure probe. The admin
+  HTTP port serves the probe as `POST /api/v1/prefix_index/match` (never a
+  lease), for a router that has no store client
+  ([HTTP reference](../../api-reference/http/http-service.md#prefix-index-match-endpoint)).
 
 An index lives until the master restarts or a forced `remove_all` of its
 tenant: there is no expiry and no removal call. A forced `remove_all` drops
