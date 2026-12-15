@@ -555,6 +555,23 @@ class PyClient {
     virtual std::vector<int> batchRemove(const std::vector<std::string> &keys,
                                          bool force = false) = 0;
 
+    // Prefix index (MasterService). RealClient calls the master; other
+    // clients answer NOT_SUPPORTED.
+    virtual tl::expected<void, ErrorCode> createPrefixIndex(
+        const std::string &name, const std::string &compat_token,
+        const PrefixIndexOptions &options) {
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+    virtual tl::expected<std::vector<ErrorCode>, ErrorCode> prefixCommitBatch(
+        const std::string &name, const std::vector<PrefixNodeCommit> &nodes) {
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+    virtual tl::expected<PrefixMatchResult, ErrorCode> prefixMatch(
+        const std::string &name, const std::string &packed_ids,
+        uint64_t id_size, bool lease) {
+        return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+
     virtual int isExist(const std::string &key) = 0;
 
     virtual std::vector<int> batchIsExist(

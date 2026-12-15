@@ -835,6 +835,17 @@ config.group_ids = ["session-a"]
 store.put("key-a", b"value-a", config)
 ```
 
+#### prefix_index_pending
+**Type:** `bool | None`
+**Default:** `None` (off)
+**Description:** Keeps the written objects from eviction until a prefix index
+commit references them, or until `--prefix_index_pending_ttl_ms` passes from
+the start of the put. Use it for objects a [prefix index](#prefix-index-api)
+node will name. A master without `--enable_prefix_index` ignores it, and so
+does one where the client's tenant has no prefix index. A put whose wait ran
+out is evicted like any other object; its commit then fails with
+`OBJECT_NOT_FOUND`, as for a put that never landed.
+
 ---
 
 (choosing-a-parallel-tensor-io-api)=
@@ -886,6 +897,135 @@ See the [manifest contracts](../../design/mooncake-reshard/reshard-manifest.md),
 [weight reshard planner](../../design/mooncake-reshard/model-weight-reshard-planner.md), and
 [Store upload planning](../../design/mooncake-reshard/model-weight-store-upload-planning.md)
 for the configuration and execution boundaries.
+
+(prefix-index-api)=
+## Prefix Index API
+
+A prefix index answers "which of these ids is the deepest one I can resume
+from" in one call, and evicts the objects behind each answer together. It is
+off unless the master runs with `--enable_prefix_index`; see the
+[design page](../../design/store/prefix-index.md). Every call is scoped to the
+client's tenant. No call raises for an expected outcome: each returns status
+codes (`0` or a negative `ErrorCode`) and values. A malformed argument (an id
+that is not `bytes`, `bytearray`, `memoryview` or `str`, or an unknown node
+field) is `INVALID_PARAMS` too.
+
+| Code | Name | Meaning for a client |
+|---|---|---|
+| -1800 | `PREFIX_INDEX_DISABLED` | The master runs without the index: fall back to per-key lookups. |
+| -1801 | `PREFIX_INDEX_NOT_FOUND` | No such index, e.g. after a master restart, a failover or a forced `remove_all`: create it again. |
+| -1802 | `PREFIX_INDEX_CONFLICT` | The name exists with another `resume` or `compat_token`. |
+| -1803 | `PREFIX_INDEX_PARENT_NOT_FOUND` | The commit's parent is gone (evicted or never committed). |
+| -1804 | `PREFIX_INDEX_LIMIT` | Create: the tenant holds 64 indexes (without multi-tenancy every client is one tenant). Commit: the tenant's indexes hold 1,048,576 nodes. |
+| -716 | `OBJECT_REFERENCED` | `remove`/`upsert` of an object a node references. |
+| -704 | `OBJECT_NOT_FOUND` | A commit named an object that is missing or not complete. |
+| -600 | `INVALID_PARAMS` | A malformed argument, a limit exceeded, or a field the index's `resume` does not use. |
+| -1012 | `NOT_SUPPORTED` | The master is older than the prefix index, or the client is not a `MooncakeDistributedStore` connected to a master (the standalone-client mode does not forward these calls). |
+
+The limits are module constants of `mooncake.store`, the values this client
+was built with (the master checks its own):
+
+| Constant | Value | Limit |
+|---|---|---|
+| `PREFIX_INDEX_MAX_NODE_ENTRIES` | 2048 | Keys, tail keys and aliases of one node |
+| `PREFIX_INDEX_MAX_COMMIT_BYTES` | 16 MiB | All the strings of one commit call |
+| `PREFIX_INDEX_MAX_MATCH_BYTES` | 8 MiB | All the candidates of one match |
+
+Ids are at most 4096 bytes, index names 256 and compat tokens 4096.
+
+### create_prefix_index()
+
+```python
+create_prefix_index(name: str, resume: str = "node", compat_token: bytes | str = b"") -> int
+```
+
+Creates the index, or finds the one that exists with the same `resume` and
+`compat_token`. `resume="node"`: any live node (or alias) is an answer.
+`resume="tail"`: only a node with a tail (its `tail_keys` objects are still
+there; an empty `tail_keys` counts). `compat_token` is compared for equality
+only; put in it whatever makes two writers incompatible, such as a digest of
+your key layout and id scheme. An index lives until the master restarts or a
+forced `remove_all` of its tenant; nothing expires it. Returns `0` or an error
+code.
+
+### prefix_commit_batch()
+
+```python
+prefix_commit_batch(name: str, nodes: Sequence[dict]) -> list[int]
+```
+
+Each node is a dict with `id` and optionally `parent` (`None` or empty for a
+root), `keys`, `tail_keys` (`resume="tail"` only), `aliases` (`resume="node"`
+only: ids of earlier positions the node covers, each as long as `id`) and
+`resumable` (see below). Nodes commit in order, so a node may name an earlier
+one in the batch as its parent. Returns one code per node; a failure of the
+whole call (disabled, unknown index, malformed argument, RPC error) is
+repeated for every node.
+
+Commits are fail-closed: a node is rejected with `OBJECT_NOT_FOUND`, and
+nothing changes, unless every key is an object of the tenant with a complete
+replica. A rejected node makes the nodes below it fail with
+`PREFIX_INDEX_PARENT_NOT_FOUND`, so a client stops after a call that rejects
+one. Committing an existing node is a use of it (it ranks as read, without a
+lease), or gives a node without a tail its `tail_keys`; its other fields are
+ignored.
+
+A node over `PREFIX_INDEX_MAX_NODE_ENTRIES` is never committable, so a long
+step is split by the client. With `resume="node"`, end a node early and commit
+the rest as its child. With `resume="tail"`, commit the step's first keys as
+*segments*: nodes with `"resumable": False` and no `tail_keys`, each the
+parent of the next, then the rest with the tail as the step's last node, in
+one call. A match never returns a segment, and eviction takes the step whole.
+A segment left without a committed child at the end of the call is dropped.
+
+### prefix_match()
+
+```python
+prefix_match(name: str, candidates: bytes, lease: bool = True, id_len: int = 0) -> dict
+# {"code": int, "deepest_index": int}
+```
+
+`candidates` is one `bytes`-like object of ids `id_len` bytes long, back to
+back, shallowest first, along one chain. A candidate need not be a node: a
+caller that knows no positions can send the id of every block. The match scans
+from the deepest; `deepest_index` is the position of the deepest resumable
+candidate, or `-1`. `lease=True` leases that node for the KV lease
+TTL, so that index eviction keeps it for the load that follows;
+`lease=False` changes nothing. With no candidates the call only checks the
+index. A hit's objects can still be lost before the load (a segment goes
+away), so treat a failed load as a miss.
+
+### Pending puts and removal
+
+A put with `ReplicateConfig.prefix_index_pending` is kept from eviction until
+a commit references it, or for the master's `--prefix_index_pending_ttl_ms`
+(default 10 s) from its start. `remove` of a referenced object answers
+`OBJECT_REFERENCED`. `remove_all(force=True)` first drops **every** index of
+the tenant (other clients of the tenant get `PREFIX_INDEX_NOT_FOUND` next and
+create theirs again), then removes the objects.
+
+### Example
+
+```python
+from mooncake.store import MooncakeDistributedStore, ReplicateConfig
+
+store = MooncakeDistributedStore()
+store.setup(...)
+assert store.create_prefix_index("chat", "tail", b"layout-v1") == 0
+
+config = ReplicateConfig()
+config.prefix_index_pending = True
+store.put("chunk-0", chunk0, config)
+store.put("summary-0", summary0, config)
+codes = store.prefix_commit_batch(
+    "chat",
+    [{"id": b"c0", "parent": None, "keys": ["chunk-0"], "tail_keys": ["summary-0"]}],
+)
+hit = store.prefix_match("chat", b"c0c1", id_len=2)
+# hit["deepest_index"] == 0
+```
+
+---
 
 ## Model Weight Snapshot API
 

@@ -58,7 +58,8 @@ class LeaseEvictionIndex final : public EvictionIndex {
 
     // Whether eviction may ever take memory from `metadata`.
     [[nodiscard]] static bool Qualifies(const ObjectMetadata& metadata) {
-        return !metadata.IsHardPinned() &&
+        // A prefix index evicts the objects it references itself.
+        return !metadata.IsHardPinned() && !metadata.prefix_index_referenced &&
                metadata.HasReplica([](const Replica& replica) {
                    return replica.is_memory_replica() && replica.is_completed();
                });

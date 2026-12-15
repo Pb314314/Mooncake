@@ -55,6 +55,9 @@ _CPP_EXPORTS = frozenset(
         "REPLICA_MOVE",
         "PENDING",
         "SUCCESS",
+        "PREFIX_INDEX_MAX_NODE_ENTRIES",
+        "PREFIX_INDEX_MAX_COMMIT_BYTES",
+        "PREFIX_INDEX_MAX_MATCH_BYTES",
     }
 )
 

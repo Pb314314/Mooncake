@@ -161,6 +161,39 @@ MasterMetricManager::MasterMetricManager()
                            "Total number of Remove all requests received"),
       remove_all_failures_("master_remove_all_failures_total",
                            "Total number of failed Remove all requests"),
+      prefix_index_requests_("master_prefix_index_requests_total",
+                             "Prefix index requests received, by op", {"op"}),
+      prefix_index_failures_("master_prefix_index_failures_total",
+                             "Prefix index requests failed, by op", {"op"}),
+      prefix_index_matches_("master_prefix_index_matches_total",
+                            "Prefix index matches answered"),
+      prefix_index_match_hits_("master_prefix_index_match_hits_total",
+                               "Prefix index matches that found a node"),
+      prefix_index_evicted_nodes_("master_prefix_index_evicted_nodes_total",
+                                  "Prefix index eviction victims"),
+      prefix_index_evicted_bytes_(
+          "master_prefix_index_evicted_bytes_total",
+          "Memory of the objects prefix index eviction let go of"),
+      prefix_index_commit_nodes_("master_prefix_index_commit_nodes_total",
+                                 "Prefix index nodes committed, by outcome",
+                                 {"code"}),
+      prefix_index_pending_expired_(
+          "master_prefix_index_pending_expired_total",
+          "Pending puts evicted before a prefix index commit referenced them"),
+      prefix_index_indexes_("master_prefix_indexes", "Prefix indexes"),
+      prefix_index_backlog_(
+          "master_prefix_index_backlog",
+          "Lost objects and released nodes the prefix index has yet to "
+          "process"),
+      prefix_index_nodes_("master_prefix_index_nodes",
+                          "Live prefix index nodes"),
+      prefix_index_referenced_bytes_(
+          "master_prefix_index_referenced_bytes",
+          "Bytes of objects a prefix index node references"),
+      prefix_index_hold_us_(
+          "master_prefix_index_hold_us",
+          "Time the prefix index holds its lock exclusively (us)",
+          {50, 100, 250, 500, 1000, 5000, 20000}),
 
       mount_segment_requests_("master_mount_segment_requests_total",
                               "Total number of MountSegment requests received"),
@@ -1193,6 +1226,39 @@ void MasterMetricManager::inc_remove_by_regex_failures(int64_t val) {
 void MasterMetricManager::inc_remove_all_requests(int64_t val) {
     remove_all_requests_.inc(val);
 }
+void MasterMetricManager::inc_prefix_index_requests(const std::string& op) {
+    prefix_index_requests_.inc({op});
+}
+void MasterMetricManager::inc_prefix_index_failures(const std::string& op) {
+    prefix_index_failures_.inc({op});
+}
+void MasterMetricManager::inc_prefix_index_matches(bool hit) {
+    prefix_index_matches_.inc();
+    if (hit) prefix_index_match_hits_.inc();
+}
+void MasterMetricManager::inc_prefix_index_evictions(int64_t nodes,
+                                                     int64_t bytes) {
+    prefix_index_evicted_nodes_.inc(nodes);
+    prefix_index_evicted_bytes_.inc(bytes);
+}
+void MasterMetricManager::inc_prefix_index_commit_nodes(const std::string& code,
+                                                        int64_t val) {
+    prefix_index_commit_nodes_.inc({code}, val);
+}
+void MasterMetricManager::inc_prefix_index_pending_expired(int64_t val) {
+    prefix_index_pending_expired_.inc(val);
+}
+void MasterMetricManager::set_prefix_index_state(int64_t indexes, int64_t nodes,
+                                                 int64_t referenced_bytes,
+                                                 int64_t backlog) {
+    prefix_index_indexes_.update(indexes);
+    prefix_index_backlog_.update(backlog);
+    prefix_index_nodes_.update(nodes);
+    prefix_index_referenced_bytes_.update(referenced_bytes);
+}
+void MasterMetricManager::observe_prefix_index_hold_us(int64_t us) {
+    prefix_index_hold_us_.observe(us);
+}
 void MasterMetricManager::inc_remove_all_failures(int64_t val) {
     remove_all_failures_.inc(val);
 }
@@ -2196,6 +2262,19 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(remove_by_regex_failures_);
     serialize_metric(remove_all_requests_);
     serialize_metric(remove_all_failures_);
+    serialize_metric(prefix_index_requests_);
+    serialize_metric(prefix_index_failures_);
+    serialize_metric(prefix_index_matches_);
+    serialize_metric(prefix_index_match_hits_);
+    serialize_metric(prefix_index_evicted_nodes_);
+    serialize_metric(prefix_index_evicted_bytes_);
+    serialize_metric(prefix_index_commit_nodes_);
+    serialize_metric(prefix_index_pending_expired_);
+    serialize_metric(prefix_index_indexes_);
+    serialize_metric(prefix_index_backlog_);
+    serialize_metric(prefix_index_nodes_);
+    serialize_metric(prefix_index_referenced_bytes_);
+    serialize_metric(prefix_index_hold_us_);
     serialize_metric(mount_segment_requests_);
     serialize_metric(mount_segment_failures_);
     serialize_metric(unmount_segment_requests_);

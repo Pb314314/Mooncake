@@ -170,6 +170,16 @@ struct MasterService::MemoryEviction {
 
         tl::expected<eviction::Plan, eviction::SkipReason> Decide(
             const eviction::Candidate& candidate) const override {
+            // The prefix index evicts what it references, and what a commit
+            // is about to reference stays until it can.
+            const ObjectMetadata& metadata = candidate.metadata;
+            if (metadata.prefix_index_referenced ||
+                (metadata.prefix_index_pending &&
+                 candidate.now < metadata.put_start_time +
+                                     service_.prefix_index_pending_ttl_)) {
+                return tl::make_unexpected(
+                    eviction::SkipReason::kIndexReferenced);
+            }
             // A managed weight leaves memory only through its manager.
             if (candidate.metadata.IsGrouped() &&
                 service_.weight_manager_.IsManagedGroup(
@@ -361,10 +371,25 @@ struct MasterService::MemoryEviction {
         const char* medium_;
     };
 
+    // Counts the puts kept for a prefix index commit that eviction took
+    // once their wait ran out, unreferenced.
+    class PendingExpiredObserver final : public eviction::EvictionObserver {
+       public:
+        void OnApplied(const eviction::ObjectView& view,
+                       const eviction::Effect& effect) override {
+            if (view.metadata.prefix_index_pending &&
+                (effect.released_bytes > 0 || effect.offload_bytes > 0)) {
+                MasterMetricManager::instance()
+                    .inc_prefix_index_pending_expired();
+            }
+        }
+    };
+
     struct Settings {
         bool through_oplog = false;
         bool allow_evict_soft_pinned = false;
         bool offload_on_evict = false;
+        bool prefix_index = false;
         eviction::OffloadingReclaimer::Options offload;
     };
 
@@ -395,6 +420,9 @@ struct MasterService::MemoryEviction {
         if (!settings.through_oplog) {
             observers.push_back(&kv_events);
         }
+        if (settings.prefix_index) {
+            observers.push_back(&pending_expired);
+        }
         return observers;
     }
 
@@ -404,10 +432,90 @@ struct MasterService::MemoryEviction {
     OffloadQueue offload_queue;
     eviction::OffloadingReclaimer offloading;
     KvEventObserver kv_events;
+    PendingExpiredObserver pending_expired;
     eviction::MetricsObserver metrics;
     eviction::LogObserver log;
     // Last, so everything it refers to is built first.
     eviction::Evictor evictor;
+};
+
+uint64_t MasterService::ReleasePrefixIndexReference(
+    const TenantId& tenant_id, const std::string& key,
+    PrefixIndexManager::Objects::ReleaseMode mode, eviction::Report* round) {
+    using Mode = PrefixIndexManager::Objects::ReleaseMode;
+    std::shared_lock<std::shared_mutex> lock(master_state_mutex_);
+    metadata::Namespace* ns = namespaces_.Lookup(tenant_id);
+    if (ns == nullptr) {
+        return 0;
+    }
+    // Declared first: the replicas it takes are freed after the key lock.
+    std::optional<eviction::Effect> effect;
+    std::optional<route::WriteGuard> hold = ns->objects.Write(key);
+    if (!hold || !hold->has_object() ||
+        !hold->metadata().prefix_index_referenced) {
+        return 0;
+    }
+    ObjectMetadata& metadata = hold->metadata();
+    metadata.prefix_index_referenced = false;
+    if (mode != Mode::kUndo) {
+        // Its node was in: no longer waiting for one.
+        metadata.prefix_index_pending = false;
+    }
+    if (round == nullptr) {
+        return 0;
+    }
+    uint64_t memory = 0;
+    for (const Replica& replica : metadata.GetAllReplicas()) {
+        if (replica.is_memory_replica() && replica.is_completed()) {
+            memory += metadata.TotalLength();
+        }
+    }
+    ++round->filed;
+    // Judged as by the round that wants the memory, in its first pass: a
+    // pin, a lease, a replica in use or an offload keeps what it keeps, and
+    // the object is ordinary eviction's again. Past a failed OpLog write
+    // (round->stopped) it is left to ordinary eviction.
+    if (!round->stopped) {
+        auto reclaimed = memory_eviction_->evictor.Reclaim(
+            *ns, *hold, std::chrono::system_clock::now(), /*fallback=*/false,
+            *round);
+        if (reclaimed) {
+            effect = std::move(*reclaimed);
+        }
+    }
+    hold.reset();
+    return memory;
+}
+
+// A prefix index eviction round over `scope`'s indexes, toward `goal_bytes`
+// of their objects' memory. It is an eviction run of its own: one report, so
+// the offload cap and the run observers apply to the round as a whole.
+struct MasterService::PrefixIndexRound final
+    : public PrefixIndexManager::EvictionRound {
+    PrefixIndexRound(MasterService& service, const eviction::Scope& scope,
+                     uint64_t goal_bytes)
+        : service_(service) {
+        evicted =
+            service.prefix_index_->Evict(scope.tenant_id(), goal_bytes, *this);
+        service.memory_eviction_->evictor.EndRun(scope, report);
+        if (evicted.victims > 0) {
+            MasterMetricManager::instance().inc_prefix_index_evictions(
+                evicted.victims, evicted.bytes);
+        }
+    }
+
+    uint64_t Evict(const TenantId& tenant_id,
+                   const std::string& key) noexcept override {
+        return service_.ReleasePrefixIndexReference(
+            tenant_id, key, PrefixIndexManager::Objects::ReleaseMode::kRelease,
+            &report);
+    }
+
+    PrefixIndexManager::Evicted evicted;
+    eviction::Report report;
+
+   private:
+    MasterService& service_;
 };
 
 // KVCS reuses the common replica evictor above. Provider deletion and the DFS
@@ -664,9 +772,13 @@ MasterService::MasterService(const MasterServiceConfig& config)
             .through_oplog = enable_oplog_,
             .allow_evict_soft_pinned = allow_evict_soft_pinned_objects_,
             .offload_on_evict = offload_on_evict_,
+            .prefix_index = config.enable_prefix_index,
             .offload = {.cap = static_cast<long>(offloading_queue_limit_ *
                                                  config.offload_cap_ratio),
                         .force_evict = config.offload_force_evict}});
+    if (config.enable_prefix_index) {
+        InitPrefixIndex(config);
+    }
     // Promotion-on-hit: when Get observes a LOCAL_DISK-only key, queue an
     // async copy back to MEMORY. Only meaningful when offload is enabled
     // (otherwise no LOCAL_DISK replicas exist in the first place).
@@ -2254,6 +2366,11 @@ void MasterService::EraseMetadata(
     AccountCacheTotalRemoval(metadata);
     if (metadata.GetCommittedSoftPinTimeout()) {
         soft_pin_deadline_index_.Remove(tenant_id.MakeScopedKey(key));
+    }
+    if (metadata.prefix_index_referenced) {
+        // Erased underneath the index (segment or client gone): the nodes
+        // that need it go at the index's next step.
+        prefix_index_->ObjectLost(tenant_id, key);
     }
     hold.TearDown();
 }
@@ -5180,6 +5297,7 @@ auto MasterService::InsertMetadata(
     metadata.BeginSessionTag(config.SessionId(), eligible_replica_ids);
     metadata.BeginSoftPinAction(soft_pin_request,
                                 std::move(eligible_replica_ids));
+    metadata.prefix_index_pending = PrefixIndexPending(config, tenant_id);
     if (deadline_to_index) {
         soft_pin_deadline_index_.Upsert(tenant_id.MakeScopedKey(key),
                                         *deadline_to_index);
@@ -5991,6 +6109,10 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 MetadataAccessorRW::CreateKey{.cleanup_invalid = false});
             if (auto admitted = accessor.Grow(0); !admitted) {
                 return tl::make_unexpected(admitted.error());
+            }
+            if (accessor.IsPublished() &&
+                accessor.Get().prefix_index_referenced) {
+                return tl::make_unexpected(ErrorCode::OBJECT_REFERENCED);
             }
 
             // Group membership is immutable while an object exists, including
@@ -7364,11 +7486,14 @@ tl::expected<void, ErrorCode> MasterService::MoveRevoke(
     return {};
 }
 
-// How a single-key remove reports a refusal: a held lease is routine, while
-// the other refusals mean a write or a copy is still on the object.
+// How a single-key remove reports a refusal: a held lease or a prefix index
+// reference is routine, while the other refusals mean a write or a copy is
+// still on the object.
 static void LogRemoveRefused(const std::string& key, ErrorCode error) {
     if (error == ErrorCode::OBJECT_HAS_LEASE) {
         VLOG(1) << "key=" << key << ", error=object_has_lease";
+    } else if (error == ErrorCode::OBJECT_REFERENCED) {
+        VLOG(1) << "key=" << key << ", error=object_referenced";
     } else if (error == ErrorCode::REPLICA_IS_NOT_READY) {
         LOG(ERROR) << "key=" << key << ", error=replica_not_ready";
     } else {
@@ -7445,6 +7570,10 @@ tl::expected<void, ErrorCode> MasterService::MarkRemovedAndPersist(
 tl::expected<void, ErrorCode> MasterService::CheckRemovable(
     const ObjectMetadata& metadata, const route::ObjectState& state, bool force,
     std::chrono::system_clock::time_point now) {
+    // Even forced: the index would point at a missing object.
+    if (metadata.prefix_index_referenced) {
+        return tl::make_unexpected(ErrorCode::OBJECT_REFERENCED);
+    }
     if (!force && !metadata.IsLeaseExpired(now)) {
         return tl::make_unexpected(ErrorCode::OBJECT_HAS_LEASE);
     }
@@ -7554,6 +7683,11 @@ auto MasterService::RemoveByRegex(const std::string& regex_pattern,
 }
 
 long MasterService::RemoveAll(bool force) {
+    // A forced remove-all takes the prefix indexes first, which would
+    // otherwise keep the objects they reference.
+    if (force && prefix_index_ != nullptr) {
+        prefix_index_->DropTenant(nullptr);
+    }
     long removed_count = 0;
     int64_t total_freed_size = 0;
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
@@ -7614,9 +7748,12 @@ long MasterService::RemoveAll(bool force) {
 }
 
 long MasterService::RemoveAll(const TenantId& tenant_id, bool force) {
+    const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
+    if (force && prefix_index_ != nullptr) {
+        prefix_index_->DropTenant(&normalized_tenant);
+    }
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     auto now = std::chrono::system_clock::now();
-    const TenantId& normalized_tenant = ResolveRequestTenantId(tenant_id);
     // This overload knows its tenant up front, so the epoch can be read before
     // the scan starts rather than at first sight of an object.
     const uint64_t entry_epoch = ReadKvTenantEpoch(normalized_tenant.value());
@@ -9703,6 +9840,9 @@ void MasterService::EvictionThreadFunc() {
         if (policy_ != nullptr) {
             policy_->OnMaintenance();
         }
+        if (prefix_index_ != nullptr) {
+            prefix_index_->Maintain();
+        }
 
 #ifdef USE_NOF
         double nof_used_ratio = nof_segment_manager_.GetUsage().used_ratio();
@@ -10009,9 +10149,20 @@ MasterService::NamespaceEvictionResult MasterService::EvictNamespaceMemory(
     if (target_bytes == 0) {
         return {};
     }
-    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    const eviction::Report report = memory_eviction_->evictor.Run(
-        tenant_id, eviction::ByteGoal{.target_bytes = target_bytes});
+    eviction::Report report;
+    {
+        std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+        report = memory_eviction_->evictor.Run(
+            tenant_id, eviction::ByteGoal{.target_bytes = target_bytes});
+    }
+    // The rest from the tenant's prefix indexes: what they reference counts
+    // toward its quota too.
+    if (prefix_index_ != nullptr && report.released_bytes < target_bytes) {
+        PrefixIndexRound index(*this, eviction::Scope::Of(tenant_id),
+                               target_bytes - report.released_bytes);
+        report.released_bytes += index.report.released_bytes;
+        report.evicted_objects += index.report.evicted_objects;
+    }
     return {.freed_bytes = report.released_bytes,
             .evicted_objects = report.evicted_objects};
 }
@@ -10023,22 +10174,46 @@ void MasterService::BatchEvict(double evict_ratio_target,
     const bool allocation_pressure =
         need_mem_eviction_.exchange(false, std::memory_order_relaxed);
 
-    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    // Writes that expired before they finished, and replicas whose release
-    // was deferred, go first, so the round judges what is left.
-    const auto now = std::chrono::system_clock::now();
-    VisitNamespaces(
-        [&](const TenantId& /*tenant_id*/, metadata::Namespace& ns) {
-            DiscardExpiredProcessingReplicas(ns, now);
-        });
-    const uint64_t released_discarded = ReleaseExpiredDiscardedReplicas(now);
-    const eviction::Report report = memory_eviction_->evictor.Run(
-        eviction::Scope::All(),
-        eviction::ObjectGoal{.target_ratio = evict_ratio_target,
-                             .min_ratio = evict_ratio_lowerbound});
-    const bool made_progress = report.MadeProgress() || released_discarded > 0;
+    // The prefix index's share of the round, in bytes: the round's target
+    // ratio of the memory in use, less what the objects gave. One goal for
+    // the pool, met from all tenants' indexes in rank order.
+    const uint64_t index_goal_bytes =
+        prefix_index_ == nullptr
+            ? 0
+            : static_cast<uint64_t>(
+                  evict_ratio_target *
+                  static_cast<double>(
+                      segment_manager_.GetMemoryUsage().used_bytes));
+    eviction::Report report;
+    uint64_t released_discarded = 0;
+    {
+        std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+        // Writes that expired before they finished, and replicas whose
+        // release was deferred, go first, so the round judges what is left.
+        const auto now = std::chrono::system_clock::now();
+        VisitNamespaces(
+            [&](const TenantId& /*tenant_id*/, metadata::Namespace& ns) {
+                DiscardExpiredProcessingReplicas(ns, now);
+            });
+        released_discarded = ReleaseExpiredDiscardedReplicas(now);
+        report = memory_eviction_->evictor.Run(
+            eviction::Scope::All(),
+            eviction::ObjectGoal{.target_ratio = evict_ratio_target,
+                                 .min_ratio = evict_ratio_lowerbound});
+    }
+    // What the index let go of is ordinary eviction's again: progress, even
+    // where a pin or a lease keeps it for now.
+    std::optional<PrefixIndexRound> index;
+    if (index_goal_bytes > report.released_bytes) {
+        index.emplace(*this, eviction::Scope::All(),
+                      index_goal_bytes - report.released_bytes);
+    }
+    const bool made_progress =
+        report.MadeProgress() || released_discarded > 0 ||
+        (index && (index->report.MadeProgress() || index->evicted.bytes > 0));
     if (allocation_pressure && !report.stopped && !made_progress &&
-        report.filed > 0) {
+        (report.filed > 0 ||
+         (prefix_index_ != nullptr && prefix_index_->GetStats().nodes > 0))) {
         need_mem_eviction_.store(true, std::memory_order_relaxed);
     }
 
@@ -10047,8 +10222,11 @@ void MasterService::BatchEvict(double evict_ratio_target,
     // nothing filed and nothing released had nothing to succeed or fail at.
     auto& metrics = MasterMetricManager::instance();
     if (made_progress) {
-        const auto objects = static_cast<int64_t>(report.evicted_objects);
-        const auto bytes = static_cast<int64_t>(report.released_bytes);
+        const auto objects =
+            static_cast<int64_t>(report.evicted_objects +
+                                 (index ? index->report.evicted_objects : 0));
+        const auto bytes = static_cast<int64_t>(
+            report.released_bytes + (index ? index->report.released_bytes : 0));
         metrics.inc_eviction_success(objects, bytes);
         metrics.inc_mem_eviction_success(objects, bytes);
     } else if (report.filed > 0) {

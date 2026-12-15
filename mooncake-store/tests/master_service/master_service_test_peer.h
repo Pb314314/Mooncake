@@ -481,6 +481,13 @@ class MasterServiceTestPeer {
         return service_.EvictNamespaceMemory(tenant_id, target_bytes);
     }
 
+    // What the eviction thread does for the prefix index, until nothing is
+    // pending.
+    void MaintainPrefixIndex() {
+        while (!service_.prefix_index_->Maintain()) {
+        }
+    }
+
     void FinalizeExpiredProcessingReplicasAfterDurable(
         route::ObjectRef object, const OpLogEntry& durable_entry,
         const std::chrono::system_clock::time_point& ttl) {

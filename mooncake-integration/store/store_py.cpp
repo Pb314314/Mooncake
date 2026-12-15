@@ -505,6 +505,70 @@ inline std::span<const char> contiguous_buffer_span(
 
 #include "store_py_internal.h"
 
+// A prefix index id, key or token from Python: bytes, bytearray, memoryview,
+// or str as UTF-8. Nothing else: any other type would make a wrong id.
+std::optional<std::string> PrefixBytes(py::handle value) {
+    if (py::isinstance<py::str>(value) || py::isinstance<py::bytes>(value)) {
+        return value.cast<std::string>();
+    }
+    if (py::isinstance<py::bytearray>(value) ||
+        py::isinstance<py::memoryview>(value)) {
+        py::buffer_info info =
+            py::reinterpret_borrow<py::buffer>(value).request();
+        if (!PyBuffer_IsContiguous(info.view(), 'C')) return std::nullopt;
+        return std::string(static_cast<const char *>(info.ptr),
+                           info.size * info.itemsize);
+    }
+    return std::nullopt;
+}
+
+// Any sequence of PrefixBytes values, appended to `out`; None is empty.
+bool PrefixBytesList(py::handle value, std::vector<std::string> &out) {
+    if (value.is_none()) return true;
+    if (py::isinstance<py::str>(value) || py::isinstance<py::bytes>(value) ||
+        !py::isinstance<py::sequence>(value)) {
+        return false;
+    }
+    for (py::handle item : py::reinterpret_borrow<py::sequence>(value)) {
+        auto bytes = PrefixBytes(item);
+        if (!bytes) return false;
+        out.push_back(std::move(*bytes));
+    }
+    return true;
+}
+
+// A commit node: a dict with `id`, and optionally `parent` (None or empty for
+// a root), `keys`, `tail_keys`, `aliases` and `resumable` (a bool); no other
+// key.
+std::optional<PrefixNodeCommit> PrefixNode(py::handle item) {
+    if (!py::isinstance<py::dict>(item)) return std::nullopt;
+    PrefixNodeCommit node;
+    bool has_id = false;
+    for (auto [key, value] : py::reinterpret_borrow<py::dict>(item)) {
+        if (!py::isinstance<py::str>(key)) return std::nullopt;
+        const auto field = key.cast<std::string>();
+        if (field == "id" || field == "parent") {
+            if (field == "parent" && value.is_none()) continue;
+            auto bytes = PrefixBytes(value);
+            if (!bytes) return std::nullopt;
+            (field == "id" ? node.id : node.parent) = std::move(*bytes);
+            has_id = has_id || field == "id";
+        } else if (field == "keys" || field == "tail_keys" ||
+                   field == "aliases") {
+            auto &out = field == "keys"        ? node.keys
+                        : field == "tail_keys" ? node.tail_keys
+                                               : node.aliases;
+            if (!PrefixBytesList(value, out)) return std::nullopt;
+        } else if (field == "resumable" && py::isinstance<py::bool_>(value)) {
+            node.resumable = value.cast<bool>();
+        } else {
+            return std::nullopt;
+        }
+    }
+    if (!has_id) return std::nullopt;
+    return node;
+}
+
 }  // namespace
 
 class RangedReadSnapshotPy {
@@ -2143,6 +2207,11 @@ PYBIND11_MODULE(_store, m) {
     m.def("_deserialize_tensor", &deserialize_tensor_from_bytes,
           "Deserialize Mooncake tensor metadata plus payload bytes.");
 
+    // Prefix index limits of this build; a master enforces its own.
+    m.attr("PREFIX_INDEX_MAX_NODE_ENTRIES") = kMaxPrefixNodeEntries;
+    m.attr("PREFIX_INDEX_MAX_COMMIT_BYTES") = kMaxPrefixCommitBytes;
+    m.attr("PREFIX_INDEX_MAX_MATCH_BYTES") = kMaxPrefixMatchBytes;
+
     py::class_<RangedReadSnapshotPy, std::shared_ptr<RangedReadSnapshotPy>>(
         m, "RangedReadSnapshot",
         "Reusable metadata snapshot for repeated ranged reads");
@@ -2195,6 +2264,16 @@ PYBIND11_MODULE(_store, m) {
                std::optional<std::vector<std::string>> ids) {
                 config.session_ids.reset();
                 if (ids) config.session_ids = std::move(*ids);
+            })
+        .def_property(
+            "prefix_index_pending",
+            [](const ReplicateConfig &config) -> std::optional<bool> {
+                if (!config.prefix_index_pending) return std::nullopt;
+                return *config.prefix_index_pending;
+            },
+            [](ReplicateConfig &config, std::optional<bool> pending) {
+                config.prefix_index_pending.reset();
+                if (pending) config.prefix_index_pending = *pending;
             })
         .def_property(
             "residency_affinity_ids",
@@ -2658,6 +2737,84 @@ PYBIND11_MODULE(_store, m) {
             py::arg("keys"), py::arg("force") = false,
             "Batch remove objects by keys. Returns a list of status codes "
             "(0=success, negative=error code) for each key.")
+        .def(
+            "create_prefix_index",
+            [](MooncakeStorePyWrapper &self, const std::string &name,
+               const std::string &resume, py::handle compat_token) {
+                PrefixIndexOptions options;
+                auto token = PrefixBytes(compat_token);
+                if (resume == "tail") {
+                    options.resume = PrefixResume::kTail;
+                } else if (resume != "node" || !token) {
+                    return toInt(ErrorCode::INVALID_PARAMS);
+                }
+                py::gil_scoped_release release;
+                auto result =
+                    self.store_->createPrefixIndex(name, *token, options);
+                return result ? 0 : toInt(result.error());
+            },
+            py::arg("name"), py::arg("resume") = "node",
+            py::arg("compat_token") = py::bytes(""),
+            "Create a prefix index, or find the one that exists with the same "
+            "resume rule and compat token. Returns 0 or a negative error "
+            "code: PREFIX_INDEX_CONFLICT for another resume or token, "
+            "PREFIX_INDEX_DISABLED when the master runs without the index.")
+        .def(
+            "prefix_commit_batch",
+            [](MooncakeStorePyWrapper &self, const std::string &name,
+               const py::sequence &nodes) {
+                std::vector<PrefixNodeCommit> commits;
+                commits.reserve(nodes.size());
+                for (py::handle item : nodes) {
+                    auto node = PrefixNode(item);
+                    if (!node) {
+                        return std::vector<int>(
+                            nodes.size(), toInt(ErrorCode::INVALID_PARAMS));
+                    }
+                    commits.push_back(std::move(*node));
+                }
+                py::gil_scoped_release release;
+                auto result = self.store_->prefixCommitBatch(name, commits);
+                std::vector<int> codes;
+                if (!result) {
+                    codes.assign(commits.size(), toInt(result.error()));
+                } else {
+                    for (ErrorCode code : *result) codes.push_back(toInt(code));
+                }
+                return codes;
+            },
+            py::arg("name"), py::arg("nodes"),
+            "Commit prefix index nodes (a list or tuple), each a dict with id "
+            "and optionally parent, keys, tail_keys, aliases and resumable. "
+            "Returns one code per node: 0, or e.g. OBJECT_NOT_FOUND when a "
+            "key is not a complete object. "
+            "A failure of the whole call is repeated for every node.")
+        .def(
+            "prefix_match",
+            [](MooncakeStorePyWrapper &self, const std::string &name,
+               py::handle candidates, bool lease, size_t id_len) {
+                py::dict out;
+                out["code"] = toInt(ErrorCode::INVALID_PARAMS);
+                out["deepest_index"] = -1;
+                if (py::isinstance<py::str>(candidates)) return out;
+                auto packed = PrefixBytes(candidates);
+                if (!packed) return out;
+                tl::expected<PrefixMatchResult, ErrorCode> result;
+                {
+                    py::gil_scoped_release release;
+                    result =
+                        self.store_->prefixMatch(name, *packed, id_len, lease);
+                }
+                out["code"] = result ? 0 : toInt(result.error());
+                if (result) out["deepest_index"] = result->deepest_index;
+                return out;
+            },
+            py::arg("name"), py::arg("candidates"), py::arg("lease") = true,
+            py::arg("id_len") = 0,
+            "The deepest resumable one of candidates, shallowest first: one "
+            "bytes object of ids of id_len bytes each, back to back. Returns "
+            "{'code', 'deepest_index' (-1 if none)}; lease=False changes "
+            "nothing.")
         .def(
             "is_exist",
             [](MooncakeStorePyWrapper &self, const std::string &key,

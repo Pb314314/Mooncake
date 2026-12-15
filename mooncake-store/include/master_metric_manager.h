@@ -183,6 +183,20 @@ class MasterMetricManager {
     void inc_remove_by_regex_failures(int64_t val = 1);
     void inc_remove_all_requests(int64_t val = 1);
     void inc_remove_all_failures(int64_t val = 1);
+    // Prefix index (prefix_index.h). `op` names the RPC.
+    void inc_prefix_index_requests(const std::string& op);
+    void inc_prefix_index_failures(const std::string& op);
+    void inc_prefix_index_matches(bool hit);
+    // Victims, and the memory their objects held.
+    void inc_prefix_index_evictions(int64_t nodes, int64_t bytes);
+    // Committed nodes by outcome (an ErrorCode name, OK included).
+    void inc_prefix_index_commit_nodes(const std::string& code, int64_t val);
+    // Puts with prefix_index_pending evicted before a commit referenced
+    // them.
+    void inc_prefix_index_pending_expired(int64_t val = 1);
+    void set_prefix_index_state(int64_t indexes, int64_t nodes,
+                                int64_t referenced_bytes, int64_t backlog);
+    void observe_prefix_index_hold_us(int64_t us);
     void inc_mount_segment_requests(int64_t val = 1);
     void inc_mount_segment_failures(int64_t val = 1);
     void inc_mount_nof_segment_requests(int64_t val = 1);
@@ -661,6 +675,19 @@ class MasterMetricManager {
     ylt::metric::counter_t remove_by_regex_failures_;
     ylt::metric::counter_t remove_all_requests_;
     ylt::metric::counter_t remove_all_failures_;
+    ylt::metric::dynamic_counter_1t prefix_index_requests_;
+    ylt::metric::dynamic_counter_1t prefix_index_failures_;
+    ylt::metric::counter_t prefix_index_matches_;
+    ylt::metric::counter_t prefix_index_match_hits_;
+    ylt::metric::counter_t prefix_index_evicted_nodes_;
+    ylt::metric::counter_t prefix_index_evicted_bytes_;
+    ylt::metric::dynamic_counter_1t prefix_index_commit_nodes_;
+    ylt::metric::counter_t prefix_index_pending_expired_;
+    ylt::metric::gauge_t prefix_index_indexes_;
+    ylt::metric::gauge_t prefix_index_backlog_;
+    ylt::metric::gauge_t prefix_index_nodes_;
+    ylt::metric::gauge_t prefix_index_referenced_bytes_;
+    ylt::metric::histogram_t prefix_index_hold_us_;
     ylt::metric::counter_t mount_segment_requests_;
     ylt::metric::counter_t mount_segment_failures_;
     ylt::metric::counter_t unmount_segment_requests_;

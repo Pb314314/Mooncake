@@ -841,6 +841,13 @@ mooncake_master \
 | `--tenant_quota_connector_uri` | empty | Connector URI; for `file`, the writable YAML policy path; for `etcd`, the endpoints string |
 | `--tenant_eviction_high_watermark_ratio` | `0.90` | Usage ratio of a tenant's own effective quota that triggers background eviction for that tenant; `0` disables it |
 
+### Prefix Index
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--enable_prefix_index` | `false` | Serve prefix indexes (see [Prefix Index](../design/store/prefix-index.md)); off, the calls return `PREFIX_INDEX_DISABLED`. Not with `--enable_oplog`. With HA without OpLog, a new leader starts with no indexes |
+| `--prefix_index_pending_ttl_ms` | `10000` | How long a put with `prefix_index_pending` is kept from eviction, from its start, while it waits for a prefix index commit. At most `600000`; size it above the client's commit lag |
+
 ### High Availability
 
 **Master Node High Availability**

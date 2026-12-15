@@ -117,6 +117,8 @@ class MasterAdminServer {
 
     void HandleSoftPin(coro_http::coro_http_request& req,
                        coro_http::coro_http_response& resp, bool unpin);
+    void HandlePrefixMatch(coro_http::coro_http_request& req,
+                           coro_http::coro_http_response& resp);
 
     void RegisterHandler();
     void RefreshStorageMetrics() const;

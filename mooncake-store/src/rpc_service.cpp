@@ -1020,6 +1020,57 @@ WrappedMasterService::BatchUpdateSoftPin(const std::vector<std::string>& keys,
         });
 }
 
+namespace {
+
+// The prefix index RPCs' request tenant, as for other calls, and metrics.
+template <typename Fn>
+auto PrefixIndexRpc(MasterService& service, const char* op,
+                    const std::string& tenant_id, Fn&& fn) {
+    auto& metrics = MasterMetricManager::instance();
+    metrics.inc_prefix_index_requests(op);
+    auto result = WithRequestTenant(service.IsTenantQuotaEnabled()
+                                        ? std::string_view(tenant_id)
+                                        : TenantId::kDefaultValue,
+                                    std::forward<Fn>(fn));
+    if (!result) metrics.inc_prefix_index_failures(op);
+    return result;
+}
+
+}  // namespace
+
+tl::expected<void, ErrorCode> WrappedMasterService::CreatePrefixIndex(
+    const std::string& name, const std::string& compat_token,
+    const PrefixIndexOptions& options, const std::string& tenant_id) {
+    return PrefixIndexRpc(
+        master_service_, "create", tenant_id,
+        [&](const TenantId& tenant) -> tl::expected<void, ErrorCode> {
+            const ErrorCode code = master_service_.CreatePrefixIndex(
+                name, tenant, compat_token, options);
+            if (code != ErrorCode::OK) return tl::make_unexpected(code);
+            return {};
+        });
+}
+
+tl::expected<std::vector<ErrorCode>, ErrorCode>
+WrappedMasterService::PrefixCommitBatch(
+    const std::string& name, const std::vector<PrefixNodeCommit>& nodes,
+    const std::string& tenant_id) {
+    return PrefixIndexRpc(
+        master_service_, "commit", tenant_id, [&](const TenantId& tenant) {
+            return master_service_.PrefixCommitBatch(name, tenant, nodes);
+        });
+}
+
+tl::expected<PrefixMatchResult, ErrorCode> WrappedMasterService::PrefixMatch(
+    const std::string& name, const std::string& packed_ids, uint64_t id_size,
+    bool lease, const std::string& tenant_id) {
+    return PrefixIndexRpc(master_service_, "match", tenant_id,
+                          [&](const TenantId& tenant) {
+                              return master_service_.PrefixMatch(
+                                  name, tenant, packed_ids, id_size, lease);
+                          });
+}
+
 std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchRemove(
     const std::vector<std::string>& keys, bool force,
     const std::string& tenant_id) {
@@ -2090,7 +2141,10 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::BatchUpsertEnd,
         &WrappedMasterService::BatchUpsertRevoke, &WrappedMasterService::Remove,
         &WrappedMasterService::RemoveByRegex, &WrappedMasterService::RemoveAll,
-        &WrappedMasterService::BatchRemove, &WrappedMasterService::MountSegment,
+        &WrappedMasterService::BatchRemove,
+        &WrappedMasterService::CreatePrefixIndex,
+        &WrappedMasterService::PrefixCommitBatch,
+        &WrappedMasterService::PrefixMatch, &WrappedMasterService::MountSegment,
         &WrappedMasterService::MountNoFSegment,
         &WrappedMasterService::ReMountSegment,
         &WrappedMasterService::ReMountNoFSegment,

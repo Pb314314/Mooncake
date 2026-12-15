@@ -3070,6 +3070,35 @@ std::vector<int> RealClient::batchRemove(const std::vector<std::string> &keys,
     return ret;
 }
 
+tl::expected<void, ErrorCode> RealClient::createPrefixIndex(
+    const std::string &name, const std::string &compat_token,
+    const PrefixIndexOptions &options) {
+    if (!client_) {
+        LOG(ERROR) << "Client is not initialized";
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    return client_->CreatePrefixIndex(name, compat_token, options);
+}
+
+tl::expected<std::vector<ErrorCode>, ErrorCode> RealClient::prefixCommitBatch(
+    const std::string &name, const std::vector<PrefixNodeCommit> &nodes) {
+    if (!client_) {
+        LOG(ERROR) << "Client is not initialized";
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    return client_->PrefixCommitBatch(name, nodes);
+}
+
+tl::expected<PrefixMatchResult, ErrorCode> RealClient::prefixMatch(
+    const std::string &name, const std::string &packed_ids, uint64_t id_size,
+    bool lease) {
+    if (!client_) {
+        LOG(ERROR) << "Client is not initialized";
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    return client_->PrefixMatch(name, packed_ids, id_size, lease);
+}
+
 tl::expected<bool, ErrorCode> RealClient::isExist_internal(
     const std::string &key) {
     if (!client_) {

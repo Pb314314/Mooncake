@@ -4,6 +4,7 @@
 #include <async_simple/coro/Lazy.h>
 #include <async_simple/coro/SyncAwait.h>
 
+#include <atomic>
 #include <csignal>
 #include <string>
 #include <vector>
@@ -161,6 +162,39 @@ template <>
 struct RpcNameTraits<&WrappedMasterService::BatchRemove> {
     static constexpr const char* value = "BatchRemove";
 };
+
+// RPCs that older masters lack. Against such a master they report
+// NOT_SUPPORTED, so a caller can tell "this master does not offer it" apart
+// from a failed call; every other RPC reports RPC_FAIL as before.
+template <auto Method>
+inline constexpr bool kMayBeMissingOnMaster = false;
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::CreatePrefixIndex> {
+    static constexpr const char* value = "CreatePrefixIndex";
+};
+
+template <>
+inline constexpr bool
+    kMayBeMissingOnMaster<&WrappedMasterService::CreatePrefixIndex> = true;
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::PrefixCommitBatch> {
+    static constexpr const char* value = "PrefixCommitBatch";
+};
+
+template <>
+inline constexpr bool
+    kMayBeMissingOnMaster<&WrappedMasterService::PrefixCommitBatch> = true;
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::PrefixMatch> {
+    static constexpr const char* value = "PrefixMatch";
+};
+
+template <>
+inline constexpr bool
+    kMayBeMissingOnMaster<&WrappedMasterService::PrefixMatch> = true;
 
 template <>
 struct RpcNameTraits<&WrappedMasterService::MountSegment> {
@@ -389,6 +423,22 @@ DEFINE_WEIGHT_RPC_NAME(DeleteWeightRevision);
 
 #undef DEFINE_WEIGHT_RPC_NAME
 
+// NOT_SUPPORTED, for an RPC the master does not offer (an older version).
+// Expected on every call to such a master, so each RPC warns once per process.
+template <auto ServiceMethod>
+ErrorCode NotOffered() {
+    static std::atomic<bool> reported{false};
+    if (!reported.exchange(true)) {
+        LOG(WARNING) << RpcNameTraits<ServiceMethod>::value
+                     << " is not offered by the master (older version): "
+                        "NOT_SUPPORTED";
+    } else {
+        VLOG(1) << RpcNameTraits<ServiceMethod>::value
+                << " is not offered by the master";
+    }
+    return ErrorCode::NOT_SUPPORTED;
+}
+
 template <auto ServiceMethod, typename ReturnType, typename... Args>
 tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
     const std::shared_ptr<RpcClientPool::ClientPool>& client_pool,
@@ -420,6 +470,13 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
                 if (result.error().code == coro_rpc::errc::timed_out) {
                     LOG(ERROR) << "RPC call timed out: " << result.error().msg;
                     co_return tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
+                }
+                if constexpr (kMayBeMissingOnMaster<ServiceMethod>) {
+                    if (result.error().code ==
+                        coro_rpc::errc::function_not_registered) {
+                        co_return tl::make_unexpected(
+                            NotOffered<ServiceMethod>());
+                    }
                 }
                 LOG(ERROR) << "RPC call failed: " << result.error().msg;
                 co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
@@ -480,6 +537,14 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
                     input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
             }
             auto result = co_await std::move(ret.value());
+            if constexpr (kMayBeMissingOnMaster<ServiceMethod>) {
+                if (!result && result.error().code ==
+                                   coro_rpc::errc::function_not_registered) {
+                    co_return std::vector<tl::expected<ResultType, ErrorCode>>(
+                        input_size,
+                        tl::make_unexpected(NotOffered<ServiceMethod>()));
+                }
+            }
             if (!result) {
                 const ErrorCode err_code =
                     (result.error().code == coro_rpc::errc::timed_out)
@@ -987,6 +1052,26 @@ tl::expected<long, ErrorCode> MasterClient::RemoveAll(bool force) {
         force, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
+}
+
+tl::expected<void, ErrorCode> MasterClient::CreatePrefixIndex(
+    const std::string& name, const std::string& compat_token,
+    const PrefixIndexOptions& options) {
+    return invoke_rpc<&WrappedMasterService::CreatePrefixIndex, void>(
+        name, compat_token, options, tenant_id_.value());
+}
+
+tl::expected<std::vector<ErrorCode>, ErrorCode> MasterClient::PrefixCommitBatch(
+    const std::string& name, const std::vector<PrefixNodeCommit>& nodes) {
+    return invoke_rpc<&WrappedMasterService::PrefixCommitBatch,
+                      std::vector<ErrorCode>>(name, nodes, tenant_id_.value());
+}
+
+tl::expected<PrefixMatchResult, ErrorCode> MasterClient::PrefixMatch(
+    const std::string& name, const std::string& packed_ids, uint64_t id_size,
+    bool lease) {
+    return invoke_rpc<&WrappedMasterService::PrefixMatch, PrefixMatchResult>(
+        name, packed_ids, id_size, lease, tenant_id_.value());
 }
 
 std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchRemove(

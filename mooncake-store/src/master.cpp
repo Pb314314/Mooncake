@@ -155,6 +155,25 @@ DEFINE_string(max_kv_soft_pin_ttl, kDefaultMaxKvSoftPinTtlFlagValue,
 DEFINE_bool(allow_evict_soft_pinned_objects,
             mooncake::DEFAULT_ALLOW_EVICT_SOFT_PINNED_OBJECTS,
             "Whether to allow eviction of soft pinned objects during eviction");
+DEFINE_bool(enable_prefix_index, false,
+            "Serve prefix indexes: chains of nodes that reference objects, "
+            "matched by the deepest id in one call and evicted node by node. "
+            "Off: the prefix index calls return PREFIX_INDEX_DISABLED. Not "
+            "with --enable_oplog");
+DEFINE_uint64(prefix_index_pending_ttl_ms,
+              mooncake::DEFAULT_PREFIX_INDEX_PENDING_TTL_MS,
+              "How long a put with prefix_index_pending set is kept from "
+              "eviction, from its start, while it waits for a prefix index "
+              "commit");
+DEFINE_validator(prefix_index_pending_ttl_ms,
+                 [](const char* flagname, uint64_t value) {
+                     if (value <= mooncake::MAX_PREFIX_INDEX_PENDING_TTL_MS) {
+                         return true;
+                     }
+                     LOG(ERROR) << "--" << flagname << " must be at most "
+                                << mooncake::MAX_PREFIX_INDEX_PENDING_TTL_MS;
+                     return false;
+                 });
 DEFINE_validator(default_kv_lease_ttl, ValidateDurationFlag);
 DEFINE_validator(default_kv_soft_pin_ttl, ValidateDurationFlag);
 DEFINE_validator(max_kv_soft_pin_ttl, ValidateDurationFlag);
@@ -561,6 +580,12 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetBool("allow_evict_soft_pinned_objects",
                            &master_config.allow_evict_soft_pinned_objects,
                            FLAGS_allow_evict_soft_pinned_objects);
+    default_config.GetBool("enable_prefix_index",
+                           &master_config.enable_prefix_index,
+                           FLAGS_enable_prefix_index);
+    default_config.GetUInt64("prefix_index_pending_ttl_ms",
+                             &master_config.prefix_index_pending_ttl_ms,
+                             FLAGS_prefix_index_pending_ttl_ms);
     default_config.GetDouble("eviction_ratio", &master_config.eviction_ratio,
                              FLAGS_eviction_ratio);
     default_config.GetDouble("eviction_high_watermark_ratio",
@@ -895,6 +920,17 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.allow_evict_soft_pinned_objects =
             FLAGS_allow_evict_soft_pinned_objects;
+    }
+    if ((google::GetCommandLineFlagInfo("enable_prefix_index", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.enable_prefix_index = FLAGS_enable_prefix_index;
+    }
+    if ((google::GetCommandLineFlagInfo("prefix_index_pending_ttl_ms", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.prefix_index_pending_ttl_ms =
+            FLAGS_prefix_index_pending_ttl_ms;
     }
     if ((google::GetCommandLineFlagInfo("eviction_ratio", &info) &&
          !info.is_default) ||
@@ -1506,6 +1542,10 @@ int main(int argc, char* argv[]) {
         LOG(FATAL) << "enable_oplog requires enable_ha=true";
         return 1;
     }
+    if (master_config.enable_prefix_index && master_config.enable_oplog) {
+        LOG(FATAL) << "enable_prefix_index does not support enable_oplog yet";
+        return 1;
+    }
     if (master_config.enable_oplog &&
         !mooncake::ha::HaBackendSupportsOpLog(master_config.ha_backend_type)) {
         LOG(FATAL) << "enable_oplog requires ha_backend_type=etcd or redis";
@@ -1593,6 +1633,9 @@ int main(int argc, char* argv[]) {
         << ", max_kv_soft_pin_ttl=" << master_config.max_kv_soft_pin_ttl
         << ", allow_evict_soft_pinned_objects="
         << master_config.allow_evict_soft_pinned_objects
+        << ", enable_prefix_index=" << master_config.enable_prefix_index
+        << ", prefix_index_pending_ttl_ms="
+        << master_config.prefix_index_pending_ttl_ms
         << ", eviction_ratio=" << master_config.eviction_ratio
         << ", eviction_high_watermark_ratio="
         << master_config.eviction_high_watermark_ratio

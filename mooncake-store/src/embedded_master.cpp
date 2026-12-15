@@ -87,6 +87,8 @@ bool EmbeddedMaster::Start(InProcMasterConfig config) {
         wms_cfg.enable_offload = config.enable_offload.has_value()
                                      ? config.enable_offload.value()
                                      : false;
+        wms_cfg.enable_prefix_index =
+            config.enable_prefix_index.value_or(false);
         wms_cfg.eviction_ratio = DEFAULT_EVICTION_RATIO;
         wms_cfg.eviction_high_watermark_ratio =
             config.eviction_high_watermark_ratio.has_value()

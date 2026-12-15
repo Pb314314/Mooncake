@@ -60,6 +60,7 @@
 #include "ha/oplog/ordered_oplog_writer.h"
 #include "allocator.h"
 #include "metadata_store.h"
+#include "prefix_index.h"
 
 namespace mooncake {
 
@@ -74,6 +75,10 @@ class HaKvBackend;
 class HttpMetadataServer;
 class OpLogBatchStorage;
 class OrderedOpLogWriter;
+
+namespace eviction {
+struct Report;
+}  // namespace eviction
 
 namespace test {
 class MasterServiceTestPeer;
@@ -242,6 +247,22 @@ class MasterService {
      */
     auto ExistKey(const std::string& key, const TenantId& tenant_id)
         -> tl::expected<bool, ErrorCode>;
+
+    // Prefix index (prefix_index.h). Every call returns
+    // PREFIX_INDEX_DISABLED unless the master runs with
+    // --enable_prefix_index; an unknown index is PREFIX_INDEX_NOT_FOUND.
+    ErrorCode CreatePrefixIndex(const std::string& name,
+                                const TenantId& tenant_id,
+                                const std::string& compat_token,
+                                const PrefixIndexOptions& options);
+    // One code per node. Fail-closed: a node whose keys are not all objects
+    // with a complete replica is rejected and changes nothing.
+    tl::expected<std::vector<ErrorCode>, ErrorCode> PrefixCommitBatch(
+        const std::string& name, const TenantId& tenant_id,
+        const std::vector<PrefixNodeCommit>& nodes);
+    tl::expected<PrefixMatchResult, ErrorCode> PrefixMatch(
+        const std::string& name, const TenantId& tenant_id,
+        const std::string& packed_ids, uint64_t id_size, bool lease);
 
     std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
         const std::vector<std::string>& keys, const TenantId& tenant_id);
@@ -1646,6 +1667,26 @@ class MasterService {
     // starts.
     struct MemoryEviction;
     std::unique_ptr<MemoryEviction> memory_eviction_;
+
+    // Prefix index (prefix_index.h): set only with enable_prefix_index.
+    // Lock order: its lock comes before master_state_mutex_.
+    struct PrefixIndexObjects;
+    void InitPrefixIndex(const MasterServiceConfig& config);
+    std::unique_ptr<PrefixIndexManager::Objects> prefix_index_objects_;
+    std::unique_ptr<PrefixIndexManager> prefix_index_;
+    std::chrono::milliseconds prefix_index_pending_ttl_{0};
+    // The prefix index let go of `key` (see Objects::ReleaseMode): clears
+    // its mark. With `round`, then reclaims its memory as an eviction run
+    // would, into that run's report, and returns the memory it held.
+    uint64_t ReleasePrefixIndexReference(
+        const TenantId& tenant_id, const std::string& key,
+        PrefixIndexManager::Objects::ReleaseMode mode,
+        eviction::Report* round = nullptr);
+    struct PrefixIndexRound;
+    // Whether a put with `config` is kept for a prefix index commit.
+    bool PrefixIndexPending(const ReplicateConfig& config,
+                            const TenantId& tenant_id) const;
+
     struct KvcsDfsEviction;
     std::unique_ptr<KvcsDfsEviction> kvcs_dfs_eviction_;
 

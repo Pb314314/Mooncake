@@ -140,6 +140,7 @@ MASTER_PID=$!
 sleep 1
 MC_METADATA_SERVER=http://127.0.0.1:8080/metadata DEFAULT_KV_LEASE_TTL=500 python test_distributed_object_store.py
 MC_METADATA_SERVER=http://127.0.0.1:8080/metadata DEFAULT_KV_LEASE_TTL=500 python test_replicated_distributed_object_store.py
+MC_METADATA_SERVER=http://127.0.0.1:8080/metadata DEFAULT_KV_LEASE_TTL=500 python test_prefix_index.py
 
 pip install torch numpy safetensors packaging
 MC_METADATA_SERVER=http://127.0.0.1:8080/metadata DEFAULT_KV_LEASE_TTL=500 python test_put_get_tensor.py
@@ -157,6 +158,15 @@ MC_METADATA_SERVER=http://127.0.0.1:8080/metadata DEFAULT_KV_LEASE_TTL=500 pytho
 DUMMY_TEST_PID_2=$!
 wait $DUMMY_TEST_PID_1 $DUMMY_TEST_PID_2
 kill $CLIENT_PID || true
+kill $MASTER_PID || true
+wait $MASTER_PID 2>/dev/null || true
+
+echo "Running prefix index tests (--enable_prefix_index=true)..."
+mooncake_master --default_kv_lease_ttl=500 --enable_prefix_index=true &
+MASTER_PID=$!
+sleep 1
+MC_METADATA_SERVER=http://127.0.0.1:8080/metadata DEFAULT_KV_LEASE_TTL=500 \
+    PREFIX_INDEX_ENABLED=1 python test_prefix_index.py
 kill $MASTER_PID || true
 wait $MASTER_PID 2>/dev/null || true
 

@@ -81,6 +81,18 @@ class Evictor {
     Report Run(const Scope& scope, const ObjectGoal& goal);
     Report Run(const TenantId& tenant_id, const ByteGoal& goal);
 
+    // Judges and reclaims the object `hold` holds in `ns` as a run does, and
+    // tells the observers, for a caller that picked the objects itself: one
+    // `report` across its run, then EndRun. The effect carries the replicas
+    // taken off, to free once `hold` is let go. `fallback`: the object comes
+    // back after the policy deferred it.
+    tl::expected<Effect, SkipReason> Reclaim(metadata::Namespace& ns,
+                                             const route::WriteGuard& hold,
+                                             Clock::time_point now,
+                                             bool fallback, Report& report);
+    // Tells the observers that a run over `scope` is over.
+    void EndRun(const Scope& scope, const Report& report);
+
    private:
     struct Aim;
     class Pass;

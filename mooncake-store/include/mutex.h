@@ -1,9 +1,13 @@
 #ifndef THREAD_SAFETY_ANALYSIS_MUTEX_H
 #define THREAD_SAFETY_ANALYSIS_MUTEX_H
 
+#include <pthread.h>
+
 #include <atomic>
+#include <cassert>
 #include <mutex>
 #include <shared_mutex>
+#include <system_error>
 
 #if defined(__x86_64__)
 #include <immintrin.h>
@@ -38,6 +42,9 @@
 
 #define REQUIRES(...) \
     THREAD_ANNOTATION_ATTRIBUTE__(requires_capability(__VA_ARGS__))
+
+#define REQUIRES_SHARED(...) \
+    THREAD_ANNOTATION_ATTRIBUTE__(requires_shared_capability(__VA_ARGS__))
 
 #define ACQUIRE(...) \
     THREAD_ANNOTATION_ATTRIBUTE__(acquire_capability(__VA_ARGS__))
@@ -114,6 +121,55 @@ class CAPABILITY("shared_mutex") SharedMutex {
 
     // For negative capabilities.
     const SharedMutex& operator!() const { return *this; }
+};
+
+// A shared mutex that lets a waiting writer in before readers that arrive
+// after it, so a stream of readers cannot starve writers. Writer preference
+// needs glibc; elsewhere it is a plain pthread rwlock.
+class CAPABILITY("shared_mutex") WriterPreferringSharedMutex {
+   public:
+    WriterPreferringSharedMutex() {
+        pthread_rwlockattr_t attr;
+        pthread_rwlockattr_init(&attr);
+#ifdef __GLIBC__
+        pthread_rwlockattr_setkind_np(
+            &attr, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
+#endif
+        const int rc = pthread_rwlock_init(&lock_, &attr);
+        pthread_rwlockattr_destroy(&attr);
+        if (rc != 0) {
+            throw std::system_error(rc, std::generic_category(),
+                                    "pthread_rwlock_init");
+        }
+    }
+    ~WriterPreferringSharedMutex() { pthread_rwlock_destroy(&lock_); }
+    WriterPreferringSharedMutex(const WriterPreferringSharedMutex&) = delete;
+    WriterPreferringSharedMutex& operator=(const WriterPreferringSharedMutex&) =
+        delete;
+
+    // These fail only on misuse (a recursive or unowned lock).
+    void lock() ACQUIRE() {
+        [[maybe_unused]] const int rc = pthread_rwlock_wrlock(&lock_);
+        assert(rc == 0);
+    }
+    void unlock() RELEASE() {
+        [[maybe_unused]] const int rc = pthread_rwlock_unlock(&lock_);
+        assert(rc == 0);
+    }
+    void lock_shared() ACQUIRE_SHARED() {
+        [[maybe_unused]] const int rc = pthread_rwlock_rdlock(&lock_);
+        assert(rc == 0);
+    }
+    void unlock_shared() RELEASE_SHARED() {
+        [[maybe_unused]] const int rc = pthread_rwlock_unlock(&lock_);
+        assert(rc == 0);
+    }
+
+    // For negative capabilities.
+    const WriterPreferringSharedMutex& operator!() const { return *this; }
+
+   private:
+    pthread_rwlock_t lock_;
 };
 
 // Simple spin lock implementation using std::atomic_flag for exclusive locking
