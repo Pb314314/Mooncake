@@ -538,8 +538,8 @@ bool PrefixBytesList(py::handle value, std::vector<std::string> &out) {
 }
 
 // A commit node: a dict with `id`, and optionally `parent` (None or empty for
-// a root), `keys`, `tail_keys`, `aliases` and `resumable` (a bool); no other
-// key.
+// a root), `keys`, `tail_keys`, `aliases`, `resumable` (a bool) and `kind`
+// ("tip" or "checkpoint"); no other key.
 std::optional<PrefixNodeCommit> PrefixNode(py::handle item) {
     if (!py::isinstance<py::dict>(item)) return std::nullopt;
     PrefixNodeCommit node;
@@ -561,6 +561,15 @@ std::optional<PrefixNodeCommit> PrefixNode(py::handle item) {
             if (!PrefixBytesList(value, out)) return std::nullopt;
         } else if (field == "resumable" && py::isinstance<py::bool_>(value)) {
             node.resumable = value.cast<bool>();
+        } else if (field == "kind" && py::isinstance<py::str>(value)) {
+            const auto kind = value.cast<std::string>();
+            if (kind == "tip") {
+                node.kind = PrefixNodeKind::kTip;
+            } else if (kind == "checkpoint") {
+                node.kind = PrefixNodeKind::kCheckpoint;
+            } else {
+                return std::nullopt;
+            }
         } else {
             return std::nullopt;
         }
@@ -2211,6 +2220,9 @@ PYBIND11_MODULE(_store, m) {
     m.attr("PREFIX_INDEX_MAX_NODE_ENTRIES") = kMaxPrefixNodeEntries;
     m.attr("PREFIX_INDEX_MAX_COMMIT_BYTES") = kMaxPrefixCommitBytes;
     m.attr("PREFIX_INDEX_MAX_MATCH_BYTES") = kMaxPrefixMatchBytes;
+    // Present when prefix_commit_batch takes `kind`: an older binding refuses
+    // unknown node fields.
+    m.attr("PREFIX_INDEX_NODE_KINDS") = py::make_tuple("tip", "checkpoint");
 
     py::class_<RangedReadSnapshotPy, std::shared_ptr<RangedReadSnapshotPy>>(
         m, "RangedReadSnapshot",
@@ -2785,7 +2797,8 @@ PYBIND11_MODULE(_store, m) {
             },
             py::arg("name"), py::arg("nodes"),
             "Commit prefix index nodes (a list or tuple), each a dict with id "
-            "and optionally parent, keys, tail_keys, aliases and resumable. "
+            "and optionally parent, keys, tail_keys, aliases, resumable and "
+            "kind ('tip' or 'checkpoint', the default). "
             "Returns one code per node: 0, or e.g. OBJECT_NOT_FOUND when a "
             "key is not a complete object. "
             "A failure of the whole call is repeated for every node.")

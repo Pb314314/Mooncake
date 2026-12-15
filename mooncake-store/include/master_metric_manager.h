@@ -187,8 +187,12 @@ class MasterMetricManager {
     void inc_prefix_index_requests(const std::string& op);
     void inc_prefix_index_failures(const std::string& op);
     void inc_prefix_index_matches(bool hit);
-    // Victims, and the memory their objects held.
-    void inc_prefix_index_evictions(int64_t nodes, int64_t bytes);
+    // Victims (and of them superseded ones), and the memory their objects
+    // held.
+    void inc_prefix_index_evictions(int64_t nodes, int64_t superseded,
+                                    int64_t bytes);
+    // Memory the index let go of in eviction that is not free yet.
+    void set_prefix_index_kept_bytes(int64_t bytes);
     // Committed nodes by outcome (an ErrorCode name, OK included).
     void inc_prefix_index_commit_nodes(const std::string& code, int64_t val);
     // Puts with prefix_index_pending evicted before a commit referenced
@@ -681,6 +685,8 @@ class MasterMetricManager {
     ylt::metric::counter_t prefix_index_match_hits_;
     ylt::metric::counter_t prefix_index_evicted_nodes_;
     ylt::metric::counter_t prefix_index_evicted_bytes_;
+    ylt::metric::counter_t prefix_index_superseded_victims_;
+    ylt::metric::gauge_t prefix_index_kept_bytes_;
     ylt::metric::dynamic_counter_1t prefix_index_commit_nodes_;
     ylt::metric::counter_t prefix_index_pending_expired_;
     ylt::metric::gauge_t prefix_index_indexes_;

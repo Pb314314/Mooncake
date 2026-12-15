@@ -226,6 +226,29 @@ class TestPrefixIndex(PrefixIndexTestBase):
         self.assertEqual(store.prefix_commit_batch("long", [alone]), [0])
         self.assertEqual(self.remove_soon("seg-only"), 0)
 
+    def test_kinds(self):
+        store = self.store
+        # The binding says it takes kinds: a client checks this, not a call.
+        self.assertEqual(mooncake_store.PREFIX_INDEX_NODE_KINDS, ("tip", "checkpoint"))
+        self.create("kinds", "tail")
+        self.put("kk-a", "kt-a", "kk-b", "kt-b")
+        nodes = [
+            {"id": "a", "keys": ["kk-a"], "tail_keys": ["kt-a"], "kind": "checkpoint"},
+            {
+                "id": "b",
+                "parent": "a",
+                "keys": ["kk-b"],
+                "tail_keys": ["kt-b"],
+                "kind": "tip",
+            },
+        ]
+        bad = [dict(nodes[0], kind="leaf")]
+        self.assertEqual(store.prefix_commit_batch("kinds", bad), [INVALID_PARAMS])
+        self.assertEqual(store.prefix_commit_batch("kinds", nodes), [0, 0])
+        self.assertEqual(store.prefix_commit_batch("kinds", nodes[::-1]), [0, 0])
+        match = store.prefix_match("kinds", b"ab", id_len=1)
+        self.assertEqual(match["deepest_index"], 1)
+
     def test_chunked_cache_client_sequence(self):
         """The call sequence of a client that caches a sequence in chunks
         (as an inference engine's KV cache connector does): create per resume rule,
@@ -261,6 +284,8 @@ class TestPrefixIndex(PrefixIndexTestBase):
                     node["aliases"] = [sid(p) for p in range(parent + g, end, g)]
                 else:
                     node["tail_keys"] = tail_keys(end)
+                    # The connector's kinds: a fork point is a checkpoint.
+                    node["kind"] = "checkpoint" if end in junctions else "tip"
                 nodes.append(node)
                 parent = end
             rcs = store.prefix_commit_batch(name, nodes)
@@ -276,6 +301,7 @@ class TestPrefixIndex(PrefixIndexTestBase):
             self.assertEqual(result["code"], 0)
             return (result["deepest_index"] + 1) * g
 
+        junctions = {4}
         self.create(name, resume, token)
         # A writer with another layout is refused.
         self.assertEqual(

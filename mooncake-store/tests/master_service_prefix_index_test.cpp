@@ -451,6 +451,34 @@ TEST_F(PrefixIndexServiceTest, KeptVictimsCountTowardTheGoal) {
     }
 }
 
+// Memory a round let go of that a lease still holds counts in later rounds
+// too, until it is free: they do not take more victims for it.
+TEST_F(PrefixIndexServiceTest, KeptMemoryCountsUntilItIsFree) {
+    auto config = IndexConfig();
+    config.default_kv_lease_ttl = 60 * 1000;
+    Start(config);
+    Create();
+    PutChain(4, TenantId(), kMiB);
+    for (const char* key : {"k0", "k1", "k2", "k3"}) {
+        ASSERT_TRUE(service_->GetReplicaList(key, TenantId()).has_value());
+    }
+    // Probes only: a leasing match would keep the next victim.
+    auto deepest = [&] {
+        auto result = service_->PrefixMatch("i", TenantId(), "n0n1n2n3", 2,
+                                            /*lease=*/false);
+        return result ? result->deepest_index : -2;
+    };
+    Evict(0.2);
+    ASSERT_EQ(deepest(), 2);
+    ASSERT_TRUE(Exists("k3"));
+    Evict(0.2);  // k3's 1 MiB is still to come: nothing more goes
+    EXPECT_EQ(deepest(), 2);
+    // Once k3 is gone, the next round takes the next victim.
+    ASSERT_TRUE(service_->Remove("k3", TenantId(), true).has_value());
+    Evict(0.2);
+    EXPECT_EQ(deepest(), 1);
+}
+
 TEST_F(PrefixIndexServiceTest, DiskOnlyVictimsCountNothing) {
     auto config = IndexConfig();
     config.enable_offload = true;
@@ -533,7 +561,7 @@ TEST_F(PrefixIndexServiceTest, RpcTenantScopesIndexesWithMultiTenancy) {
     }
 }
 
-// The index's two object flags fit in ObjectMetadata's padding: objects cost
+// The index's object flags fit in ObjectMetadata's padding: objects cost
 // no more memory with them (base layout: 344 bytes on LP64 libstdc++).
 TEST(PrefixIndexObjectMetadataTest, FlagsTakeNoSpace) {
 #if defined(__GLIBCXX__) && defined(__LP64__) && !defined(_GLIBCXX_DEBUG)

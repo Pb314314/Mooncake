@@ -25,6 +25,7 @@ struct MasterService::PrefixIndexObjects final
         // takes the mark back (kUndo) and leaves it for a retry.
         ObjectMetadata& metadata = accessor.Get();
         metadata.prefix_index_referenced = true;
+        service_.ClearPrefixIndexKept(metadata);
         return metadata.TotalLength();
     }
 
