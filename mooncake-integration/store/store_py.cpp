@@ -2211,7 +2211,6 @@ PYBIND11_MODULE(_store, m) {
     m.attr("PREFIX_INDEX_MAX_NODE_ENTRIES") = kMaxPrefixNodeEntries;
     m.attr("PREFIX_INDEX_MAX_COMMIT_BYTES") = kMaxPrefixCommitBytes;
     m.attr("PREFIX_INDEX_MAX_MATCH_BYTES") = kMaxPrefixMatchBytes;
-    m.attr("PREFIX_INDEX_TAIL_WINDOW") = kMaxPrefixTailScan;
 
     py::class_<RangedReadSnapshotPy, std::shared_ptr<RangedReadSnapshotPy>>(
         m, "RangedReadSnapshot",

@@ -47,11 +47,10 @@ resume point needs.
 - **Resume rule.** `node`: any live node or alias is an answer. `tail`: a node
   whose tail objects are still there (an empty `tail_keys` counts).
 - **Candidates.** The ids of one match, along one chain, shallowest first.
-  With `node`, each is a node or an alias, the next below the one before, so
-  liveness is monotone and a match binary-searches them (another list gets a
-  live, possibly not the deepest, answer). With `tail`, candidates may name
-  positions that are not nodes; a match scans down from the deepest, at most
-  4096 of them.
+  A candidate need not be a node or an alias: a caller that knows no positions
+  (a router with only the token ids and the hash function) sends the id of
+  every block. A match scans from the deepest and answers with the first
+  resumable one.
 
 ## Example
 
@@ -190,8 +189,8 @@ plus one step. A step commits one node (at most 2048 objects, each under its
 key lock), drops one tail, frees one object or child link of a node being
 freed, unlinks one node of a dropped index, moves one stale victim entry, or
 handles one lost object (every node that references it). The largest step, a
-2048-object node, measured 1-5 ms, up to 20 ms under load. A match does at
-most `log2(candidates)` lookups with `node` and 4096 with `tail`.
+2048-object node, measured 1-5 ms, up to 20 ms under load. A match does one
+lookup per candidate it scans, from the deepest to the first hit.
 
 The lock prefers writers (with glibc), so matches cannot starve commits. It
 comes before `master_state_mutex_` and the object key locks; object erasure

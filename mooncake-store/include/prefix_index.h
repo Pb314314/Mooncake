@@ -40,16 +40,14 @@
 namespace mooncake {
 
 // What makes a node resumable (a match answer). The candidates of one match
-// are ids along one chain, shallow to deep.
+// are ids along one chain, shallow to deep; any of them may name a position
+// that is not a node (a caller may send the id of every block), and a match
+// answers with the deepest resumable one.
 enum class PrefixResume : uint8_t {
-    // Any live node, or an alias of one. Each candidate must be a node or
-    // an alias of one, the next below the one before it; liveness is then
-    // monotone and a match binary-searches. Other candidate lists get a
-    // live but possibly not the deepest answer.
+    // Any live node, or an alias of one.
     kNode = 0,
     // A node with a tail (its tail objects are referenced; an empty tail
-    // counts). Candidates may also name positions that are not nodes: a
-    // match scans down from the deepest, at most kMaxPrefixTailScan of them.
+    // counts).
     kTail = 1,
 };
 
@@ -65,7 +63,6 @@ inline constexpr size_t kMaxPrefixIndexNameSize = 256;
 inline constexpr size_t kMaxPrefixCompatTokenSize = 4096;
 inline constexpr size_t kMaxPrefixIdSize = 4096;
 inline constexpr size_t kMaxPrefixMatchBytes = size_t{8} << 20;
-inline constexpr size_t kMaxPrefixTailScan = 4096;
 inline constexpr size_t kMaxPrefixIndexesPerTenant = 64;
 // Nodes of one tenant's indexes, freed ones excluded.
 inline constexpr size_t kMaxPrefixNodesPerTenant = size_t{1} << 20;
@@ -198,8 +195,8 @@ class PrefixIndexManager {
         const std::vector<PrefixNodeCommit>& nodes);
     // The deepest resumable one of `packed_ids`: candidates of `id_size`
     // bytes each, back to back, shallow to deep (none: only the index
-    // check). `lease` keeps the hit from eviction for the lease TTL (a load
-    // follows); without it nothing changes.
+    // check), scanned from the deepest. `lease` keeps the hit from eviction
+    // for the lease TTL (a load follows); without it nothing changes.
     tl::expected<PrefixMatchResult, ErrorCode> Match(
         const TenantId& tenant, const std::string& name,
         std::string_view packed_ids, size_t id_size, bool lease);

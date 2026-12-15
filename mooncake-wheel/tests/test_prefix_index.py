@@ -146,7 +146,6 @@ class TestPrefixIndex(PrefixIndexTestBase):
     def test_limits_are_exposed_and_enforced(self):
         store = self.store
         cap = mooncake_store.PREFIX_INDEX_MAX_NODE_ENTRIES
-        self.assertGreater(mooncake_store.PREFIX_INDEX_TAIL_WINDOW, 0)
         self.create("chain", "node")
         self.put("k0")
         aliases = [i.to_bytes(2, "big") for i in range(1, cap + 1)]

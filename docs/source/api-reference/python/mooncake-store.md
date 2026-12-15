@@ -930,7 +930,6 @@ was built with (the master checks its own):
 | `PREFIX_INDEX_MAX_NODE_ENTRIES` | 2048 | Keys, tail keys and aliases of one node |
 | `PREFIX_INDEX_MAX_COMMIT_BYTES` | 16 MiB | All the strings of one commit call |
 | `PREFIX_INDEX_MAX_MATCH_BYTES` | 8 MiB | All the candidates of one match |
-| `PREFIX_INDEX_TAIL_WINDOW` | 4096 | Candidates a `"tail"` match looks at, from the deepest |
 
 Ids are at most 4096 bytes, index names 256 and compat tokens 4096.
 
@@ -987,11 +986,10 @@ prefix_match(name: str, candidates: bytes, lease: bool = True, id_len: int = 0) 
 ```
 
 `candidates` is one `bytes`-like object of ids `id_len` bytes long, back to
-back, shallowest first, along one chain: with `resume="node"`, each a node or
-alias, the next below the one before; with `"tail"`, any positions, of which
-the deepest `PREFIX_INDEX_TAIL_WINDOW` are looked at (to search earlier ones,
-match again with them). `deepest_index` is the position of the deepest
-resumable candidate, or `-1`. `lease=True` leases that node for the KV lease
+back, shallowest first, along one chain. A candidate need not be a node: a
+caller that knows no positions can send the id of every block. The match scans
+from the deepest; `deepest_index` is the position of the deepest resumable
+candidate, or `-1`. `lease=True` leases that node for the KV lease
 TTL, so that index eviction keeps it for the load that follows;
 `lease=False` changes nothing. With no candidates the call only checks the
 index. A hit's objects can still be lost before the load (a segment goes
