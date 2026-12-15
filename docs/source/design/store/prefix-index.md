@@ -228,7 +228,10 @@ key lock), drops one tail, frees one object or child link of a node being
 freed, unlinks one node of a dropped index, moves one stale victim entry, or
 handles one lost object (every node that references it). The largest step, a
 2048-object node, measured 1-5 ms, up to 20 ms under load. A match does one
-lookup per candidate it scans, from the deepest to the first hit.
+lookup per candidate it scans, from the deepest to the first hit, and drops
+the shared lock after every 4096 candidates (about 0.5 ms with 32-byte ids
+on a 200,000-node index), so a long miss delays a waiting writer by one chunk,
+not by the whole scan.
 
 The lock prefers writers (with glibc), so matches cannot starve commits. It
 comes before `master_state_mutex_` and the object key locks; object erasure

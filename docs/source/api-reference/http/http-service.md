@@ -57,8 +57,8 @@ The HTTP status code is derived from the error code:
 | HTTP status | Error codes |
 |-------------|-------------|
 | `400 Bad Request` | `INVALID_PARAMS` |
-| `404 Not Found` | `JOB_NOT_FOUND`, `SEGMENT_NOT_FOUND`, `OBJECT_NOT_FOUND`, `TENANT_NOT_REGISTERED` |
-| `409 Conflict` | `UNAVAILABLE_IN_CURRENT_MODE`, `UNAVAILABLE_IN_CURRENT_STATUS`, `TENANT_NOT_EMPTY` |
+| `404 Not Found` | `JOB_NOT_FOUND`, `SEGMENT_NOT_FOUND`, `OBJECT_NOT_FOUND`, `TENANT_NOT_REGISTERED`, `PREFIX_INDEX_NOT_FOUND` |
+| `409 Conflict` | `UNAVAILABLE_IN_CURRENT_MODE`, `UNAVAILABLE_IN_CURRENT_STATUS`, `TENANT_NOT_EMPTY`, `PREFIX_INDEX_DISABLED` |
 | `500 Internal Server Error` | all other error codes |
 | `503 Service Unavailable` | service plane is not active (see above) |
 
@@ -861,21 +861,23 @@ curl -X POST http://localhost:9003/api/v1/prefix_index/match \
 ```
 
 - `name` is the index; `tenant_id` defaults to `default`.
-- `ids` are the ids of one request's blocks in hex, all of one length,
-  shallowest first. Any id may name a position that is not a node: a caller
-  that only knows the token ids and the hash function sends every block's id.
-  At most 8 MiB of ids (decoded).
+- `ids` are the ids of one request's blocks in hex, all of one non-zero
+  length, shallowest first. Any id may name a position that is not a node: a
+  caller that only knows the token ids and the hash function sends every
+  block's id. At most 8 MiB of ids (decoded).
 - `block_size` (optional) is the number of tokens per id.
 
-HTTP 200 returns the deepest resumable id's position, or `-1`, and with
-`block_size` the tokens it covers:
+HTTP 200 returns the deepest resumable id's position in `ids`, or `-1`. With
+`block_size` it also returns `(deepest_index + 1) * block_size`, the tokens
+the hit covers when `ids[0]` is the request's first block:
 
 ```json
 {"deepest_index":1,"matched_tokens":32}
 ```
 
-A malformed request returns HTTP 400, an unknown index 404, a master without
-the prefix index 409, and an inactive service plane 503. A hit's objects can
+A malformed request returns HTTP 400, a body too large for 8 MiB of ids 413,
+an unknown index 404, a master without the prefix index 409, and an inactive
+service plane 503. A hit's objects can
 still be lost before a load, so a caller treats the answer as a hint.
 
 ### Data Deletion Endpoints

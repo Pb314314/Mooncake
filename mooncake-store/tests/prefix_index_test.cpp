@@ -534,6 +534,22 @@ TEST_F(PrefixIndexTest, LeaseKeepsAHitAndAProbeChangesNothing) {
     EXPECT_EQ(EvictB(nullptr, 10), 1u);
 }
 
+TEST_F(PrefixIndexTest, LeaseReachesAHitPastTheFirstScanChunk) {
+    ASSERT_EQ(Create("i", PrefixResume::kNode), ErrorCode::OK);
+    // Two roots; b is the shallowest of more candidates than one hold scans.
+    std::vector<std::string> ids{"b0000000"};
+    for (int64_t i = 1; i < 2 * kPrefixMatchScanChunk + 1; ++i) {
+        ids.push_back(std::to_string(10000000 + i));
+    }
+    ASSERT_EQ(CommitB(kTenant, "i", {Node("a0000000", ""), Node(ids[0], "")}),
+              (Codes{ErrorCode::OK, ErrorCode::OK}));
+    now_ += 1;
+    EXPECT_EQ(Match("i", ids, /*lease=*/true), 0);
+    // b is leased although the scan found it in its third chunk.
+    EXPECT_EQ(EvictB(nullptr, 10), 1u);
+    EXPECT_EQ(objects_.evicted, std::vector<std::string>{"k:a0000000"});
+}
+
 TEST_F(PrefixIndexTest, RecommitRanksButDoesNotLease) {
     ASSERT_EQ(Create("i", PrefixResume::kNode), ErrorCode::OK);
     ASSERT_EQ(CommitB(kTenant, "i", {Node("a", ""), Node("b", "")}),
