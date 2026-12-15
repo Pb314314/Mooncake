@@ -63,6 +63,8 @@ inline constexpr size_t kMaxPrefixIndexNameSize = 256;
 inline constexpr size_t kMaxPrefixCompatTokenSize = 4096;
 inline constexpr size_t kMaxPrefixIdSize = 4096;
 inline constexpr size_t kMaxPrefixMatchBytes = size_t{8} << 20;
+// Candidates a match scans per hold of the index lock.
+inline constexpr int64_t kPrefixMatchScanChunk = 4096;
 inline constexpr size_t kMaxPrefixIndexesPerTenant = 64;
 // Nodes of one tenant's indexes, freed ones excluded.
 inline constexpr size_t kMaxPrefixNodesPerTenant = size_t{1} << 20;

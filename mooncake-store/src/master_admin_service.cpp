@@ -1439,6 +1439,15 @@ bool AppendHex(std::string_view id, std::string& packed) {
 // request the store holds without changing what the store evicts.
 void MasterAdminServer::HandlePrefixMatch(coro_http::coro_http_request& req,
                                           coro_http::coro_http_response& resp) {
+    // An id of n bytes takes at most 5n bytes of JSON ("hex",), so a body
+    // past this bound holds more than kMaxPrefixMatchBytes of ids.
+    constexpr size_t kMaxBodyBytes = 5 * kMaxPrefixMatchBytes + (64 << 10);
+    if (req.get_body().size() > kMaxBodyBytes) {
+        WriteErrorResponse(
+            resp, coro_http::status_type::request_entity_too_large,
+            ErrorCode::INVALID_PARAMS, "Body larger than 8 MiB of ids allows");
+        return;
+    }
     HttpPrefixMatchRequest request;
     try {
         const auto body = req.get_body();
@@ -1463,6 +1472,7 @@ void MasterAdminServer::HandlePrefixMatch(coro_http::coro_http_request& req,
     std::string packed;
     bool valid = !request.name.empty() &&
                  TenantId(request.tenant_id).IsValid() &&
+                 (request.ids.empty() || id_size > 0) &&
                  request.ids.size() * id_size <= kMaxPrefixMatchBytes;
     for (size_t i = 0; valid && i < request.ids.size(); ++i) {
         valid = request.ids[i].size() == 2 * id_size &&

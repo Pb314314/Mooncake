@@ -759,29 +759,34 @@ tl::expected<PrefixMatchResult, ErrorCode> PrefixIndexManager::Match(
         return packed_ids.substr(i * id_size, id_size);
     };
     PrefixMatchResult result;
-    Node* hit = nullptr;
-    {
+    // Scan from the deepest, kPrefixMatchScanChunk candidates per shared
+    // hold, so a long miss never keeps commits and eviction waiting longer
+    // than one chunk. The answer is a hint either way.
+    int64_t next = count - 1;
+    do {
         SharedHold hold(this);
         const Index* index = FindLocked(tenant, name);
         if (index == nullptr) {
             return tl::make_unexpected(ErrorCode::PREFIX_INDEX_NOT_FOUND);
         }
         const bool tail = index->options.resume == PrefixResume::kTail;
-        for (int64_t i = count - 1; i >= 0; --i) {
-            Node* node = Resolve(*index, candidate(i));
+        const int64_t stop =
+            std::max<int64_t>(next - kPrefixMatchScanChunk, -1);
+        for (; next > stop; --next) {
+            Node* node = Resolve(*index, candidate(next));
             if (node != nullptr && (!tail || node->has_tail)) {
-                result.deepest_index = i;
-                hit = node;
+                result.deepest_index = static_cast<int32_t>(next);
+                if (lease) {
+                    const int64_t until = NowMs() + options_.lease_ttl.count();
+                    RaiseTo(node->rank, until);
+                    RaiseTo(node->lease_until, until);
+                }
                 break;
             }
         }
-        if (hit != nullptr && lease) {
-            const int64_t until = NowMs() + options_.lease_ttl.count();
-            RaiseTo(hit->rank, until);
-            RaiseTo(hit->lease_until, until);
-        }
-    }
-    MasterMetricManager::instance().inc_prefix_index_matches(hit != nullptr);
+    } while (result.deepest_index < 0 && next >= 0);
+    MasterMetricManager::instance().inc_prefix_index_matches(
+        result.deepest_index >= 0);
     return result;
 }
 

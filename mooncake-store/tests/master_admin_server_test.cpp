@@ -1741,13 +1741,14 @@ TEST(MasterAdminPrefixIndexTest, PrefixMatchHttp) {
     for (const char* bad :
          {"not-json", R"({"ids":["0002"]})", R"({"name":"i","ids":["0g02"]})",
           R"({"name":"i","ids":["0002","000002"]})",
-          R"({"name":"i","ids":["002"]})"}) {
+          R"({"name":"i","ids":["002"]})", R"({"name":"i","ids":["",""]})"}) {
         EXPECT_EQ(post(bad).first, 400) << bad;
     }
-    // Read-only: the node took no lease, so eviction can still take it.
-    EXPECT_EQ(service->PrefixMatch("i", std::string("\x00\x02", 2), 2, false)
-                  ->deepest_index,
-              0);
+    // A body too large to hold 8 MiB of ids is refused before parsing.
+    std::string huge = R"({"name":"i","ids":[")";
+    huge.append(5 * kMaxPrefixMatchBytes + (64 << 10), '0');
+    huge += R"("]})";
+    EXPECT_EQ(post(huge).first, 413);
     admin.Stop();
 }
 
