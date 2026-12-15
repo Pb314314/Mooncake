@@ -58,10 +58,7 @@ _CPP_EXPORTS = frozenset(
         "PREFIX_INDEX_MAX_NODE_ENTRIES",
         "PREFIX_INDEX_MAX_COMMIT_BYTES",
         "PREFIX_INDEX_MAX_MATCH_BYTES",
-<<<<<<< HEAD
         "PREFIX_INDEX_NODE_KINDS",
-=======
->>>>>>> 31265862d691261a6492f38fd311cfaa5b28f999
     }
 )
 

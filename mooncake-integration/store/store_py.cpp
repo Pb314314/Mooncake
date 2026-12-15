@@ -2220,12 +2220,9 @@ PYBIND11_MODULE(_store, m) {
     m.attr("PREFIX_INDEX_MAX_NODE_ENTRIES") = kMaxPrefixNodeEntries;
     m.attr("PREFIX_INDEX_MAX_COMMIT_BYTES") = kMaxPrefixCommitBytes;
     m.attr("PREFIX_INDEX_MAX_MATCH_BYTES") = kMaxPrefixMatchBytes;
-<<<<<<< HEAD
     // Present when prefix_commit_batch takes `kind`: an older binding refuses
     // unknown node fields.
     m.attr("PREFIX_INDEX_NODE_KINDS") = py::make_tuple("tip", "checkpoint");
-=======
->>>>>>> 31265862d691261a6492f38fd311cfaa5b28f999
 
     py::class_<RangedReadSnapshotPy, std::shared_ptr<RangedReadSnapshotPy>>(
         m, "RangedReadSnapshot",
