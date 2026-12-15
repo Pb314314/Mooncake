@@ -200,6 +200,30 @@ TEST(MasterServiceConfigTest,
                          .weight_import_idle_timeout_ms);
 }
 
+TEST(MasterServiceConfigTest, PutStartEvictionWaitPropagatesAndDefaultsOff) {
+    MasterConfig master_config{};
+    EXPECT_EQ(0u, master_config.put_start_eviction_wait_ms);
+    EXPECT_EQ(8u, master_config.put_start_eviction_max_waiters);
+    EXPECT_EQ(
+        0u, MasterServiceConfig::builder().build().put_start_eviction_wait_ms);
+
+    master_config.put_start_eviction_wait_ms = 50;
+    master_config.put_start_eviction_max_waiters = 3;
+    MasterServiceSupervisorConfig supervisor_config(master_config);
+    WrappedMasterServiceConfig wrapped_config(supervisor_config, 1);
+    MasterServiceConfig service_config(wrapped_config);
+    EXPECT_EQ(50u, service_config.put_start_eviction_wait_ms);
+    EXPECT_EQ(3u, service_config.put_start_eviction_max_waiters);
+    EXPECT_EQ(50u, WrappedMasterServiceConfig(master_config, 1)
+                       .put_start_eviction_wait_ms);
+    const auto built = MasterServiceConfig::builder()
+                           .set_put_start_eviction_wait_ms(20)
+                           .set_put_start_eviction_max_waiters(2)
+                           .build();
+    EXPECT_EQ(20u, built.put_start_eviction_wait_ms);
+    EXPECT_EQ(2u, built.put_start_eviction_max_waiters);
+}
+
 TEST(MasterServiceConfigTest, ValidatesOplogSnapshotConfiguration) {
     MasterConfig config{};
     EXPECT_FALSE(ValidateBatchOpLogSnapshotConfig(config).has_value());

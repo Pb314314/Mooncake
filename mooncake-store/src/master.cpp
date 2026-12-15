@@ -175,6 +175,21 @@ DEFINE_double(tenant_eviction_high_watermark_ratio,
               "quota sits at or below eviction_high_watermark_ratio reaches "
               "its own ceiling before the pool crosses the pool-wide "
               "watermark, so nothing ever reclaims on its behalf");
+DEFINE_uint32(put_start_eviction_wait_ms,
+              mooncake::DEFAULT_PUT_START_EVICTION_WAIT_MS,
+              "If > 0, a PutStart/BatchPutStart key that fails to allocate "
+              "memory waits up to this many ms for the eviction round that "
+              "answers the failure, and is retried once if that round freed "
+              "memory. At most 1000; keep it well below the clients' RPC "
+              "timeout (MC_RPC_TIMEOUT_MS). 0 fails at once, as before. "
+              "Standalone master only (not the embedded master)");
+DEFINE_uint32(put_start_eviction_max_waiters,
+              mooncake::DEFAULT_PUT_START_EVICTION_MAX_WAITERS,
+              "Most PutStart/BatchPutStart requests that wait for eviction at "
+              "once (with -put_start_eviction_wait_ms > 0); past it a failed "
+              "request returns at once. Clamped to "
+              "handler_worker_thread_num - 2, so waiters never hold every "
+              "handler thread");
 DEFINE_double(nof_eviction_ratio, mooncake::DEFAULT_NOF_EVICTION_RATIO,
               "Ratio of objects to evict when NoF SSD space is full");
 DEFINE_double(nof_eviction_high_watermark_ratio,
@@ -570,6 +585,12 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
         "tenant_eviction_high_watermark_ratio",
         &master_config.tenant_eviction_high_watermark_ratio,
         FLAGS_tenant_eviction_high_watermark_ratio);
+    default_config.GetUInt32("put_start_eviction_wait_ms",
+                             &master_config.put_start_eviction_wait_ms,
+                             FLAGS_put_start_eviction_wait_ms);
+    default_config.GetUInt32("put_start_eviction_max_waiters",
+                             &master_config.put_start_eviction_max_waiters,
+                             FLAGS_put_start_eviction_max_waiters);
     default_config.GetDouble("nof_eviction_ratio",
                              &master_config.nof_eviction_ratio,
                              FLAGS_nof_eviction_ratio);
@@ -914,6 +935,19 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.tenant_eviction_high_watermark_ratio =
             FLAGS_tenant_eviction_high_watermark_ratio;
+    }
+    if ((google::GetCommandLineFlagInfo("put_start_eviction_wait_ms", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.put_start_eviction_wait_ms =
+            FLAGS_put_start_eviction_wait_ms;
+    }
+    if ((google::GetCommandLineFlagInfo("put_start_eviction_max_waiters",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.put_start_eviction_max_waiters =
+            FLAGS_put_start_eviction_max_waiters;
     }
     if ((google::GetCommandLineFlagInfo("nof_eviction_ratio", &info) &&
          !info.is_default) ||
@@ -1515,6 +1549,24 @@ int main(int argc, char* argv[]) {
         LOG(FATAL) << *error;
         return 1;
     }
+    // A PutStart eviction waiter holds a handler thread; leave two to the
+    // requests that do not wait.
+    if (master_config.put_start_eviction_wait_ms > 0) {
+        const uint32_t handlers = master_config.handler_worker_thread_num;
+        if (handlers < 3) {
+            LOG(ERROR) << "put_start_eviction_wait_ms needs "
+                          "handler_worker_thread_num >= 3, current value: "
+                       << handlers;
+            return 1;
+        }
+        if (master_config.put_start_eviction_max_waiters > handlers - 2) {
+            LOG(WARNING) << "put_start_eviction_max_waiters="
+                         << master_config.put_start_eviction_max_waiters
+                         << " clamped to handler_worker_thread_num - 2 = "
+                         << handlers - 2;
+            master_config.put_start_eviction_max_waiters = handlers - 2;
+        }
+    }
     if (!master_config.enable_ha && (!ha_backend_connstring.empty() ||
                                      !master_config.etcd_endpoints.empty())) {
         LOG(WARNING)
@@ -1598,6 +1650,10 @@ int main(int argc, char* argv[]) {
         << master_config.eviction_high_watermark_ratio
         << ", tenant_eviction_high_watermark_ratio="
         << master_config.tenant_eviction_high_watermark_ratio
+        << ", put_start_eviction_wait_ms="
+        << master_config.put_start_eviction_wait_ms
+        << ", put_start_eviction_max_waiters="
+        << master_config.put_start_eviction_max_waiters
         << ", enable_ha=" << master_config.enable_ha
         << ", enable_oplog=" << master_config.enable_oplog
         << ", weight_management_oplog_capability_confirmed="
@@ -1777,6 +1833,9 @@ int main(int argc, char* argv[]) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
 
+        // PutStart eviction waiters return, without a retry, before the
+        // worker pool drains.
+        wrapped_master_service->StopEvictionWaits();
         server.stop();
         server_thread.join();
 

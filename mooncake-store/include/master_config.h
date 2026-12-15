@@ -109,6 +109,9 @@ struct MasterConfig {
     double eviction_ratio;
     double eviction_high_watermark_ratio;
     double tenant_eviction_high_watermark_ratio;
+    uint32_t put_start_eviction_wait_ms = DEFAULT_PUT_START_EVICTION_WAIT_MS;
+    uint32_t put_start_eviction_max_waiters =
+        DEFAULT_PUT_START_EVICTION_MAX_WAITERS;
     double nof_eviction_ratio;
     double nof_eviction_high_watermark_ratio;
     int64_t client_active_ttl_sec;
@@ -250,6 +253,9 @@ class MasterServiceSupervisorConfig {
     // Parameters with default values (optional parameters)
     double tenant_eviction_high_watermark_ratio =
         DEFAULT_TENANT_EVICTION_HIGH_WATERMARK_RATIO;
+    uint32_t put_start_eviction_wait_ms = DEFAULT_PUT_START_EVICTION_WAIT_MS;
+    uint32_t put_start_eviction_max_waiters =
+        DEFAULT_PUT_START_EVICTION_MAX_WAITERS;
     uint64_t max_kv_soft_pin_ttl = DEFAULT_MAX_KV_SOFT_PIN_TTL_MS;
     std::string rpc_address = "0.0.0.0";
     std::chrono::steady_clock::duration rpc_conn_timeout = std::chrono::seconds(
@@ -350,6 +356,8 @@ class MasterServiceSupervisorConfig {
         eviction_high_watermark_ratio = config.eviction_high_watermark_ratio;
         tenant_eviction_high_watermark_ratio =
             config.tenant_eviction_high_watermark_ratio;
+        put_start_eviction_wait_ms = config.put_start_eviction_wait_ms;
+        put_start_eviction_max_waiters = config.put_start_eviction_max_waiters;
         nof_eviction_ratio = config.nof_eviction_ratio;
         nof_eviction_high_watermark_ratio =
             config.nof_eviction_high_watermark_ratio;
@@ -545,6 +553,9 @@ class WrappedMasterServiceConfig {
         DEFAULT_EVICTION_HIGH_WATERMARK_RATIO;
     double tenant_eviction_high_watermark_ratio =
         DEFAULT_TENANT_EVICTION_HIGH_WATERMARK_RATIO;
+    uint32_t put_start_eviction_wait_ms = DEFAULT_PUT_START_EVICTION_WAIT_MS;
+    uint32_t put_start_eviction_max_waiters =
+        DEFAULT_PUT_START_EVICTION_MAX_WAITERS;
     double nof_eviction_ratio = DEFAULT_NOF_EVICTION_RATIO;
     double nof_eviction_high_watermark_ratio =
         DEFAULT_NOF_EVICTION_HIGH_WATERMARK_RATIO;
@@ -639,6 +650,8 @@ class WrappedMasterServiceConfig {
         eviction_high_watermark_ratio = config.eviction_high_watermark_ratio;
         tenant_eviction_high_watermark_ratio =
             config.tenant_eviction_high_watermark_ratio;
+        put_start_eviction_wait_ms = config.put_start_eviction_wait_ms;
+        put_start_eviction_max_waiters = config.put_start_eviction_max_waiters;
         nof_eviction_ratio = config.nof_eviction_ratio;
         nof_eviction_high_watermark_ratio =
             config.nof_eviction_high_watermark_ratio;
@@ -764,6 +777,8 @@ class WrappedMasterServiceConfig {
         eviction_high_watermark_ratio = config.eviction_high_watermark_ratio;
         tenant_eviction_high_watermark_ratio =
             config.tenant_eviction_high_watermark_ratio;
+        put_start_eviction_wait_ms = config.put_start_eviction_wait_ms;
+        put_start_eviction_max_waiters = config.put_start_eviction_max_waiters;
         nof_eviction_ratio = config.nof_eviction_ratio;
         nof_eviction_high_watermark_ratio =
             config.nof_eviction_high_watermark_ratio;
@@ -860,6 +875,9 @@ class MasterServiceConfigBuilder {
         DEFAULT_EVICTION_HIGH_WATERMARK_RATIO;
     double tenant_eviction_high_watermark_ratio_ =
         DEFAULT_TENANT_EVICTION_HIGH_WATERMARK_RATIO;
+    uint32_t put_start_eviction_wait_ms_ = DEFAULT_PUT_START_EVICTION_WAIT_MS;
+    uint32_t put_start_eviction_max_waiters_ =
+        DEFAULT_PUT_START_EVICTION_MAX_WAITERS;
     double nof_eviction_ratio_ = DEFAULT_NOF_EVICTION_RATIO;
     double nof_eviction_high_watermark_ratio_ =
         DEFAULT_NOF_EVICTION_HIGH_WATERMARK_RATIO;
@@ -950,6 +968,18 @@ class MasterServiceConfigBuilder {
     MasterServiceConfigBuilder& set_tenant_eviction_high_watermark_ratio(
         double ratio) {
         tenant_eviction_high_watermark_ratio_ = ratio;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_put_start_eviction_wait_ms(
+        uint32_t wait_ms) {
+        put_start_eviction_wait_ms_ = wait_ms;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_put_start_eviction_max_waiters(
+        uint32_t max_waiters) {
+        put_start_eviction_max_waiters_ = max_waiters;
         return *this;
     }
 
@@ -1212,6 +1242,9 @@ class MasterServiceConfig {
         DEFAULT_EVICTION_HIGH_WATERMARK_RATIO;
     double tenant_eviction_high_watermark_ratio =
         DEFAULT_TENANT_EVICTION_HIGH_WATERMARK_RATIO;
+    uint32_t put_start_eviction_wait_ms = DEFAULT_PUT_START_EVICTION_WAIT_MS;
+    uint32_t put_start_eviction_max_waiters =
+        DEFAULT_PUT_START_EVICTION_MAX_WAITERS;
     double nof_eviction_ratio = DEFAULT_NOF_EVICTION_RATIO;
     double nof_eviction_high_watermark_ratio =
         DEFAULT_NOF_EVICTION_HIGH_WATERMARK_RATIO;
@@ -1306,6 +1339,8 @@ class MasterServiceConfig {
         eviction_high_watermark_ratio = config.eviction_high_watermark_ratio;
         tenant_eviction_high_watermark_ratio =
             config.tenant_eviction_high_watermark_ratio;
+        put_start_eviction_wait_ms = config.put_start_eviction_wait_ms;
+        put_start_eviction_max_waiters = config.put_start_eviction_max_waiters;
         nof_eviction_ratio = config.nof_eviction_ratio;
         nof_eviction_high_watermark_ratio =
             config.nof_eviction_high_watermark_ratio;
@@ -1410,6 +1445,8 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
     config.eviction_high_watermark_ratio = eviction_high_watermark_ratio_;
     config.tenant_eviction_high_watermark_ratio =
         tenant_eviction_high_watermark_ratio_;
+    config.put_start_eviction_wait_ms = put_start_eviction_wait_ms_;
+    config.put_start_eviction_max_waiters = put_start_eviction_max_waiters_;
     config.nof_eviction_ratio = nof_eviction_ratio_;
     config.nof_eviction_high_watermark_ratio =
         nof_eviction_high_watermark_ratio_;

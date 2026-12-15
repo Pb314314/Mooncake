@@ -493,6 +493,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
       nof_eviction_ratio_(config.nof_eviction_ratio),
       nof_eviction_high_watermark_ratio_(
           config.nof_eviction_high_watermark_ratio),
+      put_start_eviction_wait_ms_(config.put_start_eviction_wait_ms),
+      put_start_eviction_max_waiters_(config.put_start_eviction_max_waiters),
       view_version_(config.view_version),
       client_active_ttl_sec_(config.client_active_ttl_sec),
       client_suspicion_ttl_sec_(config.client_suspicion_ttl_sec),
@@ -580,6 +582,18 @@ MasterService::MasterService(const MasterServiceConfig& config)
                    << config.tenant_eviction_high_watermark_ratio;
         throw std::invalid_argument(
             "Invalid tenant eviction high watermark ratio");
+    }
+    if (put_start_eviction_wait_ms_ > MAX_PUT_START_EVICTION_WAIT_MS ||
+        (put_start_eviction_wait_ms_ > 0 &&
+         (put_start_eviction_max_waiters_ == 0 || eviction_ratio_ <= 0.0))) {
+        LOG(ERROR) << "put_start_eviction_wait_ms must be at most "
+                   << MAX_PUT_START_EVICTION_WAIT_MS
+                   << ", and when > 0 needs put_start_eviction_max_waiters > 0 "
+                      "and eviction_ratio > 0, current values: "
+                   << put_start_eviction_wait_ms_ << ", "
+                   << put_start_eviction_max_waiters_ << ", "
+                   << eviction_ratio_;
+        throw std::invalid_argument("Invalid put_start_eviction_wait_ms");
     }
     // Multi-tenancy is the namespace policy every namespace is created under,
     // so it is in place before the first one is.
@@ -972,6 +986,7 @@ MasterService::~MasterService() {
 #endif
 
     // Wake sleepers so join() doesn't block for long sleep intervals.
+    StopEvictionWaits();
     task_cleanup_cv_.notify_all();
     weight_reconciliation_cv_.notify_all();
     http_metadata_cleanup_cv_.notify_all();
@@ -4995,7 +5010,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
             if (write_mode != ReplicaWriteMode::FLEXIBLE_DUAL_REPLICA) {
                 MasterMetricManager::instance().inc_put_start_alloc_failures();
                 if (has_enough_memory_segments) {
-                    need_mem_eviction_ = true;
+                    NoteMemAllocFailure();
                 }
                 return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
             }
@@ -5049,7 +5064,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
             if (config.replica_num > 0 &&
                 allocated_memory_replicas != config.replica_num &&
                 has_enough_memory_segments) {
-                need_mem_eviction_ = true;
+                NoteMemAllocFailure();
             }
             if (config.nof_replica_num > 0 &&
                 allocated_nof_replicas != config.nof_replica_num) {
@@ -9668,7 +9683,8 @@ void MasterService::EvictionThreadFunc() {
         const auto now = std::chrono::system_clock::now();
         double used_ratio = segment_manager_.GetMemoryUsage().used_ratio();
         if (used_ratio > eviction_high_watermark_ratio_ ||
-            (need_mem_eviction_ && eviction_ratio_ > 0.0)) {
+            ((need_mem_eviction_ || EvictionRoundWanted()) &&
+             eviction_ratio_ > 0.0)) {
             LOG(INFO) << "[EVICT-TRIGGER] memory_ratio=" << used_ratio
                       << " high_watermark=" << eviction_high_watermark_ratio_
                       << " need_mem_eviction=" << need_mem_eviction_
@@ -9741,11 +9757,95 @@ void MasterService::EvictionThreadFunc() {
             RunPromotionCandidateRetry();
         }
 
+        // A PutStart waiting for a round starts it early, still
+        // kEvictionWakeMinGapMs after this one.
         std::this_thread::sleep_for(
-            std::chrono::milliseconds(kEvictionThreadSleepMs));
+            std::chrono::milliseconds(kEvictionWakeMinGapMs));
+        std::unique_lock<std::mutex> lock(eviction_signal_mutex_);
+        eviction_wake_cv_.wait_for(
+            lock,
+            std::chrono::milliseconds(kEvictionThreadSleepMs -
+                                      kEvictionWakeMinGapMs),
+            [&] {
+                return !eviction_running_ || mem_eviction_round_wanted_ >
+                                                 mem_eviction_rounds_started_;
+            });
     }
 
     VLOG(1) << "action=eviction_thread_stopped";
+}
+
+void MasterService::NoteMemAllocFailure() {
+    if (put_start_eviction_wait_ms_ > 0) {
+        mem_alloc_failures_.fetch_add(1);
+    }
+    need_mem_eviction_ = true;
+}
+
+uint64_t MasterService::BeginEvictionRound() {
+    std::lock_guard<std::mutex> lock(eviction_signal_mutex_);
+    return ++mem_eviction_rounds_started_;
+}
+
+void MasterService::EndEvictionRound(uint64_t round, bool freed_memory) {
+    std::lock_guard<std::mutex> lock(eviction_signal_mutex_);
+    mem_eviction_round_finished_ = round;
+    if (freed_memory) {
+        mem_eviction_round_freed_ = round;
+    }
+    eviction_waiters_cv_.notify_all();
+}
+
+bool MasterService::EvictionRoundWanted() {
+    if (put_start_eviction_wait_ms_ == 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(eviction_signal_mutex_);
+    return mem_eviction_round_wanted_ > mem_eviction_rounds_started_;
+}
+
+void MasterService::StopEvictionWaits() {
+    std::lock_guard<std::mutex> lock(eviction_signal_mutex_);
+    eviction_waits_stopped_ = true;
+    eviction_waiters_cv_.notify_all();
+    eviction_wake_cv_.notify_all();
+}
+
+bool MasterService::WaitForEvictionSince(uint64_t failures_before) {
+    if (put_start_eviction_wait_ms_ == 0 ||
+        mem_alloc_failures_.load() == failures_before) {
+        return false;
+    }
+    auto& metrics = MasterMetricManager::instance();
+    std::unique_lock<std::mutex> lock(eviction_signal_mutex_);
+    if (eviction_waits_stopped_) {
+        return false;
+    }
+    if (put_start_eviction_waiters_ >= put_start_eviction_max_waiters_) {
+        metrics.inc_put_start_eviction_wait_rejections();
+        return false;
+    }
+    ++put_start_eviction_waiters_;
+    metrics.inc_put_start_eviction_waiters();
+    // A round that has started may have evicted before the failure; the next
+    // one evicts after it.
+    const uint64_t round = mem_eviction_rounds_started_ + 1;
+    mem_eviction_round_wanted_ = std::max(mem_eviction_round_wanted_, round);
+    eviction_wake_cv_.notify_one();
+    const auto start = std::chrono::steady_clock::now();
+    const bool answered = eviction_waiters_cv_.wait_for(
+        lock, std::chrono::milliseconds(put_start_eviction_wait_ms_), [&] {
+            return eviction_waits_stopped_ ||
+                   mem_eviction_round_finished_ >= round;
+        });
+    --put_start_eviction_waiters_;
+    metrics.dec_put_start_eviction_waiters();
+    metrics.observe_put_start_eviction_wait(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start)
+            .count(),
+        !answered);
+    return !eviction_waits_stopped_ && mem_eviction_round_freed_ >= round;
 }
 
 void MasterService::DiscardExpiredProcessingReplicas(
@@ -10022,6 +10122,8 @@ void MasterService::BatchEvict(double evict_ratio_target,
     // during the round remains visible to the next iteration.
     const bool allocation_pressure =
         need_mem_eviction_.exchange(false, std::memory_order_relaxed);
+    const uint64_t round =
+        put_start_eviction_wait_ms_ > 0 ? BeginEvictionRound() : 0;
 
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     // Writes that expired before they finished, and replicas whose release
@@ -10040,6 +10142,10 @@ void MasterService::BatchEvict(double evict_ratio_target,
     if (allocation_pressure && !report.stopped && !made_progress &&
         report.filed > 0) {
         need_mem_eviction_.store(true, std::memory_order_relaxed);
+    }
+    if (put_start_eviction_wait_ms_ > 0) {
+        EndEvictionRound(round,
+                         report.released_bytes > 0 || released_discarded > 0);
     }
 
     // Counted here, not by the evictor's observers: releasing discarded
