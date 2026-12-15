@@ -795,28 +795,13 @@ tl::expected<PrefixMatchResult, ErrorCode> PrefixIndexManager::Match(
         if (index == nullptr) {
             return tl::make_unexpected(ErrorCode::PREFIX_INDEX_NOT_FOUND);
         }
-        if (index->options.resume == PrefixResume::kNode) {
-            // Live candidates form a prefix: binary-search its end.
-            int64_t i = -1, end = count;
-            while (end - i > 1) {
-                const int64_t mid = i + (end - i) / 2;
-                (Resolve(*index, candidate(mid)) ? i : end) = mid;
-            }
-            if (i >= 0) {
+        const bool tail = index->options.resume == PrefixResume::kTail;
+        for (int64_t i = count - 1; i >= 0; --i) {
+            Node* node = Resolve(*index, candidate(i));
+            if (node != nullptr && (!tail || node->has_tail)) {
                 result.deepest_index = i;
-                hit = Resolve(*index, candidate(i));
-            }
-        } else {
-            // Nodes need not sit at every candidate: scan down.
-            const int64_t stop =
-                count - 1 - static_cast<int64_t>(kMaxPrefixTailScan);
-            for (int64_t i = count - 1; i >= 0 && i > stop; --i) {
-                auto it = index->nodes.find(candidate(i));
-                if (it != index->nodes.end() && it->second.has_tail) {
-                    result.deepest_index = i;
-                    hit = const_cast<Node*>(&it->second);
-                    break;
-                }
+                hit = node;
+                break;
             }
         }
         if (hit != nullptr && lease) {

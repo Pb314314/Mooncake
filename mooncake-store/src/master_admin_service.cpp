@@ -81,10 +81,12 @@ coro_http::status_type ErrorCodeToHttpStatus(ErrorCode error) {
         case ErrorCode::SEGMENT_NOT_FOUND:
         case ErrorCode::OBJECT_NOT_FOUND:
         case ErrorCode::TENANT_NOT_REGISTERED:
+        case ErrorCode::PREFIX_INDEX_NOT_FOUND:
             return coro_http::status_type::not_found;
         case ErrorCode::UNAVAILABLE_IN_CURRENT_MODE:
         case ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS:
         case ErrorCode::TENANT_NOT_EMPTY:
+        case ErrorCode::PREFIX_INDEX_DISABLED:
             return coro_http::status_type::conflict;
         default:
             return coro_http::status_type::internal_server_error;
@@ -1402,6 +1404,96 @@ void MasterAdminServer::HandleSoftPin(coro_http::coro_http_request& req,
     });
 }
 
+struct HttpPrefixMatchRequest {
+    std::string tenant_id{"default"};
+    std::string name;
+    std::vector<std::string> ids;  // hex, one per block, shallowest first
+    std::optional<uint64_t> block_size;
+};
+YLT_REFL(HttpPrefixMatchRequest, tenant_id, name, ids, block_size);
+
+struct HttpPrefixMatchResponse {
+    int32_t deepest_index{-1};
+    std::optional<uint64_t> matched_tokens;
+};
+YLT_REFL(HttpPrefixMatchResponse, deepest_index, matched_tokens);
+
+// Appends the bytes of hex `id` to `packed`; false if it is not hex.
+bool AppendHex(std::string_view id, std::string& packed) {
+    auto nibble = [](char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    if (id.size() % 2 != 0) return false;
+    for (size_t i = 0; i < id.size(); i += 2) {
+        const int hi = nibble(id[i]), lo = nibble(id[i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        packed.push_back(static_cast<char>(hi << 4 | lo));
+    }
+    return true;
+}
+
+// A read-only match: it never leases, so a router can ask how much of a
+// request the store holds without changing what the store evicts.
+void MasterAdminServer::HandlePrefixMatch(coro_http::coro_http_request& req,
+                                          coro_http::coro_http_response& resp) {
+    HttpPrefixMatchRequest request;
+    try {
+        const auto body = req.get_body();
+        auto cursor = body.begin();
+        auto end = body.end();
+        struct_json::from_json(request, cursor, end);
+        if (!std::all_of(cursor, end, [](char ch) {
+                return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+            })) {
+            WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                               ErrorCode::INVALID_PARAMS,
+                               "Unexpected content after JSON body");
+            return;
+        }
+    } catch (const std::exception& e) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS,
+                           std::string("Invalid JSON body: ") + e.what());
+        return;
+    }
+    const size_t id_size = request.ids.empty() ? 0 : request.ids[0].size() / 2;
+    std::string packed;
+    bool valid = !request.name.empty() &&
+                 TenantId(request.tenant_id).IsValid() &&
+                 request.ids.size() * id_size <= kMaxPrefixMatchBytes;
+    for (size_t i = 0; valid && i < request.ids.size(); ++i) {
+        valid = request.ids[i].size() == 2 * id_size &&
+                AppendHex(request.ids[i], packed);
+    }
+    if (!valid) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS,
+                           "Expected a name, a valid tenant, and ids of one "
+                           "length in hex, at most 8 MiB in all");
+        return;
+    }
+    WithActiveService(resp, [&](auto service) {
+        auto result = service->PrefixMatch(request.name, packed, id_size,
+                                           /*lease=*/false, request.tenant_id);
+        if (!result) {
+            WriteErrorResponse(resp, ErrorCodeToHttpStatus(result.error()),
+                               result.error());
+            return;
+        }
+        HttpPrefixMatchResponse payload;
+        payload.deepest_index = result->deepest_index;
+        if (request.block_size) {
+            payload.matched_tokens =
+                static_cast<uint64_t>(result->deepest_index + 1) *
+                *request.block_size;
+        }
+        WriteJsonResponse(resp, coro_http::status_type::ok, payload);
+    });
+}
+
 struct HttpRemoveAllResponse {
     bool success{true};
     long removed_count{0};
@@ -1441,6 +1533,11 @@ void MasterAdminServer::RegisterHandler() {
         "/api/v1/soft_unpin",
         [this](coro_http_request& req, coro_http_response& resp) {
             HandleSoftPin(req, resp, true);
+        });
+    http_server_.set_http_handler<POST>(
+        "/api/v1/prefix_index/match",
+        [this](coro_http_request& req, coro_http_response& resp) {
+            HandlePrefixMatch(req, resp);
         });
 
     http_server_.set_http_handler<GET>(

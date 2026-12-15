@@ -1699,6 +1699,58 @@ TEST_F(MasterAdminServerTest, BatchQueryKeysReturnsLocalDiskReplicaInfo) {
 }
 
 }  // namespace test
+// A read-only prefix match over every block id of a request.
+TEST(MasterAdminPrefixIndexTest, PrefixMatchHttp) {
+    WrappedMasterServiceConfig svc_config;
+    svc_config.default_kv_lease_ttl = 5000;
+    svc_config.enable_metric_reporting = false;
+    svc_config.enable_prefix_index = true;
+    auto service = std::make_shared<WrappedMasterService>(svc_config);
+    PrefixIndexOptions options;
+    options.resume = PrefixResume::kTail;
+    ASSERT_TRUE(service->CreatePrefixIndex("i", "", options).has_value());
+    // One root node at block 2 (id 0x0002) with an empty tail.
+    PrefixNodeCommit node{.id = std::string("\x00\x02", 2)};
+    auto codes = service->PrefixCommitBatch("i", {node});
+    ASSERT_TRUE(codes.has_value());
+    ASSERT_EQ(codes->at(0), ErrorCode::OK);
+
+    const int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    admin.SetServiceDelegate(service);
+    admin.SetServiceAvailable(true);
+    auto post = [&](const std::string& body) {
+        coro_http::coro_http_client client;
+        auto r = client.post("http://127.0.0.1:" + std::to_string(port) +
+                                 "/api/v1/prefix_index/match",
+                             body, coro_http::req_content_type::json);
+        return std::make_pair(r.status, std::string(r.resp_body));
+    };
+
+    auto [status, body] =
+        post(R"({"name":"i","ids":["0001","0002","0003"],"block_size":16})");
+    EXPECT_EQ(status, 200);
+    EXPECT_NE(body.find("\"deepest_index\":1"), std::string::npos) << body;
+    EXPECT_NE(body.find("\"matched_tokens\":32"), std::string::npos) << body;
+    std::tie(status, body) = post(R"({"name":"i","ids":["0003"]})");
+    EXPECT_EQ(status, 200);
+    EXPECT_NE(body.find("\"deepest_index\":-1"), std::string::npos) << body;
+    EXPECT_EQ(post(R"({"name":"absent","ids":["0002"]})").first, 404);
+    for (const char* bad :
+         {"not-json", R"({"ids":["0002"]})", R"({"name":"i","ids":["0g02"]})",
+          R"({"name":"i","ids":["0002","000002"]})",
+          R"({"name":"i","ids":["002"]})"}) {
+        EXPECT_EQ(post(bad).first, 400) << bad;
+    }
+    // Read-only: the node took no lease, so eviction can still take it.
+    EXPECT_EQ(service->PrefixMatch("i", std::string("\x00\x02", 2), 2, false)
+                  ->deepest_index,
+              0);
+    admin.Stop();
+}
+
 }  // namespace mooncake
 
 int main(int argc, char** argv) {

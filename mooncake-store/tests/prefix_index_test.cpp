@@ -398,19 +398,38 @@ TEST_F(PrefixIndexTest, TailMatchScansPastPositionsWithoutNodes) {
               Codes{ErrorCode::OK});
     EXPECT_EQ(Match("t", {"2", "4", "6", "8"}, false), 1);
     EXPECT_EQ(Match("t", {"2"}, false), -1);
-    // Only the deepest kMaxPrefixTailScan candidates are looked at.
+    // Every candidate is looked at, from the deepest.
     std::vector<std::string> ids;
-    for (size_t i = 0; i <= kMaxPrefixTailScan; ++i) {
+    for (size_t i = 0; i < 10000; ++i) {
         ids.push_back(std::to_string(1000000 + i));
     }
-    EXPECT_EQ(CommitB(kTenant, "t", {Node(ids[1], "", true)}),
-              Codes{ErrorCode::OK});
-    EXPECT_EQ(Match("t", ids, false), 1);
+    EXPECT_EQ(Match("t", ids, false), -1);
     EXPECT_EQ(CommitB(kTenant, "t", {Node(ids[0], "", true)}),
               Codes{ErrorCode::OK});
-    ids.erase(ids.begin() + 1);
-    ids.push_back("1999999");
-    EXPECT_EQ(Match("t", ids, false), -1);
+    EXPECT_EQ(Match("t", ids, false), 0);
+}
+
+TEST_F(PrefixIndexTest, NodeMatchTakesEveryBlockId) {
+    ASSERT_EQ(Create("n", PrefixResume::kNode), ErrorCode::OK);
+    // Nodes at blocks 4 and 8 aliasing 2 and 6, as a client on a 2-block
+    // grid commits them; the caller sends the id of every block 1..10.
+    auto n4 = Node("04", "", false);
+    n4.aliases = {"02"};
+    auto n8 = Node("08", "04", false);
+    n8.aliases = {"06"};
+    EXPECT_EQ(CommitB(kTenant, "n", {n4, n8}),
+              (Codes{ErrorCode::OK, ErrorCode::OK}));
+    std::vector<std::string> all;
+    for (int i = 1; i <= 10; ++i) {
+        all.push_back((i < 10 ? "0" : "") + std::to_string(i));
+    }
+    EXPECT_EQ(Match("n", all, false), 7);  // "08"
+    all.resize(7);
+    EXPECT_EQ(Match("n", all, false), 5);  // "06", an alias of "08"
+    all.resize(3);
+    EXPECT_EQ(Match("n", all, false), 1);  // "02"
+    all.resize(1);
+    EXPECT_EQ(Match("n", all, false), -1);
 }
 
 TEST_F(PrefixIndexTest, TailEvictionKeepsNodesWithChildren) {
