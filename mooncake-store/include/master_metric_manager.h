@@ -354,6 +354,19 @@ class MasterMetricManager {
     int64_t get_put_start_release_cnt();
     int64_t get_put_start_discarded_staging_size();
 
+    // PutStart Eviction Wait Metrics (put_start_eviction_wait_ms)
+    void inc_put_start_eviction_waiters();
+    void dec_put_start_eviction_waiters();
+    void observe_put_start_eviction_wait(int64_t duration_ms, bool timed_out);
+    void inc_put_start_eviction_wait_rejections();
+    void inc_put_start_eviction_retries(int64_t keys, int64_t successes);
+    int64_t get_put_start_eviction_waiters();
+    int64_t get_put_start_eviction_waits();
+    int64_t get_put_start_eviction_wait_timeouts();
+    int64_t get_put_start_eviction_wait_rejections();
+    int64_t get_put_start_eviction_retries();
+    int64_t get_put_start_eviction_retry_successes();
+
     // Promotion-on-hit Metrics
     void inc_promotion_in_flight(int64_t val = 1);
     void dec_promotion_in_flight(int64_t val = 1);
@@ -836,6 +849,15 @@ class MasterMetricManager {
     ylt::metric::counter_t put_start_discard_cnt_;
     ylt::metric::counter_t put_start_release_cnt_;
     ylt::metric::gauge_t put_start_discarded_staging_size_;
+
+    // PutStart Eviction Wait Metrics
+    ylt::metric::gauge_t put_start_eviction_waiters_;
+    ylt::metric::counter_t put_start_eviction_waits_;
+    ylt::metric::counter_t put_start_eviction_wait_timeouts_;
+    ylt::metric::counter_t put_start_eviction_wait_rejections_;
+    ylt::metric::histogram_t put_start_eviction_wait_duration_ms_;
+    ylt::metric::counter_t put_start_eviction_retries_;
+    ylt::metric::counter_t put_start_eviction_retry_successes_;
 
     // Promotion-on-hit Metrics
     ylt::metric::gauge_t promotion_in_flight_metric_;

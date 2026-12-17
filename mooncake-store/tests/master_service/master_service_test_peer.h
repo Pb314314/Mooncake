@@ -10,6 +10,7 @@
 #include "eviction/coordinator.h"
 #include "eviction/evictor.h"
 #include "master_service.h"
+#include "rpc_service.h"
 
 namespace mooncake::test {
 
@@ -421,6 +422,20 @@ class MasterServiceTestPeer {
     }
     static const auto& NeedMemEviction(const MasterService& service) {
         return service.need_mem_eviction_;
+    }
+    static MasterService& Service(WrappedMasterService& wrapped) {
+        return wrapped.master_service_;
+    }
+    static auto& MemAllocFailures(MasterService& service) {
+        return service.mem_alloc_failures_;
+    }
+    static uint64_t BeginEvictionRound(MasterService& service) {
+        bool allocation_pressure = false;
+        return service.BeginEvictionRound(allocation_pressure);
+    }
+    static void EndEvictionRound(MasterService& service, uint64_t round,
+                                 bool freed_memory) {
+        service.EndEvictionRound(round, freed_memory);
     }
 
     static auto* OrderedOplogWriter(MasterService& service) {

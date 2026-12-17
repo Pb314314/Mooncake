@@ -951,6 +951,8 @@ mooncake_master \
 | `--eviction_ratio` | `0.05` | Fraction evicted at high watermark |
 | `--eviction_high_watermark_ratio` | `0.90` | Usage ratio triggering eviction |
 | `--eviction_worker_threads` | `0` | Threads per memory eviction pass; `0` picks one per 16M keys (1–64), `1`–`64` sets the count. No effect with `--offload_on_evict` (async or not) or `--enable_oplog`: those passes stay serial |
+| `--put_start_eviction_wait_ms` | `0` | If > 0, a `PutStart`/`BatchPutStart` key that fails to allocate memory waits up to this many ms for the eviction round that answers the failure, and is retried once if that round freed memory that is reusable at once (with `--enable_oplog` or offload-on-evict, a round's memory is freed later, so the request is not retried). At most `1000`; keep it well below the clients' RPC timeout (`MC_RPC_TIMEOUT_MS`, 30 s by default), since a client that times out while the master waits leaves the key reserved until `put_start_discard_timeout_sec`. A batch waits once for all its keys. Requires `--eviction_ratio` > 0. `0` fails at once, as before |
+| `--put_start_eviction_max_waiters` | `8` | Most requests that wait at once; past it a failed request returns at once. Clamped to `handler_worker_thread_num` - 2 so that waiters never hold every handler thread; the wait needs at least 3 handler threads |
 | `--client_ttl` | `10` s | Seconds before a silent client is considered disconnected |
 
 ### Tenant Quota

@@ -14,6 +14,8 @@
   "eviction_ratio": 0.1,
   "eviction_high_watermark_ratio": 1.0,
   "tenant_eviction_high_watermark_ratio": 0.9,
+  "put_start_eviction_wait_ms": 0,
+  "put_start_eviction_max_waiters": 8,
   "dynamic_replication_mode": "off",
   "dynamic_replication_heat_window_seconds": 10,
   "dynamic_replication_admission_qps_threshold": 0.8,

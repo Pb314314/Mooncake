@@ -114,6 +114,11 @@ static constexpr double DEFAULT_TENANT_EVICTION_HIGH_WATERMARK_RATIO = 0.90;
 // that range overrides the automatic choice.
 static constexpr uint32_t DEFAULT_EVICTION_WORKER_THREADS = 0;
 static constexpr uint32_t MAX_EVICTION_WORKER_THREADS = 64;
+static constexpr uint32_t DEFAULT_PUT_START_EVICTION_WAIT_MS = 0;  // off
+static constexpr uint32_t DEFAULT_PUT_START_EVICTION_MAX_WAITERS = 8;
+// Upper bound of put_start_eviction_wait_ms, far below the clients' default
+// RPC timeout (MC_RPC_TIMEOUT_MS, 30 s).
+static constexpr uint32_t MAX_PUT_START_EVICTION_WAIT_MS = 1000;
 static constexpr double DEFAULT_NOF_EVICTION_RATIO = 0.05;
 static constexpr double DEFAULT_NOF_EVICTION_HIGH_WATERMARK_RATIO = 0.90;
 static constexpr int64_t DEFAULT_MASTER_VIEW_LEASE_TTL_SEC = 5;  // in seconds

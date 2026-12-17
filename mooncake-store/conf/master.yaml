@@ -35,6 +35,12 @@ eviction_high_watermark_ratio: 1.0
 # without this nothing ever reclaims on its behalf.
 tenant_eviction_high_watermark_ratio: 0.9
 
+# A PutStart that fails to allocate memory waits up to this many ms (at most
+# 1000) for an eviction round and is retried once if the round freed memory.
+# 0 (the default) fails at once.
+put_start_eviction_wait_ms: 0
+put_start_eviction_max_waiters: 8
+
 # Dynamic MEMORY replica fanout is disabled by default. Replica removal is
 # driven by the existing memory eviction/reclaim path; when a dynamic replica
 # is evicted, Master records a short recreate cooldown so hot-read admission
