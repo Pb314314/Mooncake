@@ -407,6 +407,28 @@ MasterMetricManager::MasterMetricManager()
           "Total size of memory replicas in discarded but not yet released "
           "PutStart operations"),
 
+      // PutStart Eviction Wait Metrics
+      put_start_eviction_waits_(
+          "master_put_start_eviction_waits_total",
+          "Total number of PutStart requests that waited for, or found "
+          "already ended, the eviction round answering their memory "
+          "allocation failure"),
+      put_start_eviction_wait_timeouts_(
+          "master_put_start_eviction_wait_timeouts_total",
+          "Total number of PutStart eviction waits that ended before an "
+          "eviction round answered them"),
+      put_start_eviction_wait_rejections_(
+          "master_put_start_eviction_wait_rejections_total",
+          "Total number of PutStart requests that did not wait because "
+          "put_start_eviction_max_waiters requests were waiting"),
+      put_start_eviction_retries_(
+          "master_put_start_eviction_retries_total",
+          "Total number of keys retried after an eviction wait"),
+      put_start_eviction_retry_successes_(
+          "master_put_start_eviction_retry_successes_total",
+          "Total number of keys whose retry after an eviction wait "
+          "allocated"),
+
       // Promotion-on-hit Metrics
       promotion_in_flight_metric_(
           "master_promotion_in_flight",
@@ -818,6 +840,11 @@ void MasterMetricManager::update_metrics_for_zero_output() {
 
     // Update PutStart Discard Metrics
     put_start_discard_cnt_.inc(0);
+    put_start_eviction_waits_.inc(0);
+    put_start_eviction_wait_timeouts_.inc(0);
+    put_start_eviction_wait_rejections_.inc(0);
+    put_start_eviction_retries_.inc(0);
+    put_start_eviction_retry_successes_.inc(0);
     put_start_release_cnt_.inc(0);
 
     // Update Histogram (use observe(0) to mark as changed)
@@ -2097,6 +2124,37 @@ int64_t MasterMetricManager::get_put_start_discarded_staging_size() {
     return put_start_discarded_staging_size_.value();
 }
 
+// --- PutStart Eviction Wait Metrics ---
+void MasterMetricManager::inc_put_start_eviction_waits(bool timed_out) {
+    put_start_eviction_waits_.inc();
+    if (timed_out) {
+        put_start_eviction_wait_timeouts_.inc();
+    }
+}
+void MasterMetricManager::inc_put_start_eviction_wait_rejections() {
+    put_start_eviction_wait_rejections_.inc();
+}
+void MasterMetricManager::inc_put_start_eviction_retries(int64_t keys,
+                                                         int64_t successes) {
+    put_start_eviction_retries_.inc(keys);
+    put_start_eviction_retry_successes_.inc(successes);
+}
+int64_t MasterMetricManager::get_put_start_eviction_waits() {
+    return put_start_eviction_waits_.value();
+}
+int64_t MasterMetricManager::get_put_start_eviction_wait_timeouts() {
+    return put_start_eviction_wait_timeouts_.value();
+}
+int64_t MasterMetricManager::get_put_start_eviction_wait_rejections() {
+    return put_start_eviction_wait_rejections_.value();
+}
+int64_t MasterMetricManager::get_put_start_eviction_retries() {
+    return put_start_eviction_retries_.value();
+}
+int64_t MasterMetricManager::get_put_start_eviction_retry_successes() {
+    return put_start_eviction_retry_successes_.value();
+}
+
 // --- Promotion-on-hit Metrics Getters ---
 int64_t MasterMetricManager::get_promotion_in_flight() {
     return promotion_in_flight_metric_.value();
@@ -2585,6 +2643,13 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(put_start_discard_cnt_);
     serialize_metric(put_start_release_cnt_);
     serialize_metric(put_start_discarded_staging_size_);
+
+    // Serialize PutStart Eviction Wait Metrics
+    serialize_metric(put_start_eviction_waits_);
+    serialize_metric(put_start_eviction_wait_timeouts_);
+    serialize_metric(put_start_eviction_wait_rejections_);
+    serialize_metric(put_start_eviction_retries_);
+    serialize_metric(put_start_eviction_retry_successes_);
 
     // Serialize Promotion-on-hit Metrics
     serialize_metric(promotion_in_flight_metric_);

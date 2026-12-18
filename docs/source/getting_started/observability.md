@@ -232,6 +232,22 @@ Both executables are stripped at link time, so each logs the jemalloc version,
 `background_thread` state and both decay settings at startup. That line is the
 way to confirm on a release binary that the allocator was actually replaced.
 
+### PutStart Eviction Wait Metrics
+
+They move only with `--put_start_eviction_wait_ms` > 0.
+`master_put_start_alloc_failures_total` still counts every failed allocation
+attempt, so a key whose retry succeeds counts once and a key whose retry also
+fails counts twice; compare it with `master_put_start_failures_total` and
+`master_batch_put_start_failed_items_total` to see what clients got.
+
+| Metric | Type | Description |
+|--------|------|-------------|
+| `master_put_start_eviction_waits_total` | counter | Requests whose memory allocation failure asked for an eviction round and that waited for it, or found it already ended (a batch counts once) |
+| `master_put_start_eviction_wait_timeouts_total` | counter | Waits that ended before an eviction round answered them |
+| `master_put_start_eviction_wait_rejections_total` | counter | Requests that did not wait because `--put_start_eviction_max_waiters` requests were waiting |
+| `master_put_start_eviction_retries_total` | counter | Keys retried after a wait (only when the answering round freed memory) |
+| `master_put_start_eviction_retry_successes_total` | counter | Keys whose retry allocated |
+
 ## Client Metrics Endpoint
 
 Mooncake clients can also expose a client-local HTTP endpoint for health checks

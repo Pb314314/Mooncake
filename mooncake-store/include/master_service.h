@@ -148,6 +148,15 @@ class MasterService {
         return tenant_quota_policy_.get();
     }
 
+    // put_start_eviction_wait_ms, for PutStart callers that hold no lock: read
+    // MemAllocFailures() before PutStart; after a NO_AVAILABLE_HANDLE,
+    // WaitForEvictionSince returns whether to retry once (see
+    // eviction::EvictionCoordinator::WaitForAllocFailureRound).
+    static uint64_t MemAllocFailures() {
+        return eviction::EvictionCoordinator::AllocFailuresOnThisThread();
+    }
+    bool WaitForEvictionSince(uint64_t failures_before);
+
     WeightMetadataStore::Result<WeightRevisionLease> AcquireWeightRevisionLease(
         const AcquireWeightRevisionLeaseRequest& request);
     WeightMetadataStore::Result<WeightRevisionLease> RenewWeightRevisionLease(

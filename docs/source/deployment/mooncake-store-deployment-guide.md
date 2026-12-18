@@ -951,7 +951,18 @@ mooncake_master \
 | `--eviction_ratio` | `0.05` | Fraction evicted at high watermark |
 | `--eviction_high_watermark_ratio` | `0.90` | Usage ratio triggering eviction |
 | `--eviction_worker_threads` | `0` | Threads per memory eviction pass; `0` picks one per 16M keys (1–64), `1`–`64` sets the count. No effect with `--offload_on_evict` (async or not) or `--enable_oplog`: those passes stay serial |
+| `--put_start_eviction_wait_ms` | `0` | If > 0, a `PutStart`/`BatchPutStart` request whose keys fail to allocate memory waits up to this many ms (at most `1000`) for the eviction round that answers the failure, and retries those keys once if the round freed memory. `0` fails at once |
+| `--put_start_eviction_max_waiters` | `0` | Most requests waiting at once; others fail at once. `0` = `handler_worker_thread_num` / 2, also the maximum |
 | `--client_ttl` | `10` s | Seconds before a silent client is considered disconnected |
+
+`--put_start_eviction_wait_ms` covers `PutStart` and `BatchPutStart` (the
+client's `put`, `put_batch` and `batch_put_from`), not `UpsertStart`,
+`BatchUpsertStart` or `BatchPiecePutStart`. Keep it well below the clients'
+RPC timeout (`MC_RPC_TIMEOUT_MS`): a client that times out while the master
+waits leaves the key reserved until `put_start_discard_timeout_sec`. It needs
+`--eviction_ratio` > 0 and is refused with `--enable_oplog` (so HA deployments
+that use the OpLog cannot enable it) or `--offload_on_evict`, whose rounds free
+memory only later. It applies to the standalone master only.
 
 ### Tenant Quota
 

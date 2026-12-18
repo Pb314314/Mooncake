@@ -137,6 +137,81 @@ void EvictionCoordinator::Stop() {
         stopped_ = true;
     }
     wake_cv_.notify_all();
+    round_cv_.notify_all();
+}
+
+namespace {
+// Allocation failures counted on this thread, and the rounds begun when it
+// counted the last one. A PutStart runs on one handler thread, so the
+// failures it reads are its own.
+thread_local uint64_t tls_alloc_failures = 0;
+thread_local uint64_t tls_rounds_begun_at_failure = 0;
+}  // namespace
+
+void EvictionCoordinator::CountAllocFailure() {
+    // The caller raised the allocation-failure signal before this; a round
+    // that BeginMemoryRound numbers after this point takes it.
+    std::lock_guard lock(mutex_);
+    ++tls_alloc_failures;
+    tls_rounds_begun_at_failure = rounds_begun_;
+}
+
+uint64_t EvictionCoordinator::AllocFailuresOnThisThread() {
+    return tls_alloc_failures;
+}
+
+uint64_t EvictionCoordinator::BeginMemoryRound() {
+    if (options_.alloc_failure_wait.count() == 0) {
+        return 0;
+    }
+    std::lock_guard lock(mutex_);
+    return ++rounds_begun_;
+}
+
+void EvictionCoordinator::EndMemoryRound(uint64_t round, bool freed_memory) {
+    if (round == 0) {
+        return;
+    }
+    {
+        std::lock_guard lock(mutex_);
+        round_ended_ = round;
+        if (freed_memory) {
+            round_freed_ = round;
+        }
+    }
+    round_cv_.notify_all();
+}
+
+EvictionCoordinator::AllocFailureWait
+EvictionCoordinator::WaitForAllocFailureRound(uint64_t failures_before) {
+    if (options_.alloc_failure_wait.count() == 0 ||
+        tls_alloc_failures == failures_before) {
+        return AllocFailureWait::kSkipped;
+    }
+    // A round begun before the failure may have evicted before it.
+    const uint64_t round = tls_rounds_begun_at_failure + 1;
+    std::unique_lock lock(mutex_);
+    if (stopped_) {
+        return AllocFailureWait::kSkipped;
+    }
+    if (round_ended_ < round) {
+        if (alloc_failure_waiters_ >= options_.max_alloc_failure_waiters) {
+            return AllocFailureWait::kRejected;
+        }
+        ++alloc_failure_waiters_;
+        const bool answered = round_cv_.wait_for(
+            lock, options_.alloc_failure_wait,
+            [&] { return stopped_ || round_ended_ >= round; });
+        --alloc_failure_waiters_;
+        if (stopped_) {
+            return AllocFailureWait::kSkipped;
+        }
+        if (!answered) {
+            return AllocFailureWait::kTimedOut;
+        }
+    }
+    return round_freed_ >= round ? AllocFailureWait::kFreed
+                                 : AllocFailureWait::kNotFreed;
 }
 
 }  // namespace eviction

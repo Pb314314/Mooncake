@@ -443,6 +443,9 @@ struct MasterService::MemoryEviction {
         bool offload_on_evict = false;
         eviction::OffloadingReclaimer::Options offload;
         AsyncOffload async;
+        // put_start_eviction_wait_ms and its waiter cap; 0 is off.
+        uint32_t put_start_wait_ms = 0;
+        uint32_t put_start_max_waiters = 0;
     };
 
     MemoryEviction(MasterService& service, const Settings& settings)
@@ -479,6 +482,10 @@ struct MasterService::MemoryEviction {
                             std::chrono::milliseconds(kEvictionThreadSleepMs),
                         .no_progress_backoff =
                             std::chrono::milliseconds(kEvictionThreadSleepMs),
+                        .alloc_failure_wait = std::chrono::milliseconds(
+                            settings.put_start_wait_ms),
+                        .max_alloc_failure_waiters =
+                            settings.put_start_max_waiters,
                     }) {}
 
     static bool InPlan(const eviction::Plan& plan, const Replica& replica) {
@@ -970,6 +977,22 @@ MasterService::MasterService(const MasterServiceConfig& config)
         LOG(INFO) << "offload_ordered_buckets: offload tasks are handed to "
                      "the clients in enqueue order";
     }
+    // Defense-in-depth: master.cpp refuses these settings at startup
+    // (ValidatePutStartEvictionWaitConfig), but direct MasterServiceConfig
+    // construction bypasses that. With OpLog or offload-on-evict a round
+    // frees memory only later, so a waiter would never retry.
+    uint32_t put_start_wait_ms = config.put_start_eviction_wait_ms;
+    if (put_start_wait_ms > 0 &&
+        (put_start_wait_ms > MAX_PUT_START_EVICTION_WAIT_MS ||
+         config.put_start_eviction_max_waiters == 0 || eviction_ratio_ <= 0.0 ||
+         enable_oplog_ || offload_on_evict)) {
+        LOG(ERROR) << "put_start_eviction_wait_ms=" << put_start_wait_ms
+                   << " disabled: it must be at most "
+                   << MAX_PUT_START_EVICTION_WAIT_MS
+                   << " and needs put_start_eviction_max_waiters > 0, "
+                      "eviction_ratio > 0, no OpLog and no offload-on-evict";
+        put_start_wait_ms = 0;
+    }
     // With offload-on-evict and offload_force_evict, a round that has queued
     // offload_cap_ratio of the offloading queue limit lets the rest of the
     // memory it takes go without an offload.
@@ -983,7 +1006,9 @@ MasterService::MasterService(const MasterServiceConfig& config)
             .offload = {.cap = offload_config_.OffloadCap(),
                         .force_evict = offload_config_.offload_force_evict,
                         .async = offload_async_},
-            .async = async_offload});
+            .async = async_offload,
+            .put_start_wait_ms = put_start_wait_ms,
+            .put_start_max_waiters = config.put_start_eviction_max_waiters});
     // Promotion-on-hit: when Get observes a LOCAL_DISK-only key, queue an
     // async copy back to MEMORY. Only meaningful when offload is enabled
     // (otherwise no LOCAL_DISK replicas exist in the first place).
@@ -11024,6 +11049,19 @@ eviction::EvictionCoordinator& MasterService::memory_coordinator() {
     return memory_eviction_->coordinator;
 }
 
+bool MasterService::WaitForEvictionSince(uint64_t failures_before) {
+    using Wait = eviction::EvictionCoordinator::AllocFailureWait;
+    const Wait wait =
+        memory_eviction_->coordinator.WaitForAllocFailureRound(failures_before);
+    auto& metrics = MasterMetricManager::instance();
+    if (wait == Wait::kRejected) {
+        metrics.inc_put_start_eviction_wait_rejections();
+    } else if (wait != Wait::kSkipped) {
+        metrics.inc_put_start_eviction_waits(wait == Wait::kTimedOut);
+    }
+    return wait == Wait::kFreed;
+}
+
 size_t MasterService::offload_owner_room() const {
     return memory_eviction_->async.owner_room;
 }
@@ -11178,6 +11216,8 @@ MasterService::BatchEvictResult MasterService::BatchEvict(
     bool watermark_pressure, bool queue_offloads) {
     // Consume the allocation-pressure signal before this round. A new failure
     // during the round remains visible to the next iteration.
+    auto& coordinator = memory_eviction_->coordinator;
+    const uint64_t round = coordinator.BeginMemoryRound();
     const bool allocation_pressure =
         need_mem_eviction_.exchange(false, std::memory_order_relaxed);
 
@@ -11223,6 +11263,7 @@ MasterService::BatchEvictResult MasterService::BatchEvict(
         report.filed > 0) {
         need_mem_eviction_.store(true, std::memory_order_relaxed);
     }
+    coordinator.EndMemoryRound(round, freed_memory);
 
     // Counted here, not by the evictor's observers: releasing discarded
     // replicas is progress too, and only the round sees it. A round with

@@ -28,6 +28,20 @@ class EvictionCoordinator {
         // over the watermark while they are in flight, and every put would
         // otherwise run a round.
         bool coalesce_high_watermark{false};
+        // --put_start_eviction_wait_ms: how long a PutStart whose memory
+        // allocation failed may wait for the round that answers the failure
+        // (0: never), and how many may wait at once.
+        std::chrono::milliseconds alloc_failure_wait{0};
+        uint32_t max_alloc_failure_waiters{0};
+    };
+
+    enum class AllocFailureWait : uint8_t {
+        kSkipped,   // No failure of this thread to wait for, waits are
+                    // off, or the coordinator stopped.
+        kRejected,  // max_alloc_failure_waiters were waiting.
+        kTimedOut,
+        kNotFreed,  // The answering round freed no memory.
+        kFreed,     // It freed memory: retry the allocation once.
     };
 
     explicit EvictionCoordinator(Options options);
@@ -64,7 +78,13 @@ class EvictionCoordinator {
 
     // Wakes the eviction thread on a memory allocation failure when idle.
     // Subsequent below-watermark failures are coalesced during cooldown.
+    // With alloc_failure_wait > 0 it also counts the failure for
+    // WaitForAllocFailureRound; call it after raising the signal the round
+    // takes.
     void NotifyMemoryAllocFailure() {
+        if (options_.alloc_failure_wait.count() > 0) {
+            CountAllocFailure();
+        }
         auto expected = MemState::kIdle;
         if (mem_state_.load(std::memory_order_relaxed) != MemState::kIdle ||
             !mem_state_.compare_exchange_strong(
@@ -92,8 +112,25 @@ class EvictionCoordinator {
     // draining.
     void WaitForNextCycle(bool keep_draining_memory);
 
-    // Signals shutdown and wakes the eviction thread immediately.
+    // Signals shutdown and wakes the eviction thread and the
+    // allocation-failure waiters immediately.
     void Stop();
+
+    // Bracket each memory eviction round while alloc_failure_wait > 0 (no-ops
+    // otherwise). Begin before the round takes the allocation-failure signal.
+    uint64_t BeginMemoryRound();
+    void EndMemoryRound(uint64_t round, bool freed_memory);
+
+    // NotifyMemoryAllocFailure calls the calling thread made while
+    // alloc_failure_wait > 0.
+    static uint64_t AllocFailuresOnThisThread();
+
+    // If the calling thread called NotifyMemoryAllocFailure since it read
+    // `failures_before` from AllocFailuresOnThisThread(), waits up to
+    // alloc_failure_wait for the first round that began after its last such
+    // call (returns at once if that round has ended). Holds no lock of the
+    // caller's; a handler thread waits at most once per request.
+    AllocFailureWait WaitForAllocFailureRound(uint64_t failures_before);
 
    private:
     friend class ::mooncake::test::MasterServiceTestPeer;
@@ -106,6 +143,7 @@ class EvictionCoordinator {
     };
 
     void NotifyMemoryPressureSlow();
+    void CountAllocFailure();
 
     const Options options_;
 
@@ -122,6 +160,13 @@ class EvictionCoordinator {
     uint64_t async_progress_recorded_{0};
     std::atomic<bool> waiting_{false};
     bool stopped_{false};
+    // Allocation-failure waits, guarded by mutex_: rounds begun, the last one
+    // ended, the last ended one that freed memory, and the waiters.
+    std::condition_variable round_cv_;
+    uint64_t rounds_begun_{0};
+    uint64_t round_ended_{0};
+    uint64_t round_freed_{0};
+    uint32_t alloc_failure_waiters_{0};
 };
 
 }  // namespace eviction

@@ -4,7 +4,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <thread>
+#include <vector>
 
 namespace mooncake {
 namespace eviction {
@@ -228,6 +230,120 @@ TEST(EvictionCoordinatorTest, CoalescedHighWatermarkWakesOnlyWhenIdle) {
     ASSERT_TRUE(eager.IsInMemoryAllocCooldown());
     eager.NotifyMemoryHighWatermark();
     EXPECT_FALSE(eager.IsInMemoryAllocCooldown());
+}
+
+using AllocFailureWait = EvictionCoordinator::AllocFailureWait;
+
+TEST(EvictionCoordinatorTest, AllocFailureWaitIsOffByDefault) {
+    EvictionCoordinator coordinator;
+    const uint64_t before = EvictionCoordinator::AllocFailuresOnThisThread();
+    coordinator.NotifyMemoryAllocFailure();
+    EXPECT_EQ(EvictionCoordinator::AllocFailuresOnThisThread(), before);
+    EXPECT_EQ(coordinator.WaitForAllocFailureRound(before),
+              AllocFailureWait::kSkipped);
+    EXPECT_EQ(coordinator.BeginMemoryRound(), 0u);
+}
+
+// The failure's round is the first one begun after it: one begun before may
+// have evicted before the failure, and one that has already ended answers
+// the wait at once.
+TEST(EvictionCoordinatorTest, AllocFailureWaitAnsweredByFirstRoundAfterIt) {
+    EvictionCoordinator coordinator(
+        {.alloc_failure_wait = kLongWait, .max_alloc_failure_waiters = 1});
+    const uint64_t earlier = coordinator.BeginMemoryRound();
+    uint64_t before = EvictionCoordinator::AllocFailuresOnThisThread();
+    coordinator.NotifyMemoryAllocFailure();
+    coordinator.EndMemoryRound(earlier, /*freed_memory=*/true);
+    uint64_t round = coordinator.BeginMemoryRound();
+    coordinator.EndMemoryRound(round, /*freed_memory=*/false);
+    auto start = steady_clock::now();
+    EXPECT_EQ(coordinator.WaitForAllocFailureRound(before),
+              AllocFailureWait::kNotFreed);
+    EXPECT_LT(ElapsedMs(start), kPromptMs);
+
+    before = EvictionCoordinator::AllocFailuresOnThisThread();
+    coordinator.NotifyMemoryAllocFailure();
+    round = coordinator.BeginMemoryRound();
+    coordinator.EndMemoryRound(round, /*freed_memory=*/true);
+    start = steady_clock::now();
+    EXPECT_EQ(coordinator.WaitForAllocFailureRound(before),
+              AllocFailureWait::kFreed);
+    EXPECT_LT(ElapsedMs(start), kPromptMs);
+}
+
+TEST(EvictionCoordinatorTest, AllocFailureWaitTimesOutAndIgnoresOtherThreads) {
+    constexpr milliseconds kWait{20};
+    EvictionCoordinator coordinator(
+        {.alloc_failure_wait = kWait, .max_alloc_failure_waiters = 1});
+    const uint64_t before = EvictionCoordinator::AllocFailuresOnThisThread();
+    std::thread([&] { coordinator.NotifyMemoryAllocFailure(); }).join();
+    EXPECT_EQ(coordinator.WaitForAllocFailureRound(before),
+              AllocFailureWait::kSkipped);
+
+    coordinator.NotifyMemoryAllocFailure();
+    const auto start = steady_clock::now();
+    EXPECT_EQ(coordinator.WaitForAllocFailureRound(before),
+              AllocFailureWait::kTimedOut);
+    EXPECT_GE(ElapsedMs(start), kWait.count());
+}
+
+// One round answers every waiter; past max_alloc_failure_waiters a request
+// does not wait.
+TEST(EvictionCoordinatorTest, AllocFailureWaitersAreCappedAndShareOneRound) {
+    EvictionCoordinator coordinator(
+        {.alloc_failure_wait = kLongWait, .max_alloc_failure_waiters = 2});
+    std::vector<std::future<AllocFailureWait>> waits;
+    for (int i = 0; i < 3; ++i) {
+        waits.push_back(std::async(std::launch::async, [&] {
+            const uint64_t before =
+                EvictionCoordinator::AllocFailuresOnThisThread();
+            coordinator.NotifyMemoryAllocFailure();
+            return coordinator.WaitForAllocFailureRound(before);
+        }));
+    }
+    // No round has begun, so the only wait that can end is the rejected one.
+    size_t rejected = waits.size();
+    const auto deadline = steady_clock::now() + kLongWait;
+    while (rejected == waits.size() && steady_clock::now() < deadline) {
+        for (size_t i = 0; i < waits.size(); ++i) {
+            if (waits[i].wait_for(milliseconds(1)) ==
+                std::future_status::ready) {
+                rejected = i;
+                break;
+            }
+        }
+    }
+    ASSERT_LT(rejected, waits.size());
+    EXPECT_EQ(waits[rejected].get(), AllocFailureWait::kRejected);
+
+    coordinator.EndMemoryRound(coordinator.BeginMemoryRound(),
+                               /*freed_memory=*/true);
+    for (size_t i = 0; i < waits.size(); ++i) {
+        if (i != rejected) {
+            EXPECT_EQ(waits[i].get(), AllocFailureWait::kFreed);
+        }
+    }
+}
+
+// Shutdown does not leave a handler thread waiting out alloc_failure_wait.
+TEST(EvictionCoordinatorTest, StopReleasesAllocFailureWaiter) {
+    EvictionCoordinator coordinator(
+        {.alloc_failure_wait = kLongWait, .max_alloc_failure_waiters = 1});
+    std::atomic<bool> failed{false};
+    auto wait = std::async(std::launch::async, [&] {
+        const uint64_t before =
+            EvictionCoordinator::AllocFailuresOnThisThread();
+        coordinator.NotifyMemoryAllocFailure();
+        failed.store(true);
+        return coordinator.WaitForAllocFailureRound(before);
+    });
+    while (!failed.load()) {
+        std::this_thread::yield();
+    }
+    const auto start = steady_clock::now();
+    coordinator.Stop();
+    EXPECT_EQ(wait.get(), AllocFailureWait::kSkipped);
+    EXPECT_LT(ElapsedMs(start), kPromptMs);
 }
 
 }  // namespace

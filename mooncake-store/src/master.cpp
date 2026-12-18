@@ -228,6 +228,21 @@ DEFINE_validator(eviction_worker_threads,
                      }
                      return true;
                  });
+DEFINE_uint32(put_start_eviction_wait_ms,
+              mooncake::DEFAULT_PUT_START_EVICTION_WAIT_MS,
+              "If > 0, a PutStart/BatchPutStart key that fails to allocate "
+              "memory waits up to this many ms for the eviction round that "
+              "answers the failure, and is retried once if that round freed "
+              "memory. At most 1000; keep it well below the clients' RPC "
+              "timeout (MC_RPC_TIMEOUT_MS). 0 fails at once, as before. "
+              "Not with --enable_oplog or --offload_on_evict. Upserts and "
+              "BatchPiecePutStart do not wait. Standalone master only");
+DEFINE_uint32(put_start_eviction_max_waiters,
+              mooncake::DEFAULT_PUT_START_EVICTION_MAX_WAITERS,
+              "Most PutStart/BatchPutStart requests that wait for eviction at "
+              "once (with --put_start_eviction_wait_ms > 0); past it a failed "
+              "request returns at once. 0 = handler_worker_thread_num / 2, "
+              "also the maximum");
 DEFINE_double(nof_eviction_ratio, mooncake::DEFAULT_NOF_EVICTION_RATIO,
               "Ratio of objects to evict when NoF SSD space is full");
 DEFINE_double(nof_eviction_high_watermark_ratio,
@@ -670,6 +685,12 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetUInt32("eviction_worker_threads",
                              &master_config.eviction_worker_threads,
                              FLAGS_eviction_worker_threads);
+    default_config.GetUInt32("put_start_eviction_wait_ms",
+                             &master_config.put_start_eviction_wait_ms,
+                             FLAGS_put_start_eviction_wait_ms);
+    default_config.GetUInt32("put_start_eviction_max_waiters",
+                             &master_config.put_start_eviction_max_waiters,
+                             FLAGS_put_start_eviction_max_waiters);
     default_config.GetDouble("nof_eviction_ratio",
                              &master_config.nof_eviction_ratio,
                              FLAGS_nof_eviction_ratio);
@@ -1067,6 +1088,19 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
          !info.is_default) ||
         !conf_set) {
         master_config.eviction_worker_threads = FLAGS_eviction_worker_threads;
+    }
+    if ((google::GetCommandLineFlagInfo("put_start_eviction_wait_ms", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.put_start_eviction_wait_ms =
+            FLAGS_put_start_eviction_wait_ms;
+    }
+    if ((google::GetCommandLineFlagInfo("put_start_eviction_max_waiters",
+                                        &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.put_start_eviction_max_waiters =
+            FLAGS_put_start_eviction_max_waiters;
     }
     if ((google::GetCommandLineFlagInfo("nof_eviction_ratio", &info) &&
          !info.is_default) ||
@@ -1744,6 +1778,14 @@ int main(int argc, char* argv[]) {
         LOG(FATAL) << "oplog_standby_max_batches_per_poll must be positive";
         return 1;
     }
+    if (master_config.put_start_eviction_max_waiters == 0) {
+        master_config.put_start_eviction_max_waiters =
+            master_config.handler_worker_thread_num / 2;
+    }
+    if (auto error = ValidatePutStartEvictionWaitConfig(master_config)) {
+        LOG(ERROR) << *error;
+        return 1;
+    }
     if (!master_config.enable_ha && (!ha_backend_connstring.empty() ||
                                      !master_config.etcd_endpoints.empty())) {
         LOG(WARNING)
@@ -1849,6 +1891,10 @@ int main(int argc, char* argv[]) {
         << ", tenant_eviction_high_watermark_ratio="
         << master_config.tenant_eviction_high_watermark_ratio
         << ", eviction_worker_threads=" << master_config.eviction_worker_threads
+        << ", put_start_eviction_wait_ms="
+        << master_config.put_start_eviction_wait_ms
+        << ", put_start_eviction_max_waiters="
+        << master_config.put_start_eviction_max_waiters
         << ", enable_ha=" << master_config.enable_ha
         << ", enable_oplog=" << master_config.enable_oplog
         << ", weight_management_oplog_capability_confirmed="

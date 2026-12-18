@@ -224,6 +224,59 @@ TEST(MasterServiceConfigTest,
                          .weight_import_idle_timeout_ms);
 }
 
+TEST(MasterServiceConfigTest, PutStartEvictionWaitPropagatesAndDefaultsOff) {
+    MasterConfig master_config{};
+    EXPECT_EQ(0u, master_config.put_start_eviction_wait_ms);
+    EXPECT_EQ(
+        0u, MasterServiceConfig::builder().build().put_start_eviction_wait_ms);
+
+    master_config.put_start_eviction_wait_ms = 50;
+    master_config.put_start_eviction_max_waiters = 3;
+    MasterServiceSupervisorConfig supervisor_config(master_config);
+    MasterServiceConfig service_config(
+        WrappedMasterServiceConfig(supervisor_config, 1));
+    EXPECT_EQ(50u, service_config.put_start_eviction_wait_ms);
+    EXPECT_EQ(3u, service_config.put_start_eviction_max_waiters);
+    const MasterServiceConfig direct(
+        WrappedMasterServiceConfig(master_config, 1));
+    EXPECT_EQ(50u, direct.put_start_eviction_wait_ms);
+    EXPECT_EQ(3u, direct.put_start_eviction_max_waiters);
+    const auto built = MasterServiceConfig::builder()
+                           .set_put_start_eviction_wait_ms(20)
+                           .set_put_start_eviction_max_waiters(2)
+                           .build();
+    EXPECT_EQ(20u, built.put_start_eviction_wait_ms);
+    EXPECT_EQ(2u, built.put_start_eviction_max_waiters);
+}
+
+// main() refuses these before serving, so neither a master nor an HA standby
+// promoted later starts with a wait it cannot honour.
+TEST(MasterServiceConfigTest, ValidatesPutStartEvictionWaitConfiguration) {
+    MasterConfig config{};
+    config.eviction_ratio = 0.05;
+    config.handler_worker_thread_num = 4;
+    config.put_start_eviction_max_waiters = 2;
+    EXPECT_FALSE(ValidatePutStartEvictionWaitConfig(config).has_value());
+    config.put_start_eviction_wait_ms = MAX_PUT_START_EVICTION_WAIT_MS;
+    EXPECT_FALSE(ValidatePutStartEvictionWaitConfig(config).has_value());
+
+    auto rejects = [&](auto change) {
+        MasterConfig bad = config;
+        change(bad);
+        return ValidatePutStartEvictionWaitConfig(bad).has_value();
+    };
+    EXPECT_TRUE(rejects([](MasterConfig& c) {
+        c.put_start_eviction_wait_ms = MAX_PUT_START_EVICTION_WAIT_MS + 1;
+    }));
+    EXPECT_TRUE(rejects([](MasterConfig& c) { c.eviction_ratio = 0.0; }));
+    EXPECT_TRUE(
+        rejects([](MasterConfig& c) { c.put_start_eviction_max_waiters = 0; }));
+    EXPECT_TRUE(
+        rejects([](MasterConfig& c) { c.put_start_eviction_max_waiters = 3; }));
+    EXPECT_TRUE(rejects([](MasterConfig& c) { c.enable_oplog = true; }));
+    EXPECT_TRUE(rejects([](MasterConfig& c) { c.offload_on_evict = true; }));
+}
+
 TEST(MasterServiceConfigTest, ValidatesOplogSnapshotConfiguration) {
     MasterConfig config{};
     EXPECT_FALSE(ValidateBatchOpLogSnapshotConfig(config).has_value());
