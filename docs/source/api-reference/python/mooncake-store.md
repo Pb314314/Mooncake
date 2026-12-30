@@ -1934,6 +1934,10 @@ def batch_commit_prefix_snapshot(
 | `-600` (`INVALID_PARAMS`) | No id, no objects, or a client that is not set up | Fix the call |
 | other negative | The request failed; the snapshot may or may not be committed | Commit again later |
 
+A commit leases the KV of the whole chain and the states of the snapshot. Keep
+`default_kv_lease_ttl` clearly shorter than the time in which the store replaces
+its content, or too little is left to evict and puts fail.
+
 A failed commit loses nothing but this resume point. The store may drop objects
 and snapshots at any time, and a restarted master knows no snapshots, so do not
 rely on a record of past commits. To commit or repair the snapshot of candidate
