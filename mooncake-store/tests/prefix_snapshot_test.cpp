@@ -114,23 +114,6 @@ TEST_F(PrefixSnapshotTest, MatchFallsBackToASnapshotOfAnotherChain) {
     EXPECT_EQ(Match("abc"), 1);
 }
 
-TEST_F(PrefixSnapshotTest, AMatchLeasesOnlyWhatItsHitLoads) {
-    service_ = std::make_unique<MasterService>(
-        MasterServiceConfig::builder().set_default_kv_lease_ttl(500).build());
-    client_ = PrepareSimpleSegment(*service_).client_id;
-    PutAndCommit("a", "");
-    Put({"k:b", "k:b2", "s:b"});
-    ASSERT_EQ(Commit({"b", "a", {"k:b", "k:b2"}, {"s:b"}, true}),
-              ErrorCode::OK);
-    Remove("k:b2");
-    std::this_thread::sleep_for(std::chrono::milliseconds(600));
-    EXPECT_EQ(Match("ab"), 1);
-    Evict(1.0);
-    EXPECT_TRUE(Exists("k:a"));
-    EXPECT_TRUE(Exists("s:a"));
-    EXPECT_FALSE(Exists("k:b"));
-}
-
 TEST_F(PrefixSnapshotTest, CommitIsAllOrNothing) {
     Put({"k:a"});
     EXPECT_EQ(Commit(Make("a", "")), ErrorCode::OBJECT_NOT_FOUND);

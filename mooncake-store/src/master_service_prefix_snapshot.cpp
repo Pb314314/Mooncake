@@ -152,22 +152,14 @@ tl::expected<int32_t, ErrorCode> MasterService::MatchPrefixSnapshot(
                 return step.candidate >= 0 &&
                        static_cast<uint32_t>(step.candidate) < held;
             });
-        // Leases are for what the hit loads, so they wait until it is found.
-        const size_t first = chain.rend() - held_end;
-        size_t readable = first;
+        size_t readable = chain.rend() - held_end;
         while (readable < chain.size() &&
-               ReadAll(*ns, chain[readable].snapshot->keys, std::nullopt)) {
+               ReadAll(*ns, chain[readable].snapshot->keys, deadline)) {
             ++readable;
         }
         for (chain.resize(readable); !chain.empty(); chain.pop_back()) {
             if (resumable(chain.back()) &&
-                (!lease ||
-                 (ReadAll(*ns, chain.back().snapshot->state_keys, deadline) &&
-                  std::all_of(chain.begin() + first, chain.end(),
-                              [&](const auto& step) {
-                                  return ReadAll(*ns, step.snapshot->keys,
-                                                 deadline);
-                              })))) {
+                ReadAll(*ns, chain.back().snapshot->state_keys, deadline)) {
                 best = chain.back().candidate + 1;
                 break;
             }

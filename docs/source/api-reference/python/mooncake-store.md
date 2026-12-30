@@ -1980,8 +1980,9 @@ def match_prefix_snapshot(
   snapshot, as after a repair that skipped some candidates, all `keys` of that
   one are still required. `held` is between 0 and the number of candidates.
 - `lease` (bool): Protect the required KV and the states of the snapshot found
-  from eviction for the master's `default_kv_lease_ttl`. Pass `False` only to
-  look. A later get can still miss, for example after the lease; treat that as
+  from eviction for the master's `default_kv_lease_ttl`. If objects of deeper
+  candidates are missing, some of the KV before them is leased too. Pass `False`
+  only to look. A later get can still miss, for example after the lease; treat that as
   any other miss.
 
 **Returns:**
