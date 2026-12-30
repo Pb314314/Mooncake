@@ -56,12 +56,12 @@ void MasterService::EraseIfDead(metadata::Namespace& ns,
 std::vector<tl::expected<void, ErrorCode>>
 MasterService::BatchCommitPrefixSnapshot(
     const std::vector<PrefixSnapshot>& snapshots, const TenantId& tenant_id) {
+    if (snapshots_lost_) {
+        return {snapshots.size(), tl::make_unexpected(
+                                      ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS)};
+    }
     std::vector<tl::expected<void, ErrorCode>> results(
-        snapshots.size(),
-        tl::make_unexpected(snapshots_lost_
-                                ? ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS
-                                : ErrorCode::OBJECT_NOT_FOUND));
-    if (snapshots_lost_) return results;
+        snapshots.size(), tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND));
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     metadata::Namespace* ns =
         namespaces_.Lookup(ResolveRequestTenantId(tenant_id));
