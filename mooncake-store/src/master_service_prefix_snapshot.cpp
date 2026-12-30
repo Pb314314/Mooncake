@@ -161,12 +161,13 @@ tl::expected<int32_t, ErrorCode> MasterService::MatchPrefixSnapshot(
         }
         for (chain.resize(readable); !chain.empty(); chain.pop_back()) {
             if (resumable(chain.back()) &&
-                ReadAll(*ns, chain.back().snapshot->state_keys, deadline) &&
-                std::all_of(chain.begin() + first, chain.end(),
-                            [&](const auto& step) {
-                                return ReadAll(*ns, step.snapshot->keys,
-                                               deadline);
-                            })) {
+                (!lease ||
+                 (ReadAll(*ns, chain.back().snapshot->state_keys, deadline) &&
+                  std::all_of(chain.begin() + first, chain.end(),
+                              [&](const auto& step) {
+                                  return ReadAll(*ns, step.snapshot->keys,
+                                                 deadline);
+                              })))) {
                 best = chain.back().candidate + 1;
                 break;
             }

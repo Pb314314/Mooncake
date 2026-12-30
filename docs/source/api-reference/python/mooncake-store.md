@@ -1932,12 +1932,13 @@ def batch_commit_prefix_snapshot(
 | `0` | Committed | |
 | `-704` (`OBJECT_NOT_FOUND`) | An object of the snapshot, its parent, or KV of the parent's chain is not in the store; or the parent is not committed yet, or comes after this snapshot on its chain | Repair it as below if the objects are at hand, else skip it |
 | `-600` (`INVALID_PARAMS`) | No id, no objects, or a client that is not set up | Fix the call |
-| `UNAVAILABLE_IN_CURRENT_STATUS` | The master took over the objects of a failed one, but not its snapshots. It has none until it restarts | Go on without snapshots |
+| `-1010` (`UNAVAILABLE_IN_CURRENT_STATUS`) | The master took over the objects of a failed one, but not its snapshots. There are none until a master starts without objects | Go on without snapshots |
 | other negative | The request failed; the snapshot may or may not be committed | Commit again later |
 
 A commit leases the KV of the whole chain and the states of the snapshot. Keep
-`default_kv_lease_ttl` below a third of the time in which the store replaces its
-content, or too little is left to evict: hits drop, and in the end puts fail.
+`default_kv_lease_ttl` well below the time in which the store replaces its
+content, for example a quarter: leased objects cannot be evicted, so with a long
+lease hits drop, and in the end puts fail.
 
 A failed commit loses nothing but this resume point. The store may drop objects
 and snapshots at any time, and a restarted master knows no snapshots, so do not
