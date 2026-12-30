@@ -3988,9 +3988,9 @@ NB_MODULE(_store, m) {
             },
             py::arg("ids"), py::arg("id_size"), py::arg("held") = 0,
             py::arg("lease") = true,
-            "Index of the deepest snapshot to resume from among the candidate "
-            "ids, packed shallow to deep; below `held`, the number of "
-            "candidates the caller has the KV of, if none is deeper or on "
+            "How many of the candidate ids, packed shallow to deep, end with "
+            "the deepest snapshot to resume from; `held`, the number the "
+            "caller has the KV of, if none is deeper. Negative only for an "
             "error. A lease covers the objects a resume loads.")
         .def(
             "create_key_prober",

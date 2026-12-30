@@ -501,19 +501,20 @@ struct VerifyDiskReplicaResponse {
 };
 YLT_REFL(VerifyDiskReplicaResponse, states);
 
-// A point of a prefix that a request can resume from. `keys` are the KV
-// objects added since `parent` ("" for a root), `state_keys` the state objects
-// a resume loads besides the KV of the whole chain. Snapshots may share
-// state objects, as overlapping windows do, but one's state object must not be
-// another's KV: it would be evicted as a state. Ids are the caller's; ids
+// A point of a prefix that a request can resume from. Ids are the caller's; ids
 // matched together have one size.
 struct PrefixSnapshot {
     std::string id;
-    std::string parent;
+    std::string parent;  // the snapshot before it, "" for a root
+    // What a resume here and at every later snapshot of the chain loads: the KV
+    // added since the parent.
     std::vector<std::string> keys;
+    // What a resume loads for this point alone, such as recurrent states or an
+    // attention window. Snapshots may share these, but an object is in `keys`
+    // or in `state_keys` everywhere, not in both.
     std::vector<std::string> state_keys;
-    // The latest end of one chain, rather than a point other chains fork from:
-    // its states are evicted first once it has exactly one child.
+    // Whether the next snapshot replaces this one as the place to resume, as in
+    // a growing chat. False for a point that several prefixes branch from.
     bool tip = false;
 
     bool operator==(const PrefixSnapshot&) const = default;

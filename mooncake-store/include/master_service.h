@@ -347,11 +347,12 @@ class MasterService {
 
     /**
      * @brief Commit prefix snapshots, a parent before its children. Each is
-     *        all or nothing: its objects, its parent and the parent's chain
-     *        must be readable, else OBJECT_NOT_FOUND. A parent that lost its
-     *        states may be forgotten, and all are after a restart: commit
-     *        again from what a new match with `held` 0 returns, or as a root.
-     *        Committing an id again replaces it.
+     *        all or nothing. Committing an id again replaces it.
+     * @return Per snapshot: OBJECT_NOT_FOUND if one of its objects, its parent
+     *         or KV of the parent's chain is not readable, or if the parent is
+     *         below it; INVALID_PARAMS without an id or without objects. A
+     *         parent committed before may be gone, so a caller matches again
+     *         rather than relying on past commits.
      */
     std::vector<tl::expected<void, ErrorCode>> BatchCommitPrefixSnapshot(
         const std::vector<PrefixSnapshot>& snapshots,
@@ -360,11 +361,13 @@ class MasterService {
     /**
      * @brief The deepest snapshot a request can resume from.
      * @param ids Candidate ids of `id_size` bytes, packed shallow to deep.
-     * @param held How many of the candidates the caller has the KV of. KV up to
-     *        the deepest snapshot among them is neither checked nor leased.
+     * @param held How many of the first candidates the caller has the KV of.
+     *        KV up to the deepest snapshot committed among them is neither
+     *        checked nor leased.
      * @param lease Lease the objects a resume loads: the chain's KV and the
-     *        states of the snapshot returned.
-     * @return Index of the candidate, below `held` if none is deeper.
+     *        states of the snapshot found.
+     * @return How many of the first candidates end with that snapshot; `held`
+     *         if there is none past them. Never less than `held`.
      */
     tl::expected<int32_t, ErrorCode> MatchPrefixSnapshot(
         std::string_view ids, size_t id_size, uint32_t held, bool lease,

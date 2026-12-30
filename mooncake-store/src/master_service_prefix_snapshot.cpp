@@ -115,27 +115,28 @@ MasterService::BatchCommitPrefixSnapshot(
 tl::expected<int32_t, ErrorCode> MasterService::MatchPrefixSnapshot(
     std::string_view ids, size_t id_size, uint32_t held, bool lease,
     const TenantId& tenant_id) {
-    if (id_size == 0 || ids.size() % id_size != 0) {
+    if (id_size == 0 || ids.size() % id_size != 0 ||
+        held > ids.size() / id_size) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const metadata::Namespace* ns =
         namespaces_.Lookup(ResolveRequestTenantId(tenant_id));
-    if (ns == nullptr) return -1;
+    int32_t best = static_cast<int32_t>(held);
+    if (ns == nullptr) return best;
 
     const auto deadline = MakeReadLeaseDeadline(lease);
     size_t limit = ids.size() / id_size;
-    int32_t best = static_cast<int32_t>(std::min<size_t>(held, limit)) - 1;
     std::unordered_set<metadata::PrefixSnapshotIndex::Ref> seen;
     while (true) {
         auto chain = ns->snapshots.Chain(ids, id_size, limit, seen);
-        if (chain.empty() || chain.back().candidate <= best) return best;
+        if (chain.empty() || chain.back().candidate < best) return best;
         limit = chain.back().candidate;
         for (const auto& step : chain) seen.insert(step.snapshot);
 
         // Snapshots without their states are only links of the chain.
         const auto resumable = [&](const auto& step) {
-            return step.candidate > best &&
+            return step.candidate >= best &&
                    ReadAll(*ns, step.snapshot->state_keys, std::nullopt);
         };
         while (!chain.empty() && !resumable(chain.back())) chain.pop_back();
@@ -153,7 +154,7 @@ tl::expected<int32_t, ErrorCode> MasterService::MatchPrefixSnapshot(
         for (chain.resize(readable); !chain.empty(); chain.pop_back()) {
             if (resumable(chain.back()) &&
                 ReadAll(*ns, chain.back().snapshot->state_keys, deadline)) {
-                best = chain.back().candidate;
+                best = chain.back().candidate + 1;
                 break;
             }
         }

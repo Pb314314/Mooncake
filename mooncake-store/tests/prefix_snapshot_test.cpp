@@ -37,6 +37,7 @@ class PrefixSnapshotTest : public MasterServiceTest {
         Put({"k:" + id, "s:" + id});
         ASSERT_EQ(Commit(Make(id, parent, tip)), ErrorCode::OK);
     }
+    // How many of `ids` end with the snapshot found.
     int Match(const std::string& ids, bool lease = true, uint32_t held = 0) {
         return service_->MatchPrefixSnapshot(ids, 1, held, lease, tenant_)
             .value();
@@ -69,13 +70,13 @@ TEST_F(PrefixSnapshotTest, MatchReturnsTheDeepestUsableCandidate) {
     PutAndCommit("a", "");
     PutAndCommit("b", "a");
     PutAndCommit("c", "b");
-    EXPECT_EQ(Match("abcx"), 2);
-    EXPECT_EQ(Match("ab"), 1);
-    EXPECT_EQ(Match("xy"), -1);
+    EXPECT_EQ(Match("abcx"), 3);
+    EXPECT_EQ(Match("ab"), 2);
+    EXPECT_EQ(Match("xy"), 0);
     Remove("s:c");  // cannot resume at c, but at b
-    EXPECT_EQ(Match("abcx"), 1);
+    EXPECT_EQ(Match("abcx"), 2);
     Remove("k:b");  // breaks the chain of b and c
-    EXPECT_EQ(Match("abcx"), 0);
+    EXPECT_EQ(Match("abcx"), 1);
 }
 
 TEST_F(PrefixSnapshotTest, MatchSkipsTheKvTheCallerHolds) {
@@ -83,34 +84,46 @@ TEST_F(PrefixSnapshotTest, MatchSkipsTheKvTheCallerHolds) {
     PutAndCommit("b", "a");
     PutAndCommit("c", "b");
     Remove("k:a");
-    EXPECT_EQ(Match("abc"), -1);
-    EXPECT_EQ(Match("abc", true, 1), 2);
-    EXPECT_EQ(Match("abc", true, 3), 2);  // nothing deeper than the caller has
-    EXPECT_EQ(Match("abc", true, 9), 2);
-    EXPECT_EQ(Match("axbc", true, 2), 3);  // x is no snapshot
+    EXPECT_EQ(Match("abc"), 0);
+    EXPECT_EQ(Match("abc", true, 1), 3);
+    EXPECT_EQ(Match("abc", true, 3), 3);  // nothing deeper than the caller has
+    EXPECT_EQ(service_->MatchPrefixSnapshot("abc", 1, 4, true, tenant_).error(),
+              ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(Match("axbc", true, 2), 4);  // x is no snapshot
     Remove("k:c");
-    EXPECT_EQ(Match("abc", true, 1), 1);
+    EXPECT_EQ(Match("abc", true, 1), 2);
     Remove("k:b");
-    EXPECT_EQ(Match("abc", true, 1), 0);
+    EXPECT_EQ(Match("abc", true, 1), 1);
+}
+
+TEST_F(PrefixSnapshotTest, HeldInsideASnapshotStillNeedsAllItsKv) {
+    // A repaired chain: "b" holds the KV of the candidate before it too.
+    Put({"k:a", "k:b", "s:b"});
+    ASSERT_EQ(Commit({"b", "", {"k:a", "k:b"}, {"s:b"}, true}), ErrorCode::OK);
+    PutAndCommit("c", "b");
+    EXPECT_EQ(Match("abc", true, 1), 3);
+    Remove("k:a");
+    EXPECT_EQ(Match("abc", true, 1), 1);
+    EXPECT_EQ(Match("abc", true, 2), 3);
 }
 
 TEST_F(PrefixSnapshotTest, MatchFallsBackToASnapshotOfAnotherChain) {
     PutAndCommit("c", "");
     PutAndCommit("a", "");
     Remove("s:c");
-    EXPECT_EQ(Match("abc"), 0);
+    EXPECT_EQ(Match("abc"), 1);
 }
 
 TEST_F(PrefixSnapshotTest, CommitIsAllOrNothing) {
     Put({"k:a"});
     EXPECT_EQ(Commit(Make("a", "")), ErrorCode::OBJECT_NOT_FOUND);
-    EXPECT_EQ(Match("a"), -1);
+    EXPECT_EQ(Match("a"), 0);
     PutAndCommit("a", "");
     Put({"k:b", "s:b"});
     EXPECT_EQ(Commit(Make("b", "x")), ErrorCode::OBJECT_NOT_FOUND);
     Remove("k:a");
     EXPECT_EQ(Commit(Make("b", "a")), ErrorCode::OBJECT_NOT_FOUND);
-    EXPECT_EQ(Match("ab"), -1);
+    EXPECT_EQ(Match("ab"), 0);
 }
 
 TEST_F(PrefixSnapshotTest, AnEmptySnapshotIsRejected) {
@@ -122,9 +135,9 @@ TEST_F(PrefixSnapshotTest, CommitReplacesASnapshotWhoseChainBroke) {
     PutAndCommit("a", "");
     PutAndCommit("b", "a");
     Remove("k:a");
-    ASSERT_EQ(Match("ab"), -1);
+    ASSERT_EQ(Match("ab"), 0);
     EXPECT_EQ(Commit(Make("b", "")), ErrorCode::OK);
-    EXPECT_EQ(Match("ab"), 1);
+    EXPECT_EQ(Match("ab"), 2);
 }
 
 TEST_F(PrefixSnapshotTest, SupersededStateIsEvictedFirst) {
@@ -135,8 +148,8 @@ TEST_F(PrefixSnapshotTest, SupersededStateIsEvictedFirst) {
     // x is older, but a chain has moved on from a.
     Evict(1.0 / 6);
     EXPECT_FALSE(Exists("s:a"));
-    EXPECT_EQ(Match("x", false), 0);
-    EXPECT_EQ(Match("ab", false), 1);
+    EXPECT_EQ(Match("x", false), 1);
+    EXPECT_EQ(Match("ab", false), 2);
 }
 
 TEST_F(PrefixSnapshotTest, ForkPointsAndCheckpointsAreNotSuperseded) {
@@ -148,9 +161,9 @@ TEST_F(PrefixSnapshotTest, ForkPointsAndCheckpointsAreNotSuperseded) {
     PutAndCommit("p", "", /*tip=*/false);
     PutAndCommit("q", "p");
     Evict(2.0 / 12);
-    EXPECT_EQ(Match("x", false), -1);
-    EXPECT_EQ(Match("a", false), 0);
-    EXPECT_EQ(Match("p", false), 0);
+    EXPECT_EQ(Match("x", false), 0);
+    EXPECT_EQ(Match("a", false), 1);
+    EXPECT_EQ(Match("p", false), 1);
 }
 
 // Overlapping windows: w2 is a state of both a and b.
@@ -164,7 +177,7 @@ TEST_F(PrefixSnapshotTest, AStateTheChildSharesIsNotSuperseded) {
     ASSERT_EQ(Commit(a), ErrorCode::OK);  // another request, up to a only
     Evict(2.0 / 7);
     EXPECT_FALSE(Exists("w1"));
-    EXPECT_EQ(Match("ab", false), 1);
+    EXPECT_EQ(Match("ab", false), 2);
 }
 
 TEST_F(PrefixSnapshotTest, AStateAForkPointSharesIsNotSuperseded) {
@@ -176,7 +189,7 @@ TEST_F(PrefixSnapshotTest, AStateAForkPointSharesIsNotSuperseded) {
     ASSERT_EQ(Commit({"c", "a", {"k:c"}, {"v", "w"}, true}), ErrorCode::OK);
     PutAndCommit("d", "b");  // supersedes b, but a still needs both
     Evict(1.0 / 9);
-    EXPECT_EQ(Match("a", false), 0);
+    EXPECT_EQ(Match("a", false), 1);
 }
 
 // Two prompts that part where there is no snapshot.
@@ -188,7 +201,7 @@ TEST_F(PrefixSnapshotTest, AStateAnotherChainSharesIsNotSuperseded) {
     ASSERT_EQ(Commit({"b", "", {"k:b"}, {"w"}, true}), ErrorCode::OK);
     PutAndCommit("c", "a");
     Evict(1.0 / 7);
-    EXPECT_EQ(Match("b", false), 0);
+    EXPECT_EQ(Match("b", false), 1);
 }
 
 TEST_F(PrefixSnapshotTest, ASharedStateIsEvictedFirstOnceAllAreSuperseded) {
@@ -200,7 +213,7 @@ TEST_F(PrefixSnapshotTest, ASharedStateIsEvictedFirstOnceAllAreSuperseded) {
     PutAndCommit("c", "b");
     Evict(1.0 / 7);
     EXPECT_FALSE(Exists("w"));
-    EXPECT_EQ(Match("abc", false), 2);
+    EXPECT_EQ(Match("abc", false), 3);
 }
 
 TEST_F(PrefixSnapshotTest, ACommitReplacesTheStatesAndTheTip) {
@@ -208,7 +221,7 @@ TEST_F(PrefixSnapshotTest, ACommitReplacesTheStatesAndTheTip) {
     Remove("s:a");
     Put({"t:a"});
     ASSERT_EQ(Commit({"a", "", {"k:a"}, {"t:a"}, true}), ErrorCode::OK);
-    EXPECT_EQ(Match("a"), 0);
+    EXPECT_EQ(Match("a"), 1);
     PutAndCommit("x", "");
     NextRank();
     ASSERT_EQ(Commit({"a", "", {"k:a"}, {"t:a"}, false}), ErrorCode::OK);
@@ -228,7 +241,7 @@ TEST_F(PrefixSnapshotTest, AParentLeftByItsOnlyChildIsNotSuperseded) {
     Put({"k:p"});
     // a is a leaf again: the read by its chain's repair is newer than x.
     NextRank();
-    ASSERT_EQ(Match("pa"), 1);
+    ASSERT_EQ(Match("pa"), 2);
     Evict(1.0 / 8);
     EXPECT_TRUE(Exists("s:a"));
 }
@@ -241,8 +254,8 @@ TEST_F(PrefixSnapshotTest, ACommitKeepsTheChainAsRecentAsItsEnd) {
     PutAndCommit("b", "a");
     // Oldest first: the state of a, which no request came back to, then x.
     Evict(3.0 / 6);
-    EXPECT_EQ(Match("x", false), -1);
-    EXPECT_EQ(Match("ab", false), 1);
+    EXPECT_EQ(Match("x", false), 0);
+    EXPECT_EQ(Match("ab", false), 2);
 }
 
 // A match leases the chain past the commit that follows it. A snapshot ranked
@@ -252,7 +265,7 @@ TEST_F(PrefixSnapshotTest, ACommitRanksASnapshotNoLowerThanItsChain) {
         MasterServiceConfig::builder().set_default_kv_lease_ttl(60000).build());
     client_ = PrepareSimpleSegment(*service_).client_id;
     PutAndCommit("a", "");
-    ASSERT_EQ(Match("a"), 0);
+    ASSERT_EQ(Match("a"), 1);
     PutAndCommit("b", "a");
     const auto rank = [&](const std::string& key) {
         const auto object = MasterServiceTestPeer::ReadObject(
@@ -358,7 +371,7 @@ TEST_F(PrefixSnapshotTest, CommitsMatchesAndEvictionRunTogether) {
     stop = true;
     evictor.join();
     for (int i = 0; i < 2; ++i) PutAndCommit(i ? "b" : "a", i ? "a" : "");
-    EXPECT_EQ(Match("ab"), 1);
+    EXPECT_EQ(Match("ab"), 2);
 }
 
 }  // namespace mooncake::test

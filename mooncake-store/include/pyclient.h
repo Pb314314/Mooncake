@@ -591,8 +591,9 @@ class PyClient {
         return std::vector<int>(snapshots.size(),
                                 toInt(ErrorCode::INVALID_PARAMS));
     }
-    // Index of the deepest candidate to resume from; below `held`, the number
-    // of candidates the caller has the KV of, for none or an error.
+    // How many of the first candidates end with the deepest one to resume from,
+    // `held` if none is past those the caller has the KV of. Negative only for
+    // an error.
     virtual int matchPrefixSnapshot(const std::string &, uint32_t,
                                     uint32_t /*held*/, bool) {
         return toInt(ErrorCode::INVALID_PARAMS);

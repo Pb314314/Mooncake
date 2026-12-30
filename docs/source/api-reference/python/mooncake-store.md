@@ -1883,11 +1883,16 @@ compatibility. `is_exist()`, `batch_is_exist()`, and `probe_key()` are unchanged
 ---
 
 #### batch_commit_prefix_snapshot()
-Commit prefix snapshots. A snapshot is a point of a prefix that a request can
-resume from: it needs the KV of its whole chain of parents and its own state
-objects, such as recurrent states or an attention window. Put all the objects
-first, from every rank, then commit once.
-The dummy client does not support prefix snapshots.
+Tell the master which stored objects make up a *prefix snapshot*: a point of a
+prefix that a request can resume from. Needed for models that keep more than KV,
+such as recurrent states or attention windows. `match_prefix_snapshot()` then
+finds the deepest such point in one request.
+
+Put all objects of a snapshot first, from every rank, then commit it once from
+any client. The dummy client does not support prefix snapshots.
+
+A match returns a position, not key names. Name objects so that a caller can
+work the names out from the prefix alone.
 
 ```python
 def batch_commit_prefix_snapshot(
@@ -1898,25 +1903,49 @@ def batch_commit_prefix_snapshot(
 **Parameters:**
 - `snapshots`: `(id, parent, keys, state_keys, tip)` tuples, a parent before its
   children.
-  - `id` (str): Name of the snapshot. It should cover everything that makes
-    objects incompatible, such as the model and the layout. Committing an id
-    again replaces the snapshot.
-  - `parent` (str): Id of the snapshot before it, `""` for a root.
-  - `keys`: KV objects added since the parent.
-  - `state_keys`: Objects that only a resume at this point loads. Snapshots may
-    share them, but must not list them as `keys`: they are evicted as states.
-    They should not be put with `prefix_positions` or in a group, which rank
-    objects for eviction in their own way.
-  - `tip` (bool): Whether this is the latest end of one chain. Once it has
-    exactly one child, states nothing else needs are evicted first.
+  - `id` (str): Name of the snapshot, chosen by the caller. Two snapshots whose
+    objects cannot be used for each other, for example of two models or layouts,
+    need different ids. Committing an id again replaces the snapshot and keeps
+    its children; if that fails, the old one stays.
+  - `parent` (str): Id of the snapshot before it on the same prefix, `""` for a
+    root.
+  - `keys`: What a resume here and at every later snapshot of the chain loads:
+    the KV objects added since the parent, or all from the start for a root.
+  - `state_keys`: What a resume loads for this point alone, such as recurrent
+    states or an attention window. Snapshots may share these. An object belongs
+    in `keys` or in `state_keys` for all snapshots, not in both. This is not
+    checked; an object in both may be evicted while the chain still needs it.
+    Do not put state objects in a group or with `prefix_positions`, which give
+    them an eviction order of their own.
+  - `tip` (bool): Whether the next snapshot replaces this one as the place to
+    resume, as each turn of a growing chat does. Pass `False` for a point that
+    several prefixes branch from, such as the end of a shared system prompt. It
+    decides what the store gives up first, never whether a result is correct.
 
 **Returns:**
-- `List[int]`: `0` for each snapshot committed, else a negative error code.
-  `OBJECT_NOT_FOUND` (-704) means an object, the parent or its chain is gone.
-  The master also forgets snapshots that lost their objects, and all of them
-  when it restarts. Match again with `held=0`, put the objects that are missing
-  after the snapshot returned, and commit from there. Without a match, commit a
-  root that lists the KV of the whole prefix.
+- `List[int]`: One code per snapshot. Each is committed as a whole or not at all,
+  and committing the same snapshot again is always safe.
+
+| Code | Meaning | What to do |
+|---|---|---|
+| `0` | Committed | |
+| `-704` (`OBJECT_NOT_FOUND`) | An object of the snapshot, its parent, or KV of the parent's chain is not in the store; or the parent comes later or failed in this call | Repair it as below if the objects are at hand, else skip it |
+| `-600` (`INVALID_PARAMS`) | No id, no objects, or a client that is not set up | Fix the call |
+| other negative | The request failed; the snapshot may or may not be committed | Commit again later |
+
+A failed commit loses nothing but this resume point. The store may drop objects
+and snapshots at any time, and a restarted master knows no snapshots, so do not
+rely on a record of past commits. To commit or repair the snapshot of candidate
+`i`:
+
+1. `n = match_prefix_snapshot(ids of candidates 0 to i-1, id_size, lease=False)`.
+   If `n` is negative, try again later.
+2. The parent is candidate `n - 1`, or `""` if `n` is 0. `keys` is all KV after
+   the parent up to `i`.
+3. Put those of `keys` and `state_keys` that are missing, then commit.
+
+A snapshot with a missing object is not matched. It may match again once the
+object is back, but the master may also have dropped it, so commit again.
 
 ---
 
@@ -1931,19 +1960,47 @@ def match_prefix_snapshot(
 ```
 
 **Parameters:**
-- `ids` (str): Candidate ids of `id_size` bytes each, concatenated from shallow
-  to deep. Encode binary digests as text, for example in hex.
+- `ids` (str): Candidate ids of one prefix, `id_size` bytes each, concatenated
+  from shallow to deep. Ids that were never committed are fine. Encode binary
+  digests as text, for example in hex.
 - `id_size` (int): Size of one id in bytes.
 - `held` (int): How many of the first candidates the caller already has the KV
-  of, for example in GPU memory. KV up to the deepest snapshot among them is
-  neither checked nor leased, so a gap in it does not hide the rest, and only
-  deeper candidates are returned. The store may evict that KV before the rest;
-  the next commit on the chain leases it again.
-- `lease` (bool): Lease the objects the resume loads. Pass it by keyword.
+  of, for example in GPU memory: 2 if it has the KV up to the end of the second.
+  Only deeper snapshots are looked for. The store need not have the KV of
+  snapshots that end within `held`. If `held` ends inside the `keys` of a
+  snapshot, as after a repair that skipped some candidates, all `keys` of that
+  one are still required. At most the number of candidates.
+- `lease` (bool): Protect the required KV and the states of the snapshot found
+  from eviction for the master's `default_kv_lease_ttl`. Pass `False` only to
+  look. A later get can still miss, for example after the lease; treat that as
+  any other miss.
 
 **Returns:**
-- `int`: Index of the candidate, or a number below `held` if there is none or
-  the request failed.
+- `int`: `n >= held`: how many of the first candidates end with the snapshot
+  found, so candidate `n - 1` is the place to resume. `n == held` means none is
+  deeper than what the caller has, and with `held=0` that nothing matched. To
+  resume, load the `keys` of its chain after what is held, and its `state_keys`.
+- A negative number is always an error and says nothing about the store: `-600`
+  if `ids` is not a multiple of `id_size`, `held` is too large or the client is
+  not set up; another code if the request failed, also with a master that does
+  not know this call.
+
+**Example:**
+```python
+# Turn 1 ends at id "a", turn 2 of the same chat at id "b".
+store.put_batch(["kv1", "state1"], [kv1, state1])
+store.put_batch(["kv2", "state2"], [kv2, state2])
+codes = store.batch_commit_prefix_snapshot(
+    [("a", "", ["kv1"], ["state1"], True), ("b", "a", ["kv2"], ["state2"], True)]
+)
+n = store.match_prefix_snapshot("abc", 1)
+if n < 0:
+    ...  # failed: ask for each key instead
+elif n == 0:
+    ...  # nothing to resume from
+else:
+    ...  # n == 2: resume at "b" with kv1, kv2 and state2
+```
 
 ---
 
