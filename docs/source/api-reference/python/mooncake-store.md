@@ -1882,6 +1882,70 @@ compatibility. `is_exist()`, `batch_is_exist()`, and `probe_key()` are unchanged
 
 ---
 
+#### batch_commit_prefix_snapshot()
+Commit prefix snapshots. A snapshot is a point of a prefix that a request can
+resume from: it needs the KV of its whole chain of parents and its own state
+objects, such as recurrent states or an attention window. Put all the objects
+first, from every rank, then commit once.
+The dummy client does not support prefix snapshots.
+
+```python
+def batch_commit_prefix_snapshot(
+    self, snapshots: List[Tuple[str, str, List[str], List[str], bool]]
+) -> List[int]
+```
+
+**Parameters:**
+- `snapshots`: `(id, parent, keys, state_keys, tip)` tuples, a parent before its
+  children.
+  - `id` (str): Name of the snapshot. It should cover everything that makes
+    objects incompatible, such as the model and the layout. Committing an id
+    again replaces the snapshot.
+  - `parent` (str): Id of the snapshot before it, `""` for a root.
+  - `keys`: KV objects added since the parent.
+  - `state_keys`: Objects that only a resume at this point loads. Snapshots may
+    share them. They should not be put with `prefix_positions` or in
+    a group, which rank objects for eviction in their own way.
+  - `tip` (bool): Whether this is the latest end of one chain. Once it has
+    exactly one child, states nothing else needs are evicted first.
+
+**Returns:**
+- `List[int]`: `0` for each snapshot committed, else a negative error code.
+  `OBJECT_NOT_FOUND` (-704) means an object, the parent or its chain is gone.
+  The master also forgets snapshots that lost their objects, and all of them
+  when it restarts. Match again with `held=0`, put the objects that are missing
+  after the snapshot returned, and commit from there. Without a match, commit a
+  root that lists the KV of the whole prefix.
+
+---
+
+#### match_prefix_snapshot()
+Find the deepest snapshot a request can resume from, in one request to the
+master.
+
+```python
+def match_prefix_snapshot(
+    self, ids: str, id_size: int, held: int = 0, lease: bool = True
+) -> int
+```
+
+**Parameters:**
+- `ids` (str): Candidate ids of `id_size` bytes each, concatenated from shallow
+  to deep. Encode binary digests as text, for example in hex.
+- `id_size` (int): Size of one id in bytes.
+- `held` (int): How many of the first candidates the caller already has the KV
+  of, for example in GPU memory. KV up to the deepest snapshot among them is
+  neither checked nor leased, so a gap in it does not hide the rest, and only
+  deeper candidates are returned. The store may evict that KV before the rest;
+  the next commit on the chain leases it again.
+- `lease` (bool): Lease the objects the resume loads. Pass it by keyword.
+
+**Returns:**
+- `int`: Index of the candidate, or a number below `held` if there is none or
+  the request failed.
+
+---
+
 #### create_key_prober()
 Prepare existence checks for keys built from block hashes, such as the
 per-block keys of a prefix-cache lookup. The keys are built in C++ with the

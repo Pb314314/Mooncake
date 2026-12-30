@@ -3951,6 +3951,48 @@ NB_MODULE(_store, m) {
             "leases the last all-1 group of candidate_size results; failed "
             "candidates may retain partial leases after a concurrent eviction.")
         .def(
+            "batch_commit_prefix_snapshot",
+            [](MooncakeStorePyWrapper &self,
+               std::vector<std::tuple<std::string, std::string,
+                                      std::vector<std::string>,
+                                      std::vector<std::string>, bool>>
+                   items) {
+                std::vector<PrefixSnapshot> snapshots;
+                snapshots.reserve(items.size());
+                for (auto &[id, parent, keys, state_keys, tip] : items) {
+                    snapshots.push_back({std::move(id), std::move(parent),
+                                         std::move(keys), std::move(state_keys),
+                                         tip});
+                }
+                if (!self.is_client_initialized()) {
+                    return std::vector<int>(
+                        snapshots.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
+                }
+                py::gil_scoped_release release;
+                return self.store_->batchCommitPrefixSnapshot(snapshots);
+            },
+            py::arg("snapshots"),
+            "Commit prefix snapshots, a parent before its children, each as "
+            "(id, parent, keys, state_keys, tip) with parent \"\" for a root. "
+            "Returns 0 or a negative error code per snapshot.")
+        .def(
+            "match_prefix_snapshot",
+            [](MooncakeStorePyWrapper &self, const std::string &ids,
+               uint32_t id_size, uint32_t held, bool lease) {
+                if (!self.is_client_initialized()) {
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
+                }
+                py::gil_scoped_release release;
+                return self.store_->matchPrefixSnapshot(ids, id_size, held,
+                                                        lease);
+            },
+            py::arg("ids"), py::arg("id_size"), py::arg("held") = 0,
+            py::arg("lease") = true,
+            "Index of the deepest snapshot to resume from among the candidate "
+            "ids, packed shallow to deep; below `held`, the number of "
+            "candidates the caller has the KV of, if none is deeper or on "
+            "error. A lease covers the objects a resume loads.")
+        .def(
             "create_key_prober",
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::vector<std::string>> &groups,

@@ -3400,6 +3400,25 @@ int RealClient::probeKey(const std::string &key) {
     }
 }
 
+std::vector<int> RealClient::batchCommitPrefixSnapshot(
+    const std::vector<PrefixSnapshot> &snapshots) {
+    if (!client_) return PyClient::batchCommitPrefixSnapshot(snapshots);
+    std::vector<int> codes;
+    codes.reserve(snapshots.size());
+    for (const auto &result : client_->BatchCommitPrefixSnapshot(snapshots)) {
+        codes.push_back(to_py_ret(result));
+    }
+    return codes;
+}
+
+int RealClient::matchPrefixSnapshot(const std::string &ids, uint32_t id_size,
+                                    uint32_t held, bool lease) {
+    if (!client_)
+        return PyClient::matchPrefixSnapshot(ids, id_size, held, lease);
+    const auto result = client_->MatchPrefixSnapshot(ids, id_size, held, lease);
+    return result ? *result : toInt(result.error());
+}
+
 std::vector<int> RealClient::batchProbeKey(const std::vector<std::string> &keys,
                                            const GrantLeasePolicy &policy) {
     auto internal_results = batchProbeKey_internal(keys, policy);

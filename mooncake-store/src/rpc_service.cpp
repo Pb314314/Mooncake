@@ -299,6 +299,38 @@ std::vector<tl::expected<bool, ErrorCode>> WrappedMasterService::BatchProbeKey(
         });
 }
 
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchCommitPrefixSnapshot(
+    const std::vector<PrefixSnapshot>& snapshots,
+    const std::string& tenant_id) {
+    ScopedVLogTimer timer(1, "BatchCommitPrefixSnapshot");
+    timer.LogRequest("snapshots_count=", snapshots.size());
+
+    return WithRequestTenantBatch(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        snapshots.size(), [&](const TenantId& resolved_tenant_id) {
+            return master_service_.BatchCommitPrefixSnapshot(
+                snapshots, resolved_tenant_id);
+        });
+}
+
+tl::expected<int32_t, ErrorCode> WrappedMasterService::MatchPrefixSnapshot(
+    const std::string& ids, uint32_t id_size, uint32_t held, bool lease,
+    const std::string& tenant_id) {
+    ScopedVLogTimer timer(1, "MatchPrefixSnapshot");
+    timer.LogRequest("ids_size=", ids.size(), ", id_size=", id_size,
+                     ", held=", held);
+
+    return WithRequestTenant(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        [&](const TenantId& resolved_tenant_id) {
+            return master_service_.MatchPrefixSnapshot(
+                ids, id_size, held, lease, resolved_tenant_id);
+        });
+}
+
 tl::expected<
     std::unordered_map<UUID, std::vector<std::string>, boost::hash<UUID>>,
     ErrorCode>
@@ -2603,6 +2635,8 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
     MOONCAKE_REGISTER_POOLED_RPC(GetStorageConfig);
     MOONCAKE_REGISTER_POOLED_RPC(BatchExistKey);
     MOONCAKE_REGISTER_POOLED_RPC(BatchProbeKey);
+    MOONCAKE_REGISTER_POOLED_RPC(BatchCommitPrefixSnapshot);
+    MOONCAKE_REGISTER_POOLED_RPC(MatchPrefixSnapshot);
     MOONCAKE_REGISTER_POOLED_RPC(MountLocalDiskSegment);
     MOONCAKE_REGISTER_POOLED_RPC(UnmountLocalDiskSegment);
     MOONCAKE_REGISTER_POOLED_RPC(OffloadObjectHeartbeat);

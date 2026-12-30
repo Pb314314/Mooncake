@@ -718,6 +718,30 @@ class Client {
         const GrantLeasePolicy& policy = {});
 
     /**
+     * @brief Commit prefix snapshots, a parent before its children.
+     * @return Per snapshot: OBJECT_NOT_FOUND if one of its objects, its parent
+     *         or an object of the parent's chain is not readable
+     */
+    std::vector<tl::expected<void, ErrorCode>> BatchCommitPrefixSnapshot(
+        const std::vector<PrefixSnapshot>& snapshots) {
+        return master_client_.BatchCommitPrefixSnapshot(snapshots);
+    }
+
+    /**
+     * @brief Find the deepest snapshot a request can resume from.
+     * @param ids Candidate ids of `id_size` bytes, packed shallow to deep
+     * @param held How many of the candidates the caller has the KV of
+     * @param lease Whether to lease the objects a resume loads
+     * @return Index of the candidate, below `held` if none is deeper
+     */
+    tl::expected<int32_t, ErrorCode> MatchPrefixSnapshot(const std::string& ids,
+                                                         uint32_t id_size,
+                                                         uint32_t held,
+                                                         bool lease) {
+        return master_client_.MatchPrefixSnapshot(ids, id_size, held, lease);
+    }
+
+    /**
      * @brief Create a copy task to copy an object's replicas to target segments
      * @param key Object key
      * @param targets Target segments

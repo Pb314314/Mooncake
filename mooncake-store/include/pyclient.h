@@ -585,6 +585,18 @@ class PyClient {
     virtual std::vector<int> batchProbeKey(
         const std::vector<std::string> &keys,
         const GrantLeasePolicy &policy = {}) = 0;
+
+    virtual std::vector<int> batchCommitPrefixSnapshot(
+        const std::vector<PrefixSnapshot> &snapshots) {
+        return std::vector<int>(snapshots.size(),
+                                toInt(ErrorCode::INVALID_PARAMS));
+    }
+    // Index of the deepest candidate to resume from; below `held`, the number
+    // of candidates the caller has the KV of, for none or an error.
+    virtual int matchPrefixSnapshot(const std::string &, uint32_t,
+                                    uint32_t /*held*/, bool) {
+        return toInt(ErrorCode::INVALID_PARAMS);
+    }
     virtual WeightRpcResult<WeightRevisionMetadata> begin_weight_import(
         const BeginWeightImportRequest &) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
