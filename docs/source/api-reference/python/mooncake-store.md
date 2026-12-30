@@ -1889,7 +1889,7 @@ such as recurrent states or attention windows. `match_prefix_snapshot()` then
 finds the deepest such point in one request.
 
 Put all objects of a snapshot first, from every rank, then commit it once from
-any client. The dummy client does not support prefix snapshots.
+any client of the tenant. The dummy client does not support prefix snapshots.
 
 A match returns a position, not key names. Name objects so that a caller can
 work the names out from the prefix alone.
@@ -1906,7 +1906,8 @@ def batch_commit_prefix_snapshot(
   - `id` (str): Name of the snapshot, chosen by the caller. Two snapshots whose
     objects cannot be used for each other, for example of two models or layouts,
     need different ids. Committing an id again replaces the snapshot and keeps
-    its children; if that fails, the old one stays.
+    its children; if that fails, the old one stays. The new `keys` and chain have
+    to cover the same KV, which is not checked.
   - `parent` (str): Id of the snapshot before it on the same prefix, `""` for a
     root.
   - `keys`: What a resume here and at every later snapshot of the chain loads:
@@ -1929,7 +1930,7 @@ def batch_commit_prefix_snapshot(
 | Code | Meaning | What to do |
 |---|---|---|
 | `0` | Committed | |
-| `-704` (`OBJECT_NOT_FOUND`) | An object of the snapshot, its parent, or KV of the parent's chain is not in the store; or the parent comes later or failed in this call | Repair it as below if the objects are at hand, else skip it |
+| `-704` (`OBJECT_NOT_FOUND`) | An object of the snapshot, its parent, or KV of the parent's chain is not in the store; or the parent is not committed yet, or comes after this snapshot on its chain | Repair it as below if the objects are at hand, else skip it |
 | `-600` (`INVALID_PARAMS`) | No id, no objects, or a client that is not set up | Fix the call |
 | other negative | The request failed; the snapshot may or may not be committed | Commit again later |
 
@@ -1939,10 +1940,12 @@ rely on a record of past commits. To commit or repair the snapshot of candidate
 `i`:
 
 1. `n = match_prefix_snapshot(ids of candidates 0 to i-1, id_size, lease=False)`.
-   If `n` is negative, try again later.
+   If `n` is negative, try again later. For `i` = 0, `n` is 0.
 2. The parent is candidate `n - 1`, or `""` if `n` is 0. `keys` is all KV after
    the parent up to `i`.
-3. Put those of `keys` and `state_keys` that are missing, then commit.
+3. Put those of `keys` and `state_keys` that are missing (`batch_is_exist()`),
+   then commit with the same `tip` as before. On another `-704`, start again or
+   give up.
 
 A snapshot with a missing object is not matched. It may match again once the
 object is back, but the master may also have dropped it, so commit again.
@@ -1969,7 +1972,7 @@ def match_prefix_snapshot(
   Only deeper snapshots are looked for. The store need not have the KV of
   snapshots that end within `held`. If `held` ends inside the `keys` of a
   snapshot, as after a repair that skipped some candidates, all `keys` of that
-  one are still required. At most the number of candidates.
+  one are still required. `held` is between 0 and the number of candidates.
 - `lease` (bool): Protect the required KV and the states of the snapshot found
   from eviction for the master's `default_kv_lease_ttl`. Pass `False` only to
   look. A later get can still miss, for example after the lease; treat that as
@@ -1981,8 +1984,8 @@ def match_prefix_snapshot(
   deeper than what the caller has, and with `held=0` that nothing matched. To
   resume, load the `keys` of its chain after what is held, and its `state_keys`.
 - A negative number is always an error and says nothing about the store: `-600`
-  if `ids` is not a multiple of `id_size`, `held` is too large or the client is
-  not set up; another code if the request failed, also with a master that does
+  if `id_size` is 0, `ids` is not a multiple of it, `held` is too large or the
+  client is not set up; another code if the request failed, also with a master that does
   not know this call.
 
 **Example:**
