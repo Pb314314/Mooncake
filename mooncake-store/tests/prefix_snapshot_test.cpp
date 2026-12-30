@@ -1,5 +1,7 @@
 #include "master_service_test_fixture.h"
 
+#include <random>
+#include <set>
 #include <thread>
 
 namespace mooncake::test {
@@ -270,6 +272,58 @@ TEST_F(PrefixSnapshotTest, DeadSnapshotsDoNotAccumulate) {
         if (i >= 10) Remove("s:n" + std::to_string(i - 10));
     }
     EXPECT_LE(Snapshots(), 40);
+}
+
+TEST_F(PrefixSnapshotTest, ACommitNamesTheParentItLeft) {
+    metadata::PrefixSnapshotIndex index;
+    const auto commit = [&](const std::string& id, const std::string& parent) {
+        std::set<std::string> ids;
+        for (const auto& ref : index.Commit(Make(id, parent))) {
+            ids.insert(ref->id);
+        }
+        return ids;
+    };
+    using Ids = std::set<std::string>;
+    EXPECT_EQ(commit("p", ""), Ids{"p"});
+    EXPECT_EQ(commit("q", ""), Ids{"q"});
+    EXPECT_EQ(commit("x", "p"), (Ids{"p", "x"}));
+    EXPECT_FALSE(index.Needed("s:p"));
+    EXPECT_EQ(commit("x", "q"), (Ids{"p", "q", "x"}));
+    EXPECT_TRUE(index.Needed("s:p"));
+    EXPECT_FALSE(index.Needed("s:q"));
+    EXPECT_TRUE(index.Needed("s:x"));
+    EXPECT_EQ(commit("p", "x"), (Ids{"p", "x"}));
+    EXPECT_EQ(commit("q", "p"), Ids{});  // below q
+}
+
+TEST_F(PrefixSnapshotTest, RacingCommitsLeaveEveryStateRankedByItsNeed) {
+    // Snapshots move between parents and share states with their neighbours.
+    const auto name = [](int i) { return std::string(1, 'a' + i % 20); };
+    for (int i = 0; i < 20; ++i) PutAndCommit(name(i), "");
+    auto& ns =
+        MasterServiceTestPeer(*service_).GetOrCreateNamespace(tenant_);
+    for (int round = 0; round < 100; ++round) {
+        std::vector<std::thread> workers;
+        for (int w = 0; w < 8; ++w) {
+            workers.emplace_back([&, w] {
+                std::minstd_rand random(round * 8 + w + 1);
+                for (int i = 0; i < 4; ++i) {
+                    const int id = random() % 20;
+                    auto snapshot = Make(name(id), name(random() % 20));
+                    if (random() % 4 == 0) snapshot.parent.clear();
+                    snapshot.state_keys.push_back("s:" + name(id + 1));
+                    (void)Commit(snapshot);
+                }
+            });
+        }
+        for (auto& worker : workers) worker.join();
+        for (int i = 0; i < 20; ++i) {
+            const std::string key = "s:" + name(i);
+            const bool first =
+                ns.objects.Write(key)->owner_state().eviction_age_ms != 0;
+            EXPECT_NE(first, ns.snapshots.Needed(key)) << key;
+        }
+    }
 }
 
 TEST_F(PrefixSnapshotTest, CommitsMatchesAndEvictionRunTogether) {

@@ -20,17 +20,20 @@ void PrefixSnapshotIndex::Count(Node& node, bool needed, Changes& changes) {
 }
 
 void PrefixSnapshotIndex::Apply(const Changes& changes) {
-    for (const auto& [snapshot, change] : changes) {
-        for (const std::string& key : snapshot->state_keys) {
-            NeededShard& shard = ShardOf(key);
-            std::lock_guard lock(shard.lock);
-            const auto it = shard.counts.try_emplace(key, 0).first;
-            if ((it->second += change) == 0) shard.counts.erase(key);
+    for (const int32_t now : {1, -1}) {
+        for (const auto& [snapshot, change] : changes) {
+            if (change != now) continue;
+            for (const std::string& key : snapshot->state_keys) {
+                NeededShard& shard = ShardOf(key);
+                std::lock_guard lock(shard.lock);
+                const auto it = shard.counts.try_emplace(key, 0).first;
+                if ((it->second += change) == 0) shard.counts.erase(key);
+            }
         }
     }
 }
 
-std::optional<PrefixSnapshotIndex::Changes> PrefixSnapshotIndex::Commit(
+std::vector<PrefixSnapshotIndex::Ref> PrefixSnapshotIndex::Commit(
     PrefixSnapshot value) {
     const auto snapshot =
         std::make_shared<const PrefixSnapshot>(std::move(value));
@@ -40,17 +43,17 @@ std::optional<PrefixSnapshotIndex::Changes> PrefixSnapshotIndex::Commit(
     Node* parent = nullptr;
     if (!snapshot->parent.empty()) {
         const auto it = nodes_.find(snapshot->parent);
-        if (it == nodes_.end()) return std::nullopt;
+        if (it == nodes_.end()) return {};
         parent = &it->second;
         const Node* const old = Find(snapshot->id);
         for (const Node* node = parent; old && node; node = node->parent) {
-            if (node == old) return std::nullopt;
+            if (node == old) return {};
         }
     }
     const auto [it, added] = nodes_.try_emplace(snapshot->id);
     Node& node = it->second;
     if (added) node.walk = walk_.insert(walk_.end(), &node);
-    if (!added) Count(node, false, changes);
+    Count(node, false, changes);
     Node* const old_parent = std::exchange(node.parent, parent);
     node.snapshot = snapshot;
     if (old_parent) --old_parent->children;
@@ -60,7 +63,11 @@ std::optional<PrefixSnapshotIndex::Changes> PrefixSnapshotIndex::Commit(
     if (parent) Recount(*parent, changes);
     lock.unlock();
     Apply(changes);
-    return changes;
+    std::vector<Ref> affected{snapshot};
+    for (auto& [changed, _] : changes) {
+        if (changed != snapshot) affected.push_back(std::move(changed));
+    }
+    return affected;
 }
 
 std::vector<PrefixSnapshotIndex::Step> PrefixSnapshotIndex::Chain(

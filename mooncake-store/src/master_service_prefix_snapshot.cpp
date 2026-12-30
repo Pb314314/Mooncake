@@ -92,20 +92,19 @@ MasterService::BatchCommitPrefixSnapshot(
         }
         if (!ReadAll(*ns, snapshot.state_keys, deadline)) continue;
         const auto old = chain_of(snapshot.id);
-        if (!read(old) || *old.back().snapshot != snapshot) {
+        if (read(old) && *old.back().snapshot == snapshot) {
+            // Its states may be new objects, which start out unranked.
+            SyncSnapshotRank(*ns, snapshot);
+        } else {
             if (!snapshot.parent.empty() && !read(chain_of(snapshot.parent))) {
                 continue;
             }
             if (!ReadAll(*ns, snapshot.keys, deadline)) continue;
-            const auto changes = ns->snapshots.Commit(snapshot);
-            if (!changes) continue;
-            for (const auto& [changed, _] : *changes) {
-                SyncSnapshotRank(*ns, *changed);
-            }
+            const auto affected = ns->snapshots.Commit(snapshot);
+            if (affected.empty()) continue;
+            for (const auto& ref : affected) SyncSnapshotRank(*ns, *ref);
             TrimSnapshots(*ns);
         }
-        // Its states may be new objects, which start out unranked.
-        SyncSnapshotRank(*ns, snapshot);
         last = snapshot.id;
         results[i] = {};
     }

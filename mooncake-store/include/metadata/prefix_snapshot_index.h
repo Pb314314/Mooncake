@@ -7,8 +7,7 @@
 //
 // The index only knows names. It holds no object, so eviction needs nothing
 // from it: the caller asks the object route what is still readable. Its locks
-// are leaves. The one of the tree is held for a few pointers per operation, not
-// for work per state.
+// are leaves. The one of the tree is never held for work per state.
 
 #include <array>
 #include <cstddef>
@@ -16,7 +15,6 @@
 #include <list>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
@@ -41,13 +39,11 @@ class PrefixSnapshotIndex {
         int32_t candidate;
     };
 
-    // Snapshots that came to need their states (1), or no longer do (-1).
-    using Changes = std::vector<std::pair<Ref, int32_t>>;
-
-    // Adds `snapshot`, or replaces the one with its id. Returns what this
-    // changed in Needed(), or nothing, changing nothing, if the parent is
-    // unknown or below the snapshot.
-    std::optional<Changes> Commit(PrefixSnapshot snapshot);
+    // Adds `snapshot`, or replaces the one with its id. Returns the snapshots
+    // for whose states the caller has to ask Needed() again, this one among
+    // them. Empty, with nothing changed, if the parent is unknown or below the
+    // snapshot.
+    [[nodiscard]] std::vector<Ref> Commit(PrefixSnapshot snapshot);
 
     // The chain, root first, of the deepest known candidate before `limit`
     // that is not in `skip`; empty if there is none. `ids` packs candidates of
@@ -79,9 +75,11 @@ class PrefixSnapshotIndex {
         bool counted = false;  // in needed_
         std::list<Node*>::iterator walk;
     };
-    // Grows in steps, not in one pause, and keeps nodes in place.
+    // Rehashes in steps, not in one pause, and keeps nodes in place.
     template <typename Value>
     using Map = IncrementalNodeMap<std::string, Value, TransparentStringHash>;
+    // Snapshots to add to the counts of their states (1) or to take off (-1).
+    using Changes = std::vector<std::pair<Ref, int32_t>>;
     struct NeededShard {
         std::mutex lock;
         Map<int32_t> counts;
@@ -93,7 +91,8 @@ class PrefixSnapshotIndex {
         Count(node, !(node.snapshot->tip && node.children == 1), changes);
     }
     // Outside lock_. Sums do not depend on the order of racing calls; a count
-    // may pass below zero on the way.
+    // may pass below zero on the way. Adds first, so a state that stays needed
+    // never looks unneeded.
     void Apply(const Changes& changes);
     NeededShard& ShardOf(std::string_view state_key) const {
         return needed_[TransparentStringHash{}(state_key) % needed_.size()];
