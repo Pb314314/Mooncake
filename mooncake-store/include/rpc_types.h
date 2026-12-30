@@ -501,4 +501,22 @@ struct VerifyDiskReplicaResponse {
 };
 YLT_REFL(VerifyDiskReplicaResponse, states);
 
+// A point of a prefix that a request can resume from. `keys` are the KV
+// objects added since `parent` ("" for a root), `state_keys` the state objects
+// a resume loads besides the KV of the whole chain. Snapshots may share
+// state objects, as overlapping windows do. Ids are the caller's; ids
+// matched together have one size.
+struct PrefixSnapshot {
+    std::string id;
+    std::string parent;
+    std::vector<std::string> keys;
+    std::vector<std::string> state_keys;
+    // The latest end of one chain, rather than a point other chains fork from:
+    // its states are evicted first once it has exactly one child.
+    bool tip = false;
+
+    bool operator==(const PrefixSnapshot&) const = default;
+};
+YLT_REFL(PrefixSnapshot, id, parent, keys, state_keys, tip);
+
 }  // namespace mooncake
