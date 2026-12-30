@@ -39,6 +39,8 @@ std::optional<PrefixSnapshotIndex::Committed> PrefixSnapshotIndex::Commit(
         std::make_shared<const PrefixSnapshot>(std::move(value));
     Changes changes;
     changes.reserve(4);
+    Committed result{.changed = {snapshot}, .leaves = {}};
+    result.leaves.reserve(2);
     std::unique_lock lock(lock_);
     Node* parent = nullptr;
     if (!snapshot->parent.empty()) {
@@ -61,7 +63,6 @@ std::optional<PrefixSnapshotIndex::Committed> PrefixSnapshotIndex::Commit(
     Recount(node, changes);
     if (old_parent) Recount(*old_parent, changes);
     if (parent) Recount(*parent, changes);
-    Committed result{.changed = {snapshot}, .leaves = {}};
     // Two steps of an endless walk over all snapshots. A commit adds one, so
     // the dead cannot outgrow the live.
     for (int i = 0; i < 2; ++i) {

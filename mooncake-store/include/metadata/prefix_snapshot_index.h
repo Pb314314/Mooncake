@@ -45,7 +45,7 @@ class PrefixSnapshotIndex {
         // committed one among them.
         std::vector<Ref> changed;
         // Snapshots without children, for the caller to check and erase if
-        // they are dead. Over many commits every such snapshot has its turn.
+        // objects of them are gone. Over many commits each has its turn.
         std::vector<Ref> leaves;
     };
     // Adds `snapshot`, or replaces the one with its id. Null, with nothing
