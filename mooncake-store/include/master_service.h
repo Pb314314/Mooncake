@@ -2204,8 +2204,9 @@ class MasterService {
     // everything else, and the others by their last read.
     void SyncSnapshotRank(metadata::Namespace& ns,
                           const PrefixSnapshot& snapshot);
-    // Drops a few snapshots whose objects are gone.
-    void TrimSnapshots(metadata::Namespace& ns);
+    // Drops `leaf` if objects of it are gone, and then its parent likewise.
+    void EraseIfDead(metadata::Namespace& ns,
+                     metadata::PrefixSnapshotIndex::Ref leaf);
     // A client read of an object: its readable replicas, after the read's
     // effects on it (the read lease, the DFS LRU, hit metrics). What is left
     // for when no key is held goes to `follow_ups`.

@@ -33,7 +33,7 @@ void PrefixSnapshotIndex::Apply(const Changes& changes) {
     }
 }
 
-std::vector<PrefixSnapshotIndex::Ref> PrefixSnapshotIndex::Commit(
+std::optional<PrefixSnapshotIndex::Committed> PrefixSnapshotIndex::Commit(
     PrefixSnapshot value) {
     const auto snapshot =
         std::make_shared<const PrefixSnapshot>(std::move(value));
@@ -43,11 +43,11 @@ std::vector<PrefixSnapshotIndex::Ref> PrefixSnapshotIndex::Commit(
     Node* parent = nullptr;
     if (!snapshot->parent.empty()) {
         const auto it = nodes_.find(snapshot->parent);
-        if (it == nodes_.end()) return {};
+        if (it == nodes_.end()) return std::nullopt;
         parent = &it->second;
         const Node* const old = Find(snapshot->id);
         for (const Node* node = parent; old && node; node = node->parent) {
-            if (node == old) return {};
+            if (node == old) return std::nullopt;
         }
     }
     const auto [it, added] = nodes_.try_emplace(snapshot->id);
@@ -61,13 +61,20 @@ std::vector<PrefixSnapshotIndex::Ref> PrefixSnapshotIndex::Commit(
     Recount(node, changes);
     if (old_parent) Recount(*old_parent, changes);
     if (parent) Recount(*parent, changes);
+    Committed result{.changed = {snapshot}, .leaves = {}};
+    // Two steps of an endless walk over all snapshots. A commit adds one, so
+    // the dead cannot outgrow the live.
+    for (int i = 0; i < 2; ++i) {
+        walk_.splice(walk_.end(), walk_, walk_.begin());
+        const Node* const next = walk_.back();
+        if (next->children == 0) result.leaves.push_back(next->snapshot);
+    }
     lock.unlock();
     Apply(changes);
-    std::vector<Ref> affected{snapshot};
     for (auto& [changed, _] : changes) {
-        if (changed != snapshot) affected.push_back(std::move(changed));
+        if (changed != snapshot) result.changed.push_back(std::move(changed));
     }
-    return affected;
+    return result;
 }
 
 std::vector<PrefixSnapshotIndex::Step> PrefixSnapshotIndex::Chain(
@@ -103,14 +110,6 @@ bool PrefixSnapshotIndex::Needed(std::string_view state_key) const {
     std::lock_guard lock(shard.lock);
     const auto it = shard.counts.find(state_key);
     return it != shard.counts.end() && it->second > 0;
-}
-
-PrefixSnapshotIndex::Ref PrefixSnapshotIndex::NextLeaf() {
-    std::unique_lock lock(lock_);
-    if (walk_.empty()) return nullptr;
-    walk_.splice(walk_.end(), walk_, walk_.begin());
-    const Node* node = walk_.back();
-    return node->children == 0 ? node->snapshot : nullptr;
 }
 
 PrefixSnapshotIndex::Ref PrefixSnapshotIndex::EraseLeaf(const Ref& leaf) {

@@ -15,6 +15,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
@@ -39,11 +40,17 @@ class PrefixSnapshotIndex {
         int32_t candidate;
     };
 
-    // Adds `snapshot`, or replaces the one with its id. Returns the snapshots
-    // for whose states the caller has to ask Needed() again, this one among
-    // them. Empty, with nothing changed, if the parent is unknown or below the
-    // snapshot.
-    [[nodiscard]] std::vector<Ref> Commit(PrefixSnapshot snapshot);
+    struct Committed {
+        // Snapshots for whose states the caller has to ask Needed() again, the
+        // committed one among them.
+        std::vector<Ref> changed;
+        // Snapshots without children, for the caller to check and erase if
+        // they are dead. Over many commits every such snapshot has its turn.
+        std::vector<Ref> leaves;
+    };
+    // Adds `snapshot`, or replaces the one with its id. Null, with nothing
+    // changed, if the parent is unknown or below the snapshot.
+    [[nodiscard]] std::optional<Committed> Commit(PrefixSnapshot snapshot);
 
     // The chain, root first, of the deepest known candidate before `limit`
     // that is not in `skip`; empty if there is none. `ids` packs candidates of
@@ -58,9 +65,6 @@ class PrefixSnapshotIndex {
     // Up to date for a state once the calls that changed its snapshots return.
     [[nodiscard]] bool Needed(std::string_view state_key) const;
 
-    // The next snapshot of a walk over all of them that never ends, or null
-    // if it has children.
-    [[nodiscard]] Ref NextLeaf();
     // Drops `leaf` unless it was replaced or got a child. Returns its parent
     // if it was dropped and had one.
     Ref EraseLeaf(const Ref& leaf);

@@ -291,9 +291,9 @@ TEST_F(PrefixSnapshotTest, ACommitNamesTheParentItLeft) {
     metadata::PrefixSnapshotIndex index;
     const auto commit = [&](const std::string& id, const std::string& parent) {
         std::set<std::string> ids;
-        for (const auto& ref : index.Commit(Make(id, parent))) {
-            ids.insert(ref->id);
-        }
+        const auto committed = index.Commit(Make(id, parent));
+        if (!committed) return ids;
+        for (const auto& ref : committed->changed) ids.insert(ref->id);
         return ids;
     };
     using Ids = std::set<std::string>;

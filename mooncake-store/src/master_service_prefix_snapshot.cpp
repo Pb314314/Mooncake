@@ -43,16 +43,13 @@ void MasterService::SyncSnapshotRank(metadata::Namespace& ns,
     }
 }
 
-void MasterService::TrimSnapshots(metadata::Namespace& ns) {
-    // Two per commit, which adds one: the dead cannot outgrow the live.
-    for (int i = 0; i < 2; ++i) {
-        auto leaf = ns.snapshots.NextLeaf();
-        while (leaf && !(ReadAll(ns, leaf->state_keys, std::nullopt) &&
-                         ReadAll(ns, leaf->keys, std::nullopt))) {
-            const auto dead = std::exchange(leaf, ns.snapshots.EraseLeaf(leaf));
-            SyncSnapshotRank(ns, *dead);
-            if (leaf) SyncSnapshotRank(ns, *leaf);
-        }
+void MasterService::EraseIfDead(metadata::Namespace& ns,
+                                metadata::PrefixSnapshotIndex::Ref leaf) {
+    while (leaf && !(ReadAll(ns, leaf->state_keys, std::nullopt) &&
+                     ReadAll(ns, leaf->keys, std::nullopt))) {
+        const auto dead = std::exchange(leaf, ns.snapshots.EraseLeaf(leaf));
+        SyncSnapshotRank(ns, *dead);
+        if (leaf) SyncSnapshotRank(ns, *leaf);
     }
 }
 
@@ -101,10 +98,12 @@ MasterService::BatchCommitPrefixSnapshot(
                 continue;
             }
             if (!ReadAll(*ns, snapshot.keys, deadline)) continue;
-            const auto affected = ns->snapshots.Commit(snapshot);
-            if (affected.empty()) continue;
-            for (const auto& ref : affected) SyncSnapshotRank(*ns, *ref);
-            TrimSnapshots(*ns);
+            const auto committed = ns->snapshots.Commit(snapshot);
+            if (!committed) continue;
+            for (const auto& ref : committed->changed) {
+                SyncSnapshotRank(*ns, *ref);
+            }
+            for (const auto& leaf : committed->leaves) EraseIfDead(*ns, leaf);
         }
         last = snapshot.id;
         results[i] = {};
