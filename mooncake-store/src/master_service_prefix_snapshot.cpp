@@ -57,7 +57,11 @@ std::vector<tl::expected<void, ErrorCode>>
 MasterService::BatchCommitPrefixSnapshot(
     const std::vector<PrefixSnapshot>& snapshots, const TenantId& tenant_id) {
     std::vector<tl::expected<void, ErrorCode>> results(
-        snapshots.size(), tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND));
+        snapshots.size(),
+        tl::make_unexpected(snapshots_lost_
+                                ? ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS
+                                : ErrorCode::OBJECT_NOT_FOUND));
+    if (snapshots_lost_) return results;
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     metadata::Namespace* ns =
         namespaces_.Lookup(ResolveRequestTenantId(tenant_id));
@@ -118,6 +122,9 @@ tl::expected<int32_t, ErrorCode> MasterService::MatchPrefixSnapshot(
         held > ids.size() / id_size) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
+    if (snapshots_lost_) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const metadata::Namespace* ns =
         namespaces_.Lookup(ResolveRequestTenantId(tenant_id));
@@ -145,14 +152,21 @@ tl::expected<int32_t, ErrorCode> MasterService::MatchPrefixSnapshot(
                 return step.candidate >= 0 &&
                        static_cast<uint32_t>(step.candidate) < held;
             });
-        size_t readable = chain.rend() - held_end;
+        // Leases are for what the hit loads, so they wait until it is found.
+        const size_t first = chain.rend() - held_end;
+        size_t readable = first;
         while (readable < chain.size() &&
-               ReadAll(*ns, chain[readable].snapshot->keys, deadline)) {
+               ReadAll(*ns, chain[readable].snapshot->keys, std::nullopt)) {
             ++readable;
         }
         for (chain.resize(readable); !chain.empty(); chain.pop_back()) {
             if (resumable(chain.back()) &&
-                ReadAll(*ns, chain.back().snapshot->state_keys, deadline)) {
+                ReadAll(*ns, chain.back().snapshot->state_keys, deadline) &&
+                std::all_of(chain.begin() + first, chain.end(),
+                            [&](const auto& step) {
+                                return ReadAll(*ns, step.snapshot->keys,
+                                               deadline);
+                            })) {
                 best = chain.back().candidate + 1;
                 break;
             }

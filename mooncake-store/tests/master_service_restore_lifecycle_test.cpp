@@ -155,6 +155,17 @@ TEST_F(MasterServiceTest, LifecycleSuccessfulRestoreReturnsToInitUntilStart) {
     EXPECT_TRUE(
         service.ExistKey("restored_key", TenantId::Default()).value_or(false));
 
+    // The standby had no prefix snapshots: "none found" would hide the object.
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS,
+              service.MatchPrefixSnapshot("a", 1, 0, true, TenantId::Default())
+                  .error());
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS,
+              service
+                  .BatchCommitPrefixSnapshot(
+                      {{"a", "", {"restored_key"}, {}, true}},
+                      TenantId::Default())[0]
+                  .error());
+
     ASSERT_EQ(ErrorCode::OK, service.Start());
     EXPECT_EQ(LifecycleState::kRunning, service.GetLifecycleState());
     EXPECT_TRUE(service.IsStarted());

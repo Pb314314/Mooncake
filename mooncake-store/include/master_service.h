@@ -353,6 +353,8 @@ class MasterService {
      *         below it; INVALID_PARAMS without an id or without objects. A
      *         parent committed before may be gone, so a caller matches again
      *         rather than relying on past commits.
+     *         UNAVAILABLE_IN_CURRENT_STATUS from a master promoted with the
+     *         objects of a standby, as for a match.
      */
     std::vector<tl::expected<void, ErrorCode>> BatchCommitPrefixSnapshot(
         const std::vector<PrefixSnapshot>& snapshots,
@@ -1435,6 +1437,10 @@ class MasterService {
     // Restore: lets the namespace policy rebuild what it derives from the
     // restored metadata.
     void NotifyPolicyRestored();
+    // Whether objects came from a standby. It has no prefix snapshots, so an
+    // answer about them would hide objects that are here: both calls fail and
+    // callers ask for keys. Set before Start().
+    bool snapshots_lost_{false};
     // A segment came or went: lets the namespace policy re-derive what it
     // carves from the allocatable memory.
     void NotifyPolicyCapacityChanged();
