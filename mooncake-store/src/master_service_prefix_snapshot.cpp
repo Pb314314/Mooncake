@@ -96,22 +96,17 @@ MasterService::BatchCommitPrefixSnapshot(
             if (!snapshot.parent.empty() && !read(chain_of(snapshot.parent))) {
                 continue;
             }
-            if (!ReadAll(*ns, snapshot.keys, deadline) ||
-                !ns->snapshots.Commit(snapshot)) {
-                continue;
-            }
-            // Its old states and the parent it may have left.
-            for (size_t k = old.size(); k > 0 && k + 2 > old.size(); --k) {
-                SyncSnapshotRank(*ns, *old[k - 1].snapshot);
+            if (!ReadAll(*ns, snapshot.keys, deadline)) continue;
+            const auto changes = ns->snapshots.Commit(snapshot);
+            if (!changes) continue;
+            for (const auto& [changed, _] : *changes) {
+                SyncSnapshotRank(*ns, *changed);
             }
             TrimSnapshots(*ns);
         }
-        const auto chain = chain_of(snapshot.id);
-        if (chain.empty()) continue;  // trimmed meanwhile
+        // Its states may be new objects, which start out unranked.
+        SyncSnapshotRank(*ns, snapshot);
         last = snapshot.id;
-        for (size_t k = chain.size(); k > 0 && k + 2 > chain.size(); --k) {
-            SyncSnapshotRank(*ns, *chain[k - 1].snapshot);
-        }
         results[i] = {};
     }
     return results;

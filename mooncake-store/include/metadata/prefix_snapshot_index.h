@@ -6,20 +6,25 @@
 // readable.
 //
 // The index only knows names. It holds no object, so eviction needs nothing
-// from it: the caller asks the object route what is still readable. Its lock
-// is a leaf, held for tree and hash map work only.
+// from it: the caller asks the object route what is still readable. Its locks
+// are leaves. The one of the tree is held for a few pointers per operation, not
+// for work per state.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <list>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
+#include "common/incremental_node_map.h"
 #include "common/transparent_string_hash.h"
 #include "rpc_types.h"
 
@@ -36,9 +41,13 @@ class PrefixSnapshotIndex {
         int32_t candidate;
     };
 
-    // Adds `snapshot`, or replaces the one with its id. False, changing
-    // nothing, if the parent is unknown or below the snapshot.
-    bool Commit(PrefixSnapshot snapshot);
+    // Snapshots that came to need their states (1), or no longer do (-1).
+    using Changes = std::vector<std::pair<Ref, int32_t>>;
+
+    // Adds `snapshot`, or replaces the one with its id. Returns what this
+    // changed in Needed(), or nothing, changing nothing, if the parent is
+    // unknown or below the snapshot.
+    std::optional<Changes> Commit(PrefixSnapshot snapshot);
 
     // The chain, root first, of the deepest known candidate before `limit`
     // that is not in `skip`; empty if there is none. `ids` packs candidates of
@@ -50,6 +59,7 @@ class PrefixSnapshotIndex {
     // Whether this state belongs to a snapshot that is not superseded. A tip is
     // superseded while it has exactly one child: the chain has moved on. With a
     // second child it is a fork point, which requests come back to.
+    // Up to date for a state once the calls that changed its snapshots return.
     [[nodiscard]] bool Needed(std::string_view state_key) const;
 
     // The next snapshot of a walk over all of them that never ends, or null
@@ -69,23 +79,31 @@ class PrefixSnapshotIndex {
         bool counted = false;  // in needed_
         std::list<Node*>::iterator walk;
     };
+    // Grows in steps, not in one pause, and keeps nodes in place.
+    template <typename Value>
+    using Map = IncrementalNodeMap<std::string, Value, TransparentStringHash>;
+    struct NeededShard {
+        std::mutex lock;
+        Map<int32_t> counts;
+    };
 
     const Node* Find(std::string_view id) const;
-    void Count(Node& node, bool needed);
-    void Recount(Node& node) {
-        Count(node, !(node.snapshot->tip && node.children == 1));
+    static void Count(Node& node, bool needed, Changes& changes);
+    static void Recount(Node& node, Changes& changes) {
+        Count(node, !(node.snapshot->tip && node.children == 1), changes);
+    }
+    // Outside lock_. Sums do not depend on the order of racing calls; a count
+    // may pass below zero on the way.
+    void Apply(const Changes& changes);
+    NeededShard& ShardOf(std::string_view state_key) const {
+        return needed_[TransparentStringHash{}(state_key) % needed_.size()];
     }
 
     mutable std::shared_mutex lock_;
-    // References to nodes stay valid as others come and go.
-    std::unordered_map<std::string, Node, TransparentStringHash,
-                       std::equal_to<>>
-        nodes_;
+    Map<Node> nodes_;
     std::list<Node*> walk_;
     // How many snapshots that are not superseded have each state.
-    std::unordered_map<std::string, uint32_t, TransparentStringHash,
-                       std::equal_to<>>
-        needed_;
+    mutable std::array<NeededShard, 64> needed_;
 };
 
 }  // namespace metadata
