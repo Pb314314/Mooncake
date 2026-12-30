@@ -504,7 +504,8 @@ YLT_REFL(VerifyDiskReplicaResponse, states);
 // A point of a prefix that a request can resume from. `keys` are the KV
 // objects added since `parent` ("" for a root), `state_keys` the state objects
 // a resume loads besides the KV of the whole chain. Snapshots may share
-// state objects, as overlapping windows do. Ids are the caller's; ids
+// state objects, as overlapping windows do, but one's state object must not be
+// another's KV: it would be evicted as a state. Ids are the caller's; ids
 // matched together have one size.
 struct PrefixSnapshot {
     std::string id;

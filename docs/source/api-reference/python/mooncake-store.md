@@ -1904,8 +1904,9 @@ def batch_commit_prefix_snapshot(
   - `parent` (str): Id of the snapshot before it, `""` for a root.
   - `keys`: KV objects added since the parent.
   - `state_keys`: Objects that only a resume at this point loads. Snapshots may
-    share them. They should not be put with `prefix_positions` or in
-    a group, which rank objects for eviction in their own way.
+    share them, but must not list them as `keys`: they are evicted as states.
+    They should not be put with `prefix_positions` or in a group, which rank
+    objects for eviction in their own way.
   - `tip` (bool): Whether this is the latest end of one chain. Once it has
     exactly one child, states nothing else needs are evicted first.
 
