@@ -95,6 +95,7 @@ MasterService::BatchCommitPrefixSnapshot(
         if (read(old) && *old.back().snapshot == snapshot) {
             // Its states may be new objects, which start out unranked.
             SyncSnapshotRank(*ns, snapshot);
+            if (chain_of(snapshot.id).empty()) continue;  // trimmed meanwhile
         } else {
             if (!snapshot.parent.empty() && !read(chain_of(snapshot.parent))) {
                 continue;
