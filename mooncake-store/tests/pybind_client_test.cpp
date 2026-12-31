@@ -1851,6 +1851,8 @@ TEST_F(RealClientTest, PrefixSnapshotsThroughTheMaster) {
               toInt(ErrorCode::INVALID_PARAMS));
     ASSERT_EQ(py_client_->remove("state2"), 0);
     EXPECT_EQ(py_client_->matchPrefixSnapshot("abc", 1, false), 1);
+    EXPECT_EQ(py_client_->matchPrefixSnapshot("a", 1, true), 1);
+    EXPECT_EQ(py_client_->remove("state1"), toInt(ErrorCode::OBJECT_HAS_LEASE));
 }
 
 TEST_F(RealClientTest, AllocateAndMountSegmentAlignsAndUnmounts) {
