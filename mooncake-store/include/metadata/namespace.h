@@ -30,6 +30,8 @@
 #include "metadata/namespace_policy.h"
 #include "metadata/object_route.h"
 #include "metadata/object_view.h"
+#include "metadata/prefix_snapshot_index.h"
+#include "metadata/snapshot_eviction_policy.h"
 #include "tenant_id.h"
 #include "types.h"
 
@@ -59,6 +61,11 @@ class Namespace final : private route::RouteObserver {
     Namespace& operator=(const Namespace&) = delete;
 
     route::ObjectRoute objects;
+
+    // The prefix snapshots committed over those objects. Every change that
+    // `snapshots` returns has to reach `snapshot_policy`.
+    PrefixSnapshotIndex snapshots;
+    SnapshotEvictionPolicy snapshot_policy;
 
     const TenantId& id() const { return id_; }
 
@@ -128,6 +135,15 @@ class Namespace final : private route::RouteObserver {
         }
     }
 
+    // Has the held object evicted first, or in its own order again, until set
+    // anew or the object is torn down. Leases, soft pins and groups count as
+    // before. LeaseEvictionIndex reads the flag as the largest prefix age;
+    // another eviction index has to heed it by itself.
+    static void SetEvictFirst(const route::WriteGuard& guard, bool first) {
+        assert(guard.has_object());
+        guard.owner_state().evict_first = first;
+    }
+
     // True when the namespace holds no object and no group membership.
     [[nodiscard]] bool Empty() const { return objects.Empty(); }
 
@@ -169,6 +185,7 @@ class Namespace final : private route::RouteObserver {
             observer_->OnBeforeTearDown(id_, guard);
         }
         guard.owner_state().eviction_age_ms = 0;
+        guard.owner_state().evict_first = false;
     }
 
     void OnWriteRelease(const route::WriteGuard& guard) override {
@@ -187,7 +204,8 @@ class Namespace final : private route::RouteObserver {
     }
 
     static bool IsInitial(const route::SlotOwnerState& owner) {
-        return !owner.in_flight_listed && owner.eviction_age_ms == 0 &&
+        return !owner.in_flight_listed && !owner.evict_first &&
+               owner.eviction_age_ms == 0 &&
                owner.eviction == route::SlotEvictionState{} &&
                owner.policy_words == decltype(owner.policy_words){};
     }
