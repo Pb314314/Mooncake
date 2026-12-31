@@ -1932,10 +1932,7 @@ def commit_prefix_snapshot(
 | `-1010` (`UNAVAILABLE_IN_CURRENT_STATUS`) | The master took over the objects of a failed one, but not its snapshots. There are none until a master starts without objects | Go on without snapshots |
 | other negative | The request failed; the snapshot may or may not be committed | Commit again later |
 
-A commit leases the KV of the whole chain and the states of the snapshot. Keep
-`default_kv_lease_ttl` well below the time in which the store replaces its
-content, for example a fifth: leased objects cannot be evicted, so with a long
-lease hits drop, and in the end puts fail.
+A commit takes no lease.
 
 A failed commit loses nothing but this resume point. The store may drop objects
 and snapshots at any time, and a restarted master knows no snapshots, so do not

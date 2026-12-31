@@ -18,8 +18,6 @@ std::optional<PrefixSnapshotIndex::Committed> PrefixSnapshotIndex::Commit(
     const auto snapshot =
         std::make_shared<const PrefixSnapshot>(std::move(value));
     Committed result;
-    result.changes.reserve(4);
-    result.leaves.reserve(2);
     std::unique_lock lock(lock_);
     Node* parent = nullptr;
     if (!snapshot->parent.empty()) {
@@ -80,7 +78,6 @@ std::vector<PrefixSnapshotIndex::Ref> PrefixSnapshotIndex::Chain(
     for (const Node* node = Find(id); node; node = node->parent) {
         chain.push_back(node->snapshot);
     }
-    lock.unlock();
     std::reverse(chain.begin(), chain.end());
     return chain;
 }
@@ -88,7 +85,6 @@ std::vector<PrefixSnapshotIndex::Ref> PrefixSnapshotIndex::Chain(
 std::vector<PrefixSnapshotIndex::Change> PrefixSnapshotIndex::EraseLeaf(
     const Ref& leaf) {
     std::vector<Change> changes;
-    changes.reserve(2);
     std::unique_lock lock(lock_);
     const auto it = nodes_.find(leaf->id);
     if (it == nodes_.end() || it->second.snapshot != leaf ||

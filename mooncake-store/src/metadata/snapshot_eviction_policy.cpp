@@ -18,15 +18,15 @@ std::vector<PrefixSnapshotIndex::Ref> SnapshotEvictionPolicy::Apply(
     // Sums do not depend on the order of racing calls; a count may pass below
     // zero on the way. Adds first, so one call never makes a state that stays
     // needed look unneeded; between racing calls it may for a moment.
-    for (const int32_t now : {1, -1}) {
+    for (const int32_t sign : {1, -1}) {
         for (const auto& [snapshot, before, after] : changes) {
             const int32_t change =
                 Needed(*snapshot, after) - Needed(*snapshot, before);
             // A new snapshot may bring states nobody has ranked yet.
-            if (change == now || (now == 1 && change == 0 && !before)) {
+            if (change == sign || (sign == 1 && change == 0 && !before)) {
                 affected.push_back(snapshot);
             }
-            if (change != now) continue;
+            if (change != sign) continue;
             for (const std::string& key : snapshot->state_keys) {
                 Shard& shard = ShardOf(key);
                 std::lock_guard lock(shard.lock);

@@ -66,19 +66,18 @@ tl::expected<void, ErrorCode> MasterService::CommitPrefixSnapshot(
         namespaces_.Lookup(ResolveRequestTenantId(tenant_id));
     if (ns == nullptr) return not_found;
 
-    // A commit is a read of the whole chain, with the lease of one: a snapshot
-    // ranked below its ancestors would be evicted first and strand their KV.
-    const auto deadline = MakeReadLeaseDeadline(/*grant_lease=*/true);
-    if (!ReadAll(*ns, snapshot.state_keys, deadline)) return not_found;
+    // No lease: a store that is replaced within a few leases would have nothing
+    // left to evict.
+    if (!ReadAll(*ns, snapshot.state_keys, std::nullopt)) return not_found;
     if (!snapshot.parent.empty()) {
         const auto chain = ns->snapshots.Chain(snapshot.parent);
         if (chain.empty() || !std::ranges::all_of(chain, [&](const auto& step) {
-                return ReadAll(*ns, step->keys, deadline);
+                return ReadAll(*ns, step->keys, std::nullopt);
             })) {
             return not_found;
         }
     }
-    if (!ReadAll(*ns, snapshot.keys, deadline)) return not_found;
+    if (!ReadAll(*ns, snapshot.keys, std::nullopt)) return not_found;
     const auto committed = ns->snapshots.Commit(snapshot);
     if (!committed) return not_found;
     ApplySnapshotChanges(*ns, committed->changes);

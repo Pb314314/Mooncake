@@ -136,6 +136,16 @@ TEST_F(PrefixSnapshotTest, MatchLeasesOnlyWhatItFound) {
     EXPECT_EQ(lease("s:b"), state_b);
 }
 
+TEST_F(PrefixSnapshotTest, ACommitTakesNoLease) {
+    service_ = std::make_unique<MasterService>(
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(60000).build());
+    client_ = PrepareSimpleSegment(*service_).client_id;
+    PutAndCommit("a", "");
+    PutAndCommit("b", "a");
+    Evict(1.0);
+    EXPECT_EQ(Match("ab"), 0);
+}
+
 TEST_F(PrefixSnapshotTest, CommitIsAllOrNothing) {
     Put({"k:a"});
     EXPECT_EQ(Commit(Make("a", "")), ErrorCode::OBJECT_NOT_FOUND);
@@ -243,9 +253,12 @@ TEST_F(PrefixSnapshotTest, SupersededStatesKeepTheirLease) {
         MasterServiceConfig::builder().set_default_kv_lease_ttl(2000).build());
     client_ = PrepareSimpleSegment(*service_).client_id;
     PutAndCommit("x", "");
+    ASSERT_EQ(Match("x"), 1);
     NextRank();
     PutAndCommit("a", "");
+    ASSERT_EQ(Match("a"), 1);
     PutAndCommit("b", "a");
+    ASSERT_EQ(Match("ab"), 2);
     Evict(1.0);
     EXPECT_TRUE(Exists("s:a"));
     std::this_thread::sleep_for(std::chrono::milliseconds(2200));
@@ -349,38 +362,6 @@ TEST_F(PrefixSnapshotTest, AParentLeftByItsOnlyChildIsNotSuperseded) {
     ASSERT_EQ(Match("pa"), 2);
     Evict(1.0 / 8);
     EXPECT_TRUE(Exists("s:a"));
-}
-
-TEST_F(PrefixSnapshotTest, ACommitKeepsTheChainAsRecentAsItsEnd) {
-    PutAndCommit("a", "", /*tip=*/false);
-    NextRank();
-    PutAndCommit("x", "");
-    NextRank();
-    PutAndCommit("b", "a");
-    // Oldest first: the state of a, which no request came back to, then x.
-    Evict(3.0 / 6);
-    EXPECT_EQ(Match("x", false), 0);
-    EXPECT_EQ(Match("ab", false), 2);
-}
-
-// A match leases the chain past the commit that follows it. A snapshot ranked
-// by the time of its commit would go before the KV that only it uses.
-TEST_F(PrefixSnapshotTest, ACommitRanksASnapshotNoLowerThanItsChain) {
-    service_ = std::make_unique<MasterService>(
-        MasterServiceConfig::builder().set_default_kv_lease_ttl(60000).build());
-    client_ = PrepareSimpleSegment(*service_).client_id;
-    PutAndCommit("a", "");
-    ASSERT_EQ(Match("a"), 1);
-    PutAndCommit("b", "a");
-    const auto rank = [&](const std::string& key) {
-        const auto object = MasterServiceTestPeer::ReadObject(
-            *service_,
-            MasterServiceTestPeer(*service_).MakeObjectIdentityForRequest(
-                key, tenant_));
-        return object->metadata().EvictionDeadline();
-    };
-    EXPECT_GE(rank("k:b"), rank("k:a"));
-    EXPECT_GE(rank("s:b"), rank("k:a"));
 }
 
 TEST_F(PrefixSnapshotTest, DeadChainsDoNotAccumulate) {
