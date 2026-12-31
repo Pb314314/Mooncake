@@ -1970,7 +1970,8 @@ def match_prefix_snapshot(
 **Parameters:**
 - `ids` (str): Candidate ids of one prefix, `id_size` bytes each, concatenated
   from shallow to deep. Ids that were never committed are fine. Encode binary
-  digests as text, for example in hex.
+  digests as text, for example in hex. Leave out candidates whose KV you already
+  have; the KV before the one found must still be in the store.
 - `id_size` (int): Size of one id in bytes.
 - `lease` (bool): Protect the required KV and the states of the snapshot found
   from eviction for the master's `default_kv_lease_ttl`. If objects of deeper

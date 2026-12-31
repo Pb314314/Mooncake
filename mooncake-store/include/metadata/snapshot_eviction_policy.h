@@ -26,7 +26,7 @@ namespace metadata {
 
 class SnapshotEvictionPolicy {
    public:
-    // Takes in changes of the tree. It has to be told each one once, in any
+    // Takes in changes of the tree. It has to be told every one, once, in any
     // order. Returns the snapshots for whose states EvictFirst() may have a new
     // answer.
     [[nodiscard]] std::vector<PrefixSnapshotRef> Apply(

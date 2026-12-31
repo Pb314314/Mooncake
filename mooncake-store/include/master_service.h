@@ -2204,7 +2204,8 @@ class MasterService {
                  std::optional<std::chrono::system_clock::time_point>
                      lease_deadline = std::nullopt) const;
     // Tells the eviction policy what changed in the tree, and ranks the states
-    // it answers with. Every change of the tree comes through here.
+    // of the snapshots it answers with and of those new to the tree. Every
+    // change of the tree comes through here.
     void ApplySnapshotChanges(
         metadata::Namespace& ns,
         const std::vector<metadata::PrefixSnapshotChange>& changes);
