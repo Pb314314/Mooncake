@@ -190,7 +190,7 @@ TEST_F(PrefixSnapshotTest, MatchFallsBackToASnapshotOfAnotherChain) {
     EXPECT_EQ(Match("abc"), 2);
 }
 
-TEST_F(PrefixSnapshotTest, MatchLeasesOnlyWhatItFound) {
+TEST_F(PrefixSnapshotTest, MatchLeasesNoStateOfAnotherSnapshot) {
     PutAndCommit("a", "");
     PutAndCommit("b", "a");
     PutAndCommit("d", "a");

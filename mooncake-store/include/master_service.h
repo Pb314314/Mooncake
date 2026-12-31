@@ -350,10 +350,10 @@ class MasterService {
      *        Committing an id again keeps its parent and `keys`, and takes
      *        the new states and tip.
      * @return OBJECT_NOT_FOUND if one of its objects, its parent or KV of the
-     *         parent's chain is not readable;
-     *         INVALID_PARAMS without an id or without objects. A parent
-     *         committed before may be gone, so a caller matches again rather
-     *         than relying on past commits.
+     *         parent's chain is not readable. A parent committed before may
+     *         be gone, so a caller matches again rather than relying on past
+     *         commits.
+     *         INVALID_PARAMS without an id or without objects.
      *         UNAVAILABLE_IN_CURRENT_STATUS from a master promoted with the
      *         objects of a standby, as for a match.
      */
@@ -364,9 +364,11 @@ class MasterService {
      * @brief The deepest snapshot a request can resume from.
      * @param ids Candidate ids of `id_size` bytes, packed shallow to deep.
      * @param lease Lease the objects a resume loads: the chain's KV and the
-     *        states of the snapshot found.
+     *        states of the snapshot found. If a deeper chain lacks KV, its KV
+     *        up to the gap is leased too, also when nothing is found.
      * @return How many of the first candidates end with that snapshot; 0 if
-     *         there is none.
+     *         there is none. INVALID_PARAMS if `ids` is not made of ids of
+     *         `id_size` bytes, UNAVAILABLE_IN_CURRENT_STATUS as for a commit.
      */
     tl::expected<int32_t, ErrorCode> MatchPrefixSnapshot(
         std::string_view ids, size_t id_size, bool lease,

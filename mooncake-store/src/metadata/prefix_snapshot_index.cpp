@@ -44,7 +44,7 @@ std::optional<PrefixSnapshotIndex::Update> PrefixSnapshotIndex::Commit(
         }
     }
     // Two steps of an endless walk over all snapshots. A commit adds one, so
-    // the dead cannot outgrow the live.
+    // the walk keeps up.
     for (int i = 0; i < 2; ++i) {
         walk_.splice(walk_.end(), walk_, walk_.begin());
         const Node* const next = walk_.back();

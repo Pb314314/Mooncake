@@ -1972,7 +1972,8 @@ def match_prefix_snapshot(
   from shallow to deep. Ids that were never committed are fine. Encode binary
   digests as text, for example in hex. Leave out candidates whose KV you already
   have; the KV before the one found must still be in the store.
-- `id_size` (int): Size of one id in bytes.
+- `id_size` (int): Size of one id in bytes, the same as when it was committed.
+  An id of another size is not found, which is no error.
 - `lease` (bool): Protect the required KV and the states of the snapshot found
   from eviction for the master's `default_kv_lease_ttl`. If objects of deeper
   candidates are missing, some of the KV before them is leased too. Pass `False`
