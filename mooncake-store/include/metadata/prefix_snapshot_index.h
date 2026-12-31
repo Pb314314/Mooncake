@@ -32,6 +32,7 @@ class PrefixSnapshotIndex {
    public:
     using Ref = std::shared_ptr<const PrefixSnapshot>;
     // How many children a snapshot had and has. Null: it is not in the tree.
+    // Equal: it was committed again, perhaps with states stored anew.
     // The policy counts these, so each has to reach it once.
     struct Change {
         Ref snapshot;
@@ -44,8 +45,8 @@ class PrefixSnapshotIndex {
         // objects of them are gone. Over many commits each has its turn.
         std::vector<Ref> leaves;
     };
-    // Adds `snapshot`, or replaces the one with its id. Null, with nothing
-    // changed, if the parent is unknown or below the snapshot.
+    // Adds `snapshot` below its parent, for good: a known id keeps its place
+    // and is only reported again. Null if the parent is unknown.
     [[nodiscard]] std::optional<Committed> Commit(PrefixSnapshot snapshot);
 
     // The known ones of the candidates from `first` on, deepest first, each
@@ -57,7 +58,7 @@ class PrefixSnapshotIndex {
     // The snapshots from the root to `id`; empty if it is unknown.
     [[nodiscard]] std::vector<Ref> Chain(std::string_view id) const;
 
-    // Drops `leaf` unless it was replaced or got a child. Returns what changed:
+    // Drops `leaf` unless it is gone or got a child. Returns what changed:
     // first the leaf, then its parent if it had one.
     [[nodiscard]] std::vector<Change> EraseLeaf(const Ref& leaf);
 

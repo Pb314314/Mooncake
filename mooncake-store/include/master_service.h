@@ -347,9 +347,10 @@ class MasterService {
 
     /**
      * @brief Commit a prefix snapshot after its parent, all or nothing.
-     *        Committing an id again replaces it.
+     *        An id stands for the same objects and parent for good, so
+     *        committing it again changes nothing in the tree.
      * @return OBJECT_NOT_FOUND if one of its objects, its parent or KV of the
-     *         parent's chain is not readable, or if the parent is below it;
+     *         parent's chain is not readable;
      *         INVALID_PARAMS without an id or without objects. A parent
      *         committed before may be gone, so a caller matches again rather
      *         than relying on past commits.

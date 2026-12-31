@@ -19,32 +19,21 @@ std::optional<PrefixSnapshotIndex::Committed> PrefixSnapshotIndex::Commit(
         std::make_shared<const PrefixSnapshot>(std::move(value));
     Committed result;
     std::unique_lock lock(lock_);
-    Node* parent = nullptr;
-    if (!snapshot->parent.empty()) {
-        const auto it = nodes_.find(snapshot->parent);
-        if (it == nodes_.end()) return std::nullopt;
-        parent = &it->second;
-        const Node* const old = Find(snapshot->id);
-        for (const Node* node = parent; old && node; node = node->parent) {
-            if (node == old) return std::nullopt;
-        }
-    }
-    const auto [it, added] = nodes_.try_emplace(snapshot->id);
-    Node& node = it->second;
     auto& changes = result.changes;
-    if (added) {
-        node.walk = walk_.insert(walk_.end(), &node);
+    if (const Node* const known = Find(snapshot->id)) {
+        changes.push_back({known->snapshot, known->children, known->children});
     } else {
-        changes.push_back({node.snapshot, node.children, std::nullopt});
-    }
-    changes.push_back({snapshot, std::nullopt, node.children});
-    node.snapshot = snapshot;
-    Node* const old_parent = std::exchange(node.parent, parent);
-    if (old_parent != parent) {
-        if (old_parent) {
-            changes.push_back(
-                SetChildren(*old_parent, old_parent->children - 1));
+        Node* parent = nullptr;
+        if (!snapshot->parent.empty()) {
+            const auto it = nodes_.find(snapshot->parent);
+            if (it == nodes_.end()) return std::nullopt;
+            parent = &it->second;
         }
+        Node& node = nodes_.try_emplace(snapshot->id).first->second;
+        node.snapshot = snapshot;
+        node.parent = parent;
+        node.walk = walk_.insert(walk_.end(), &node);
+        changes.push_back({snapshot, std::nullopt, 0});
         if (parent) {
             changes.push_back(SetChildren(*parent, parent->children + 1));
         }

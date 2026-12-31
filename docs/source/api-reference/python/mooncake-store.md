@@ -1903,9 +1903,10 @@ def commit_prefix_snapshot(
 **Parameters:**
 - `id` (str): Name of the snapshot, chosen by the caller. Two snapshots whose
   objects cannot be used for each other, for example of two models or layouts,
-  need different ids. Committing an id again replaces the snapshot and keeps
-  its children; if that fails, the old one stays. The new `keys` and chain have
-  to cover the same KV, which is not checked.
+  need different ids. The first commit of an id fixes its parent, objects
+  and `tip`. Commit it again after its objects were stored anew: that ranks its
+  states for eviction. It may then name another parent, with all `keys` since
+  that one.
 - `parent` (str): Id of the snapshot before it on the same prefix, `""` for a
   root. Commit it first.
 - `keys`: What a resume here and at every later snapshot of the chain loads:
@@ -1935,6 +1936,8 @@ def commit_prefix_snapshot(
 A commit protects nothing from eviction: its objects can be evicted right after
 it, or while it runs, so `0` does not promise a later match. To protect what a
 request is about to load, match with `lease=True`.
+A `default_kv_lease_ttl` that is long for the time in which the store replaces its
+content leaves less to evict, and fewer matches are found.
 
 A failed commit loses nothing but this resume point. The store may drop objects
 and snapshots at any time, and a restarted master knows no snapshots, so do not

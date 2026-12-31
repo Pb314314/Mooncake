@@ -106,7 +106,8 @@ tl::expected<int32_t, ErrorCode> MasterService::MatchPrefixSnapshot(
     for (size_t i = 0; i < held; ++i) {
         held_ids.insert(ids.substr(i * id_size, id_size));
     }
-    // Snapshots whose chain lacks KV that the caller does not hold.
+    // Snapshots whose chain lacks KV that the caller does not hold. Reading
+    // those chains again would take time quadratic in the prompt.
     std::unordered_set<metadata::PrefixSnapshotIndex::Ref> broken;
     // The candidates need not be one chain: a parent is the deepest snapshot
     // usable at the time. After a long prompt has committed c on a, a request

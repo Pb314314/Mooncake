@@ -9,10 +9,8 @@
 // has moved on. With a second child it is a fork point, which requests come
 // back to. A state goes first once all snapshots that have it are superseded.
 //
-// The locks are leaves; EvictFirst() is asked under the lock of the state's
-// key.
+// Its lock is a leaf; EvictFirst() is asked under the lock of the state's key.
 
-#include <array>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -37,16 +35,9 @@ class SnapshotEvictionPolicy {
     [[nodiscard]] bool EvictFirst(std::string_view state_key) const;
 
    private:
-    struct Shard {
-        std::mutex lock;
-        IncrementalNodeMap<std::string, int32_t, TransparentStringHash> counts;
-    };
-    Shard& ShardOf(std::string_view state_key) const {
-        return shards_[TransparentStringHash{}(state_key) % shards_.size()];
-    }
-
+    mutable std::mutex lock_;
     // How many snapshots that are not superseded have each state.
-    mutable std::array<Shard, 64> shards_;
+    IncrementalNodeMap<std::string, int32_t, TransparentStringHash> counts_;
 };
 
 }  // namespace metadata
