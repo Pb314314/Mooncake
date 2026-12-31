@@ -347,8 +347,8 @@ class MasterService {
 
     /**
      * @brief Commit a prefix snapshot after its parent, all or nothing.
-     *        An id stands for the same objects and parent for good, so
-     *        committing it again changes nothing in the tree.
+     *        Committing an id again keeps its parent and `keys`, and takes
+     *        the new states and tip.
      * @return OBJECT_NOT_FOUND if one of its objects, its parent or KV of the
      *         parent's chain is not readable;
      *         INVALID_PARAMS without an id or without objects. A parent
@@ -2207,13 +2207,14 @@ class MasterService {
                  std::optional<std::chrono::system_clock::time_point>
                      lease_deadline = std::nullopt) const;
     // Tells the eviction policy what changed in the tree, and ranks the states
-    // it answers with.
+    // it answers with. Every change of the tree comes through here.
     void ApplySnapshotChanges(
         metadata::Namespace& ns,
-        const std::vector<metadata::PrefixSnapshotIndex::Change>& changes);
-    // Drops `leaf` if objects of it are gone, and then its parent likewise.
-    void EraseIfDead(metadata::Namespace& ns,
-                     metadata::PrefixSnapshotIndex::Ref leaf);
+        const std::vector<metadata::PrefixSnapshotChange>& changes);
+    // Drops those of `leaves` that lost objects, and then their parents
+    // likewise.
+    void EraseDeadSnapshots(metadata::Namespace& ns,
+                            std::vector<metadata::PrefixSnapshotRef> leaves);
     // A client read of an object: its readable replicas, after the read's
     // effects on it (the read lease, the DFS LRU, hit metrics). What is left
     // for when no key is held goes to `follow_ups`.

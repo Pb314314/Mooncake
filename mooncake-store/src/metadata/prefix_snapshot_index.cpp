@@ -13,27 +13,32 @@ const PrefixSnapshotIndex::Node* PrefixSnapshotIndex::Find(
     return it == nodes_.end() ? nullptr : &it->second;
 }
 
-std::optional<PrefixSnapshotIndex::Committed> PrefixSnapshotIndex::Commit(
+std::optional<PrefixSnapshotIndex::Update> PrefixSnapshotIndex::Commit(
     PrefixSnapshot value) {
-    const auto snapshot =
-        std::make_shared<const PrefixSnapshot>(std::move(value));
-    Committed result;
-    std::unique_lock lock(lock_);
+    Update result;
     auto& changes = result.changes;
-    if (const Node* const known = Find(snapshot->id)) {
-        changes.push_back({known->snapshot, known->children, known->children});
+    std::unique_lock lock(lock_);
+    if (const auto it = nodes_.find(value.id); it != nodes_.end()) {
+        Node& node = it->second;
+        value.parent = node.snapshot->parent;
+        value.keys = node.snapshot->keys;
+        changes.push_back({node.snapshot, node.children, std::nullopt});
+        node.snapshot =
+            std::make_shared<const PrefixSnapshot>(std::move(value));
+        changes.push_back({node.snapshot, std::nullopt, node.children});
     } else {
         Node* parent = nullptr;
-        if (!snapshot->parent.empty()) {
-            const auto it = nodes_.find(snapshot->parent);
-            if (it == nodes_.end()) return std::nullopt;
-            parent = &it->second;
+        if (!value.parent.empty()) {
+            const auto found = nodes_.find(value.parent);
+            if (found == nodes_.end()) return std::nullopt;
+            parent = &found->second;
         }
-        Node& node = nodes_.try_emplace(snapshot->id).first->second;
-        node.snapshot = snapshot;
+        Node& node = nodes_.try_emplace(value.id).first->second;
+        node.snapshot =
+            std::make_shared<const PrefixSnapshot>(std::move(value));
         node.parent = parent;
         node.walk = walk_.insert(walk_.end(), &node);
-        changes.push_back({snapshot, std::nullopt, 0});
+        changes.push_back({node.snapshot, std::nullopt, 0});
         if (parent) {
             changes.push_back(SetChildren(*parent, parent->children + 1));
         }
@@ -48,10 +53,9 @@ std::optional<PrefixSnapshotIndex::Committed> PrefixSnapshotIndex::Commit(
     return result;
 }
 
-std::vector<std::pair<PrefixSnapshotIndex::Ref, size_t>>
-PrefixSnapshotIndex::Known(std::string_view ids, size_t id_size,
-                           size_t first) const {
-    std::vector<std::pair<Ref, size_t>> known;
+std::vector<std::pair<PrefixSnapshotRef, size_t>> PrefixSnapshotIndex::Known(
+    std::string_view ids, size_t id_size, size_t first) const {
+    std::vector<std::pair<PrefixSnapshotRef, size_t>> known;
     std::shared_lock lock(lock_);
     for (size_t i = ids.size() / id_size; i-- > first;) {
         const Node* const node = Find(ids.substr(i * id_size, id_size));
@@ -60,9 +64,9 @@ PrefixSnapshotIndex::Known(std::string_view ids, size_t id_size,
     return known;
 }
 
-std::vector<PrefixSnapshotIndex::Ref> PrefixSnapshotIndex::Chain(
+std::vector<PrefixSnapshotRef> PrefixSnapshotIndex::Chain(
     std::string_view id) const {
-    std::vector<Ref> chain;
+    std::vector<PrefixSnapshotRef> chain;
     std::shared_lock lock(lock_);
     for (const Node* node = Find(id); node; node = node->parent) {
         chain.push_back(node->snapshot);
@@ -71,21 +75,24 @@ std::vector<PrefixSnapshotIndex::Ref> PrefixSnapshotIndex::Chain(
     return chain;
 }
 
-std::vector<PrefixSnapshotIndex::Change> PrefixSnapshotIndex::EraseLeaf(
-    const Ref& leaf) {
-    std::vector<Change> changes;
+PrefixSnapshotIndex::Update PrefixSnapshotIndex::EraseLeaf(
+    const PrefixSnapshotRef& leaf) {
+    Update result;
     std::unique_lock lock(lock_);
     const auto it = nodes_.find(leaf->id);
     if (it == nodes_.end() || it->second.snapshot != leaf ||
         it->second.children != 0) {
-        return changes;
+        return result;
     }
     Node* const parent = it->second.parent;
-    changes.push_back({leaf, 0, std::nullopt});
+    result.changes.push_back({leaf, 0, std::nullopt});
     walk_.erase(it->second.walk);
     nodes_.erase(leaf->id);
-    if (parent) changes.push_back(SetChildren(*parent, parent->children - 1));
-    return changes;
+    if (parent) {
+        result.changes.push_back(SetChildren(*parent, parent->children - 1));
+        if (parent->children == 0) result.leaves.push_back(parent->snapshot);
+    }
+    return result;
 }
 
 }  // namespace metadata

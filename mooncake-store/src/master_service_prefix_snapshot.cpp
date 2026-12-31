@@ -28,7 +28,7 @@ bool MasterService::ReadAll(
 
 void MasterService::ApplySnapshotChanges(
     metadata::Namespace& ns,
-    const std::vector<metadata::PrefixSnapshotIndex::Change>& changes) {
+    const std::vector<metadata::PrefixSnapshotChange>& changes) {
     for (const auto& snapshot : ns.snapshot_policy.Apply(changes)) {
         for (const std::string& key : snapshot->state_keys) {
             const auto guard = ns.objects.Write(key);
@@ -40,14 +40,15 @@ void MasterService::ApplySnapshotChanges(
     }
 }
 
-void MasterService::EraseIfDead(metadata::Namespace& ns,
-                                metadata::PrefixSnapshotIndex::Ref leaf) {
-    while (leaf &&
-           !(ReadAll(ns, leaf->state_keys) && ReadAll(ns, leaf->keys))) {
-        const auto changes = ns.snapshots.EraseLeaf(leaf);
-        ApplySnapshotChanges(ns, changes);
-        // The parent, if it had one.
-        leaf = changes.size() > 1 ? changes.back().snapshot : nullptr;
+void MasterService::EraseDeadSnapshots(
+    metadata::Namespace& ns, std::vector<metadata::PrefixSnapshotRef> leaves) {
+    while (!leaves.empty()) {
+        const auto leaf = std::move(leaves.back());
+        leaves.pop_back();
+        if (ReadAll(ns, leaf->state_keys) && ReadAll(ns, leaf->keys)) continue;
+        const auto erased = ns.snapshots.EraseLeaf(leaf);
+        ApplySnapshotChanges(ns, erased.changes);
+        leaves.insert(leaves.end(), erased.leaves.begin(), erased.leaves.end());
     }
 }
 
@@ -78,10 +79,10 @@ tl::expected<void, ErrorCode> MasterService::CommitPrefixSnapshot(
         }
     }
     if (!ReadAll(*ns, snapshot.keys)) return not_found;
-    const auto committed = ns->snapshots.Commit(snapshot);
+    auto committed = ns->snapshots.Commit(snapshot);
     if (!committed) return not_found;
     ApplySnapshotChanges(*ns, committed->changes);
-    for (const auto& leaf : committed->leaves) EraseIfDead(*ns, leaf);
+    EraseDeadSnapshots(*ns, std::move(committed->leaves));
     return {};
 }
 
@@ -102,13 +103,12 @@ tl::expected<int32_t, ErrorCode> MasterService::MatchPrefixSnapshot(
 
     const auto deadline = MakeReadLeaseDeadline(lease);
     std::unordered_set<std::string_view> held_ids;
-    held_ids.reserve(held);
     for (size_t i = 0; i < held; ++i) {
         held_ids.insert(ids.substr(i * id_size, id_size));
     }
     // Snapshots whose chain lacks KV that the caller does not hold. Reading
     // those chains again would take time quadratic in the prompt.
-    std::unordered_set<metadata::PrefixSnapshotIndex::Ref> broken;
+    std::unordered_set<metadata::PrefixSnapshotRef> broken;
     // The candidates need not be one chain: a parent is the deepest snapshot
     // usable at the time. After a long prompt has committed c on a, a request
     // that branches off in between commits b on a as well. Once the states of

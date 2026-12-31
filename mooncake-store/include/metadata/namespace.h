@@ -62,7 +62,9 @@ class Namespace final : private route::RouteObserver {
 
     route::ObjectRoute objects;
 
-    // The prefix snapshots committed over those objects.
+    // The prefix snapshots committed over those objects. Every change that
+    // `snapshots` returns has to reach `snapshot_policy`, which
+    // MasterService::ApplySnapshotChanges sees to.
     PrefixSnapshotIndex snapshots;
     SnapshotEvictionPolicy snapshot_policy;
 

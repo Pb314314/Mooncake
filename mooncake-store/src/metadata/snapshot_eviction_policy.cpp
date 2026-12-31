@@ -12,18 +12,17 @@ bool Needed(const PrefixSnapshot& snapshot, std::optional<uint32_t> children) {
 
 }  // namespace
 
-std::vector<PrefixSnapshotIndex::Ref> SnapshotEvictionPolicy::Apply(
-    const std::vector<PrefixSnapshotIndex::Change>& changes) {
-    std::vector<PrefixSnapshotIndex::Ref> affected;
+std::vector<PrefixSnapshotRef> SnapshotEvictionPolicy::Apply(
+    const std::vector<PrefixSnapshotChange>& changes) {
+    std::vector<PrefixSnapshotRef> affected;
     std::lock_guard lock(lock_);
     for (const auto& [snapshot, before, after] : changes) {
         const int32_t change =
             Needed(*snapshot, after) - Needed(*snapshot, before);
-        // Committed again: its states may be new objects, not ranked yet.
-        if (change != 0 || before == after) affected.push_back(snapshot);
+        // A new snapshot may bring states nobody has ranked yet.
+        if (change != 0 || !before) affected.push_back(snapshot);
         if (change == 0) continue;
         for (const std::string& key : snapshot->state_keys) {
-            // Below zero only while racing calls arrive out of order.
             const auto it = counts_.try_emplace(key, 0).first;
             if ((it->second += change) == 0) counts_.erase(key);
         }

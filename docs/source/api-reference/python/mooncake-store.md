@@ -1903,10 +1903,10 @@ def commit_prefix_snapshot(
 **Parameters:**
 - `id` (str): Name of the snapshot, chosen by the caller. Two snapshots whose
   objects cannot be used for each other, for example of two models or layouts,
-  need different ids. The first commit of an id fixes its parent, objects
-  and `tip`. Commit it again after its objects were stored anew: that ranks its
-  states for eviction. It may then name another parent, with all `keys` since
-  that one.
+  need different ids. Committing an id again, for example after lost objects
+  were stored anew, keeps its first `parent` and `keys` and takes the new
+  `state_keys` and `tip`. The `parent` and `keys` sent are only checked, so one
+  id must always name the same KV objects.
 - `parent` (str): Id of the snapshot before it on the same prefix, `""` for a
   root. Commit it first.
 - `keys`: What a resume here and at every later snapshot of the chain loads:
@@ -1928,7 +1928,7 @@ def commit_prefix_snapshot(
 | Code | Meaning | What to do |
 |---|---|---|
 | `0` | Committed | |
-| `-704` (`OBJECT_NOT_FOUND`) | An object of the snapshot, its parent, or KV of the parent's chain is not in the store; or the parent is not committed yet, or comes after this snapshot on its chain | Repair it as below if the objects are at hand, else skip it |
+| `-704` (`OBJECT_NOT_FOUND`) | An object of the snapshot or KV of the parent's chain is not in the store, or the parent is not committed | Repair it as below if the objects are at hand, else skip it |
 | `-600` (`INVALID_PARAMS`) | No id, no objects, or a client that is not set up | Fix the call |
 | `-1010` (`UNAVAILABLE_IN_CURRENT_STATUS`) | The master took over the objects of a failed one, but not its snapshots. There are none until a master starts without objects | Go on without snapshots |
 | other negative | The request failed; the snapshot may or may not be committed | Commit again later |
@@ -1936,8 +1936,8 @@ def commit_prefix_snapshot(
 A commit protects nothing from eviction: its objects can be evicted right after
 it, or while it runs, so `0` does not promise a later match. To protect what a
 request is about to load, match with `lease=True`.
-A `default_kv_lease_ttl` that is long for the time in which the store replaces its
-content leaves less to evict, and fewer matches are found.
+Keep `default_kv_lease_ttl` well below the time in which the store replaces its
+content. A longer lease leaves too little to evict, and fewer matches are found.
 
 A failed commit loses nothing but this resume point. The store may drop objects
 and snapshots at any time, and a restarted master knows no snapshots, so do not
@@ -1981,14 +1981,14 @@ def match_prefix_snapshot(
 - `lease` (bool): Protect the required KV and the states of the snapshot found
   from eviction for the master's `default_kv_lease_ttl`. If objects of deeper
   candidates are missing, some of the KV before them is leased too. Pass `False`
-  only to look. A later get can still miss, for example after the lease; treat that as
-  any other miss.
+  only to look. A later get can still miss, for example after the lease; treat
+  that as any other miss.
 
 **Returns:**
-- `int`: `n >= held`: how many of the first candidates end with the snapshot
-  found, so candidate `n - 1` is the place to resume. `n == held` means none is
-  deeper than what the caller has, and with `held=0` that nothing matched. To
-  resume, load the `keys` of its chain after what is held, and its `state_keys`.
+- `int`: `n > held`: resume at candidate `n - 1`. Load the `keys` of its chain
+  after what is held, and its `state_keys`. `n == held`: nothing deeper was
+  found, and nothing was checked, so resume within `held` only if the states
+  for that are at hand too.
 - A negative number is always an error and says nothing about the store: `-600`
   if `id_size` is 0, `ids` is not a multiple of it, `held` is too large or the
   client is not set up; another code if the request failed, also with a master

@@ -7,6 +7,121 @@
 
 namespace mooncake::test {
 
+// The tree alone, without a policy or a master.
+TEST(PrefixSnapshotIndexTest, ReportsHowManyChildrenChanged) {
+    metadata::PrefixSnapshotIndex index;
+    using Changes = std::multiset<std::string>;  // "id:before>after"
+    const auto text = [](const auto& changes) {
+        const auto count = [](std::optional<uint32_t> children) {
+            return children ? std::to_string(*children) : "-";
+        };
+        Changes out;
+        for (const auto& [snapshot, before, after] : changes) {
+            out.insert(snapshot->id + ":" + count(before) + ">" + count(after));
+        }
+        return out;
+    };
+    const auto commit = [&](const std::string& id, const std::string& parent) {
+        const auto committed = index.Commit({id, parent, {}, {}, true});
+        return committed ? text(committed->changes) : Changes{};
+    };
+    EXPECT_EQ(commit("p", ""), Changes{"p:->0"});
+    EXPECT_EQ(commit("q", ""), Changes{"q:->0"});
+    EXPECT_EQ(commit("x", "p"), (Changes{"x:->0", "p:0>1"}));
+    // A known id keeps its place, so no cycle can form.
+    const auto before = index.Chain("x").back();
+    EXPECT_EQ(commit("x", "q"), (Changes{"x:0>-", "x:->0"}));
+    EXPECT_EQ(commit("p", "x"), (Changes{"p:1>-", "p:->1"}));
+    // It was committed again since the caller read its objects.
+    EXPECT_TRUE(index.EraseLeaf(before).changes.empty());
+    EXPECT_EQ(commit("y", "z"), Changes{});  // z is unknown
+    const auto x = index.Chain("x");
+    EXPECT_TRUE(index.EraseLeaf(x.front()).changes.empty());  // has a child
+    const auto erased = index.EraseLeaf(x.back());
+    EXPECT_EQ(text(erased.changes), (Changes{"x:0>-", "p:1>0"}));
+    EXPECT_EQ(erased.leaves, std::vector{x.front()});
+    EXPECT_TRUE(index.EraseLeaf(x.back()).changes.empty());  // gone
+}
+
+TEST(PrefixSnapshotIndexTest, FindsKnownIdsDeepestFirstAndTheirChains) {
+    metadata::PrefixSnapshotIndex index;
+    for (const auto& [id, parent] :
+         {std::pair{"a", ""}, {"b", "a"}, {"d", "b"}}) {
+        ASSERT_TRUE(index.Commit({id, parent, {}, {}, true}));
+    }
+    std::string known, chain;
+    for (const auto& [snapshot, i] : index.Known("abcd", 1, 1)) {
+        known += snapshot->id + std::to_string(i);
+    }
+    for (const auto& snapshot : index.Chain("d")) chain += snapshot->id;
+    EXPECT_EQ(known, "d3b1");
+    EXPECT_EQ(chain, "abd");
+}
+
+// The policy alone, without a tree or a master.
+class SnapshotEvictionPolicyTest : public ::testing::Test {
+   protected:
+    using Ref = metadata::PrefixSnapshotRef;
+    using Children = std::optional<uint32_t>;
+    static Ref Make(std::vector<std::string> states, bool tip = true) {
+        return std::make_shared<const PrefixSnapshot>(
+            PrefixSnapshot{"id", "", {}, std::move(states), tip});
+    }
+    std::vector<Ref> Apply(const Ref& snapshot, Children before,
+                           Children after) {
+        return policy_.Apply({{snapshot, before, after}});
+    }
+    metadata::SnapshotEvictionPolicy policy_;
+};
+
+TEST_F(SnapshotEvictionPolicyTest, ATipWithOneChildGoesFirst) {
+    const Ref tip = Make({"s"});
+    EXPECT_EQ(Apply(tip, {}, 0), std::vector{tip});
+    EXPECT_FALSE(policy_.EvictFirst("s"));
+    EXPECT_EQ(Apply(tip, 0, 1), std::vector{tip});
+    EXPECT_TRUE(policy_.EvictFirst("s"));
+    EXPECT_EQ(Apply(tip, 1, 2), std::vector{tip});
+    EXPECT_FALSE(policy_.EvictFirst("s"));
+    EXPECT_TRUE(Apply(tip, 2, 3).empty());
+    EXPECT_FALSE(policy_.EvictFirst("s"));
+    EXPECT_EQ(Apply(tip, 3, {}), std::vector{tip});
+    EXPECT_TRUE(policy_.EvictFirst("s"));
+}
+
+TEST_F(SnapshotEvictionPolicyTest, ACheckpointIsNotSuperseded) {
+    const Ref checkpoint = Make({"s"}, /*tip=*/false);
+    EXPECT_EQ(Apply(checkpoint, {}, 0), std::vector{checkpoint});
+    EXPECT_TRUE(Apply(checkpoint, 0, 1).empty());
+    EXPECT_FALSE(policy_.EvictFirst("s"));
+}
+
+TEST_F(SnapshotEvictionPolicyTest, ANewSnapshotIsRankedEvenIfSuperseded) {
+    const Ref tip = Make({"s"});
+    EXPECT_EQ(Apply(tip, {}, 1), std::vector{tip});
+    EXPECT_TRUE(policy_.EvictFirst("s"));
+}
+
+TEST_F(SnapshotEvictionPolicyTest, ASharedStateGoesFirstOnceAllAreSuperseded) {
+    const Ref a = Make({"s", "t"}), b = Make({"s"});
+    (void)policy_.Apply({{a, {}, 0}, {b, {}, 0}});
+    (void)Apply(a, 0, 1);
+    EXPECT_FALSE(policy_.EvictFirst("s"));
+    EXPECT_TRUE(policy_.EvictFirst("t"));
+    (void)Apply(b, 0, 1);
+    EXPECT_TRUE(policy_.EvictFirst("s"));
+}
+
+TEST_F(SnapshotEvictionPolicyTest, ChangesMayArriveInAnyOrder) {
+    const Ref tip = Make({"s"});
+    (void)Apply(tip, 0, 1);
+    (void)Apply(tip, 1, 2);
+    (void)Apply(tip, {}, 0);
+    EXPECT_FALSE(policy_.EvictFirst("s"));
+    (void)Apply(tip, 2, 1);
+    EXPECT_TRUE(policy_.EvictFirst("s"));
+}
+
+// Tree, policy and objects together, through the calls of the master.
 class PrefixSnapshotTest : public MasterServiceTest {
    protected:
     void SetUp() override {
@@ -318,40 +433,18 @@ TEST_F(PrefixSnapshotTest, AStateTheChildSharesIsNotSuperseded) {
     EXPECT_EQ(Match("ab", false), 2);
 }
 
-TEST_F(PrefixSnapshotTest, AStateAForkPointSharesIsNotSuperseded) {
+TEST_F(PrefixSnapshotTest, ACommitAgainTakesTheNewStatesAndTip) {
+    PutAndCommit("a", "");
     PutAndCommit("x", "");
     NextRank();
-    Put({"k:a", "k:b", "k:c", "v", "w"});
-    ASSERT_EQ(Commit({"a", "", {"k:a"}, {"v", "w"}, true}), ErrorCode::OK);
-    ASSERT_EQ(Commit({"b", "a", {"k:b"}, {"v", "w"}, true}), ErrorCode::OK);
-    ASSERT_EQ(Commit({"c", "a", {"k:c"}, {"v", "w"}, true}), ErrorCode::OK);
-    PutAndCommit("d", "b");  // supersedes b, but a still needs both
-    Evict(1.0 / 9);
-    EXPECT_EQ(Match("a", false), 1);
-}
-
-// Two prompts that part where there is no snapshot.
-TEST_F(PrefixSnapshotTest, AStateAnotherChainSharesIsNotSuperseded) {
-    PutAndCommit("x", "");
-    NextRank();
-    Put({"k:a", "k:b", "w"});
-    ASSERT_EQ(Commit({"a", "", {"k:a"}, {"w"}, true}), ErrorCode::OK);
-    ASSERT_EQ(Commit({"b", "", {"k:b"}, {"w"}, true}), ErrorCode::OK);
-    PutAndCommit("c", "a");
-    Evict(1.0 / 7);
-    EXPECT_EQ(Match("b", false), 1);
-}
-
-TEST_F(PrefixSnapshotTest, ASharedStateIsEvictedFirstOnceAllAreSuperseded) {
-    PutAndCommit("x", "");
-    NextRank();
-    Put({"k:a", "k:b", "w"});
-    ASSERT_EQ(Commit({"a", "", {"k:a"}, {"w"}, true}), ErrorCode::OK);
-    ASSERT_EQ(Commit({"b", "a", {"k:b"}, {"w"}, true}), ErrorCode::OK);
-    PutAndCommit("c", "b");
-    Evict(1.0 / 7);
-    EXPECT_FALSE(Exists("w"));
-    EXPECT_EQ(Match("abc", false), 3);
+    PutAndCommit("b", "a");
+    Remove("s:a");
+    Put({"t:a"});
+    // A later request found that other prompts branch off at a.
+    ASSERT_EQ(Commit({"a", "", {"k:a"}, {"t:a"}, false}), ErrorCode::OK);
+    EXPECT_EQ(Match("a"), 1);
+    Evict(1.0 / 6);
+    EXPECT_TRUE(Exists("t:a"));
 }
 
 TEST_F(PrefixSnapshotTest, DeadChainsDoNotAccumulate) {
@@ -373,100 +466,6 @@ TEST_F(PrefixSnapshotTest, DeadChainsDoNotAccumulate) {
     }
     EXPECT_GE(left, 40);
     EXPECT_LE(left, 100);
-}
-
-TEST_F(PrefixSnapshotTest, TheTreeReportsHowManyChildrenChanged) {
-    metadata::PrefixSnapshotIndex index;
-    using Changes = std::multiset<std::string>;  // "id:before>after"
-    const auto text = [](const auto& changes) {
-        const auto count = [](std::optional<uint32_t> children) {
-            return children ? std::to_string(*children) : "-";
-        };
-        Changes out;
-        for (const auto& [snapshot, before, after] : changes) {
-            out.insert(snapshot->id + ":" + count(before) + ">" + count(after));
-        }
-        return out;
-    };
-    const auto commit = [&](const std::string& id, const std::string& parent) {
-        const auto committed = index.Commit(Make(id, parent));
-        return committed ? text(committed->changes) : Changes{};
-    };
-    EXPECT_EQ(commit("p", ""), Changes{"p:->0"});
-    EXPECT_EQ(commit("q", ""), Changes{"q:->0"});
-    EXPECT_EQ(commit("x", "p"), (Changes{"x:->0", "p:0>1"}));
-    EXPECT_EQ(commit("x", "q"), Changes{"x:0>0"});  // keeps its place
-    EXPECT_EQ(commit("p", "x"), Changes{"p:1>1"});
-    EXPECT_EQ(commit("y", "z"), Changes{});  // z is unknown
-    const auto x = index.Chain("x");
-    EXPECT_TRUE(index.EraseLeaf(x.front()).empty());  // has a child
-    EXPECT_EQ(text(index.EraseLeaf(x.back())), (Changes{"x:0>-", "p:1>0"}));
-    EXPECT_TRUE(index.EraseLeaf(x.back()).empty());  // gone
-}
-
-// The policy alone, without a tree or a master.
-class SnapshotEvictionPolicyTest : public ::testing::Test {
-   protected:
-    using Ref = metadata::PrefixSnapshotIndex::Ref;
-    using Children = std::optional<uint32_t>;
-    static Ref Make(std::vector<std::string> states, bool tip = true) {
-        return std::make_shared<const PrefixSnapshot>(
-            PrefixSnapshot{"id", "", {}, std::move(states), tip});
-    }
-    std::vector<Ref> Apply(const Ref& snapshot, Children before,
-                           Children after) {
-        return policy_.Apply({{snapshot, before, after}});
-    }
-    metadata::SnapshotEvictionPolicy policy_;
-};
-
-TEST_F(SnapshotEvictionPolicyTest, ATipWithOneChildGoesFirst) {
-    const Ref tip = Make({"s"});
-    EXPECT_EQ(Apply(tip, {}, 0), std::vector{tip});
-    EXPECT_FALSE(policy_.EvictFirst("s"));
-    EXPECT_EQ(Apply(tip, 0, 1), std::vector{tip});
-    EXPECT_TRUE(policy_.EvictFirst("s"));
-    EXPECT_EQ(Apply(tip, 1, 2), std::vector{tip});
-    EXPECT_FALSE(policy_.EvictFirst("s"));
-    EXPECT_TRUE(Apply(tip, 2, 3).empty());
-    EXPECT_FALSE(policy_.EvictFirst("s"));
-    EXPECT_EQ(Apply(tip, 3, {}), std::vector{tip});
-    EXPECT_TRUE(policy_.EvictFirst("s"));
-}
-
-TEST_F(SnapshotEvictionPolicyTest, ACheckpointIsNotSuperseded) {
-    const Ref checkpoint = Make({"s"}, /*tip=*/false);
-    EXPECT_EQ(Apply(checkpoint, {}, 0), std::vector{checkpoint});
-    EXPECT_TRUE(Apply(checkpoint, 0, 1).empty());
-    EXPECT_FALSE(policy_.EvictFirst("s"));
-}
-
-TEST_F(SnapshotEvictionPolicyTest, ASnapshotCommittedAgainIsRankedAgain) {
-    const Ref tip = Make({"s"});
-    (void)Apply(tip, {}, 0);
-    (void)Apply(tip, 0, 1);
-    EXPECT_EQ(Apply(tip, 1, 1), std::vector{tip});
-    EXPECT_TRUE(policy_.EvictFirst("s"));
-}
-
-TEST_F(SnapshotEvictionPolicyTest, ASharedStateGoesFirstOnceAllAreSuperseded) {
-    const Ref a = Make({"s", "t"}), b = Make({"s"});
-    (void)policy_.Apply({{a, {}, 0}, {b, {}, 0}});
-    (void)Apply(a, 0, 1);
-    EXPECT_FALSE(policy_.EvictFirst("s"));
-    EXPECT_TRUE(policy_.EvictFirst("t"));
-    (void)Apply(b, 0, 1);
-    EXPECT_TRUE(policy_.EvictFirst("s"));
-}
-
-TEST_F(SnapshotEvictionPolicyTest, ChangesMayArriveInAnyOrder) {
-    const Ref tip = Make({"s"});
-    (void)Apply(tip, 0, 1);
-    (void)Apply(tip, 1, 2);
-    (void)Apply(tip, {}, 0);
-    EXPECT_FALSE(policy_.EvictFirst("s"));
-    (void)Apply(tip, 2, 1);
-    EXPECT_TRUE(policy_.EvictFirst("s"));
 }
 
 TEST_F(PrefixSnapshotTest, RacingCommitsLeaveEveryStateRankedByItsNeed) {
