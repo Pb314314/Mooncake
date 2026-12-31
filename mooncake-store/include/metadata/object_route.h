@@ -138,6 +138,9 @@ struct SlotEvictionState {
 struct SlotOwnerState {
     // Whether the owner's in-flight list holds the slot.
     bool in_flight_listed{false};
+    // Ranks the object as if its prefix age were the largest. Cleared before
+    // teardown.
+    bool evict_first{false};
     // Prefix age belongs to this publication, even while it is unfiled.
     // Protected by the key lock and cleared before teardown.
     uint32_t eviction_age_ms{0};

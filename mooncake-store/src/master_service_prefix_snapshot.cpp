@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <limits>
 #include <optional>
 #include <shared_mutex>
 #include <string>
@@ -28,18 +27,12 @@ bool MasterService::ReadAll(
 
 void MasterService::SyncSnapshotRank(metadata::Namespace& ns,
                                      const PrefixSnapshot& snapshot) {
-    constexpr uint32_t kFirst = std::numeric_limits<uint32_t>::max();
     for (const std::string& key : snapshot.state_keys) {
         const auto guard = ns.objects.Write(key);
         if (!guard) continue;
         // Asked under the key's lock, so the last of several racing commits
         // files the state by the tree they all left.
-        uint32_t& age = guard->owner_state().eviction_age_ms;
-        if (!ns.snapshots.Needed(key)) {
-            age = kFirst;
-        } else if (age == kFirst) {
-            age = 0;
-        }
+        guard->owner_state().evict_first = !ns.snapshots.Needed(key);
     }
 }
 

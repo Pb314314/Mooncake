@@ -160,6 +160,21 @@ TEST_F(PrefixSnapshotTest, ForkPointsAndCheckpointsAreNotSuperseded) {
     EXPECT_EQ(Match("p", false), 1);
 }
 
+TEST_F(PrefixSnapshotTest, AStateNeededAgainKeepsItsPrefixAge) {
+    PutAndCommit("x", "");
+    NextRank();
+    ReplicateConfig config;
+    config.prefix_positions = std::vector<uint64_t>{100000};
+    PutCompletedObject(*service_, client_, "s:a", config);
+    PutAndCommit("a", "");
+    PutAndCommit("b", "a");
+    PutAndCommit("c", "a");
+    // x is older, but s:a is far into its prefix.
+    Evict(1.0 / 8);
+    EXPECT_FALSE(Exists("s:a"));
+    EXPECT_EQ(Match("x", false), 1);
+}
+
 // Overlapping windows: w2 is a state of both a and b.
 TEST_F(PrefixSnapshotTest, AStateTheChildSharesIsNotSuperseded) {
     PutAndCommit("x", "");
@@ -316,8 +331,7 @@ TEST_F(PrefixSnapshotTest, RacingCommitsLeaveEveryStateRankedByItsNeed) {
     // Snapshots move between parents and share states with their neighbours.
     const auto name = [](int i) { return std::string(1, 'a' + i % 20); };
     for (int i = 0; i < 20; ++i) PutAndCommit(name(i), "");
-    auto& ns =
-        MasterServiceTestPeer(*service_).GetOrCreateNamespace(tenant_);
+    auto& ns = MasterServiceTestPeer(*service_).GetOrCreateNamespace(tenant_);
     for (int round = 0; round < 100; ++round) {
         std::vector<std::thread> workers;
         for (int w = 0; w < 8; ++w) {
@@ -335,8 +349,7 @@ TEST_F(PrefixSnapshotTest, RacingCommitsLeaveEveryStateRankedByItsNeed) {
         for (auto& worker : workers) worker.join();
         for (int i = 0; i < 20; ++i) {
             const std::string key = "s:" + name(i);
-            const bool first =
-                ns.objects.Write(key)->owner_state().eviction_age_ms != 0;
+            const bool first = ns.objects.Write(key)->owner_state().evict_first;
             EXPECT_NE(first, ns.snapshots.Needed(key)) << key;
         }
     }

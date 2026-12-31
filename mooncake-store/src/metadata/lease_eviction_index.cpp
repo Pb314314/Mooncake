@@ -1204,8 +1204,10 @@ LeaseEvictionIndex::Filing LeaseEvictionIndex::FilingOf(
     const auto lease = metadata.EvictionDeadline();
     if (metadata.IsGrouped()) return {BucketOf(lease), 0};
 
-    const auto age =
-        std::chrono::milliseconds(guard.owner_state().eviction_age_ms);
+    const auto& owner = guard.owner_state();
+    const auto age = std::chrono::milliseconds(
+        owner.evict_first ? std::numeric_limits<uint32_t>::max()
+                          : owner.eviction_age_ms);
     auto deadline = std::max(lease, Clock::time_point::min() + age) - age;
     if (options_.defer_until_soft_pin_expiry) {
         if (const auto soft_pin = metadata.GetCommittedSoftPinTimeout()) {

@@ -1914,8 +1914,7 @@ def commit_prefix_snapshot(
   states or an attention window. Snapshots may share these. An object belongs
   in `keys` or in `state_keys` for all snapshots, not in both. This is not
   checked; an object in both may be evicted while the chain still needs it.
-  Do not put state objects in a group or with `prefix_positions`, which give
-  them an eviction order of their own.
+  Do not put state objects in a group, which has an eviction order of its own.
 - `tip` (bool): Whether the next snapshot replaces this one as the place to
   resume, as each turn of a growing chat does. Pass `False` for a point that
   several prefixes branch from, such as the end of a shared system prompt. It
