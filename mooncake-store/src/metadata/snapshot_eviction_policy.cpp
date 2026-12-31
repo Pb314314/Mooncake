@@ -19,9 +19,8 @@ std::vector<PrefixSnapshotRef> SnapshotEvictionPolicy::Apply(
     for (const auto& [snapshot, before, after] : changes) {
         const int32_t change =
             Needed(*snapshot, after) - Needed(*snapshot, before);
-        // A new snapshot may bring states nobody has ranked yet.
-        if (change != 0 || !before) affected.push_back(snapshot);
         if (change == 0) continue;
+        affected.push_back(snapshot);
         for (const std::string& key : snapshot->state_keys) {
             const auto it = counts_.try_emplace(key, 0).first;
             if ((it->second += change) == 0) counts_.erase(key);

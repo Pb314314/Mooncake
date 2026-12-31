@@ -29,12 +29,18 @@ bool MasterService::ReadAll(
 void MasterService::ApplySnapshotChanges(
     metadata::Namespace& ns,
     const std::vector<metadata::PrefixSnapshotChange>& changes) {
-    for (const auto& snapshot : ns.snapshot_policy.Apply(changes)) {
+    auto affected = ns.snapshot_policy.Apply(changes);
+    for (const auto& [snapshot, before, after] : changes) {
+        // The objects of a new snapshot may be new too, so without a rank.
+        if (!before &&
+            std::ranges::find(affected, snapshot) == affected.end()) {
+            affected.push_back(snapshot);
+        }
+    }
+    for (const auto& snapshot : affected) {
         for (const std::string& key : snapshot->state_keys) {
             const auto guard = ns.objects.Write(key);
             if (!guard) continue;
-            // Asked under the key's lock, so the last of several racing commits
-            // files the state by the tree they all left.
             ns.SetEvictFirst(*guard, ns.snapshot_policy.EvictFirst(key));
         }
     }

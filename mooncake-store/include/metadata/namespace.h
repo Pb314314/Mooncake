@@ -135,10 +135,12 @@ class Namespace final : private route::RouteObserver {
         }
     }
 
-    // Ranks the held object for eviction as if its prefix age were the largest,
-    // or by its own again, until set anew or the object is torn down. Leases,
-    // soft pins and groups count as before.
+    // Has the held object evicted first, or in its own order again, until set
+    // anew or the object is torn down. Leases, soft pins and groups count as
+    // before. LeaseEvictionIndex reads the flag as the largest prefix age;
+    // another eviction index has to heed it by itself.
     static void SetEvictFirst(const route::WriteGuard& guard, bool first) {
+        assert(guard.has_object());
         guard.owner_state().evict_first = first;
     }
 

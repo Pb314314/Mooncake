@@ -9,6 +9,7 @@
 namespace mooncake {
 namespace metadata {
 
+// The tree gives the same one until the id is committed again.
 using PrefixSnapshotRef = std::shared_ptr<const PrefixSnapshot>;
 
 // How many children a snapshot had and has in the tree. Null: it is not in the

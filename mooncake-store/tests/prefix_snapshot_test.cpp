@@ -95,12 +95,6 @@ TEST_F(SnapshotEvictionPolicyTest, ACheckpointIsNotSuperseded) {
     EXPECT_FALSE(policy_.EvictFirst("s"));
 }
 
-TEST_F(SnapshotEvictionPolicyTest, ANewSnapshotIsRankedEvenIfSuperseded) {
-    const Ref tip = Make({"s"});
-    EXPECT_EQ(Apply(tip, {}, 1), std::vector{tip});
-    EXPECT_TRUE(policy_.EvictFirst("s"));
-}
-
 TEST_F(SnapshotEvictionPolicyTest, ASharedStateGoesFirstOnceAllAreSuperseded) {
     const Ref a = Make({"s", "t"}), b = Make({"s"});
     (void)policy_.Apply({{a, {}, 0}, {b, {}, 0}});
