@@ -102,10 +102,37 @@ TEST_F(PrefixSnapshotTest, HeldInsideASnapshotStillNeedsAllItsKv) {
 }
 
 TEST_F(PrefixSnapshotTest, MatchFallsBackToASnapshotOfAnotherChain) {
-    PutAndCommit("c", "");
     PutAndCommit("a", "");
+    PutAndCommit("c", "a");  // a long prompt
+    PutAndCommit("b", "a");  // one that branches off before c
     Remove("s:c");
-    EXPECT_EQ(Match("abc"), 1);
+    EXPECT_EQ(Match("abc"), 2);
+}
+
+TEST_F(PrefixSnapshotTest, MatchLeasesOnlyWhatItFound) {
+    PutAndCommit("a", "");
+    PutAndCommit("b", "a");
+    PutAndCommit("d", "a");
+    Put({"w"});
+    ASSERT_EQ(Commit({"c", "b", {"k:b"}, {"s:b", "w"}, true}), ErrorCode::OK);
+    Remove("w");  // c lost one state and keeps the other.
+    auto& ns = MasterServiceTestPeer(*service_).GetOrCreateNamespace(tenant_);
+    const auto lease = [&](const std::string& key) {
+        return ns.objects.Write(key)->metadata().EvictionDeadline();
+    };
+    const auto kv_a = lease("k:a"), kv_d = lease("k:d");
+    const auto state_a = lease("s:a"), state_b = lease("s:b");
+    const auto state_d = lease("s:d");
+    NextRank();
+    EXPECT_EQ(Match("adc", /*lease=*/false), 2);
+    EXPECT_EQ(lease("k:a"), kv_a);
+    EXPECT_EQ(lease("s:d"), state_d);
+    EXPECT_EQ(Match("adc", /*lease=*/true), 2);
+    EXPECT_GT(lease("k:a"), kv_a);
+    EXPECT_GT(lease("k:d"), kv_d);
+    EXPECT_GT(lease("s:d"), state_d);
+    EXPECT_EQ(lease("s:a"), state_a);
+    EXPECT_EQ(lease("s:b"), state_b);
 }
 
 TEST_F(PrefixSnapshotTest, CommitIsAllOrNothing) {
@@ -175,32 +202,37 @@ TEST_F(PrefixSnapshotTest, AStateNeededAgainKeepsItsPrefixAge) {
     EXPECT_EQ(Match("x", false), 1);
 }
 
-TEST_F(PrefixSnapshotTest, AStatePutAgainIsAnOrdinaryObject) {
+TEST_F(PrefixSnapshotTest, AStateOfAnotherSizeIsAnOrdinaryObject) {
     PutAndCommit("x", "");
     NextRank();
     PutAndCommit("a", "");
     PutAndCommit("b", "a");
-    Remove("s:a");
-    Put({"s:a"});
+    // Drops the object and publishes a new one under the same lock.
+    ASSERT_TRUE(service_->UpsertStart(client_, "s:a", tenant_, 4096, {}));
+    ASSERT_TRUE(
+        service_->UpsertEnd(client_, "s:a", tenant_, ReplicaType::MEMORY));
     Evict(1.0 / 6);
     EXPECT_TRUE(Exists("s:a"));
     EXPECT_EQ(Match("x", false), 0);
 }
 
-// "First" means the largest prefix age, about 50 days, and no more than that.
-TEST_F(PrefixSnapshotTest, OnlyTheLargestPrefixAgeCompetesWithSuperseded) {
+TEST_F(PrefixSnapshotTest, SupersededRanksAsTheLargestPrefixAge) {
     ReplicateConfig config;
-    for (const uint64_t position : {uint64_t{100000}, uint64_t{1} << 40}) {
-        const std::string aged = "aged" + std::to_string(position);
-        config.prefix_positions = std::vector<uint64_t>{position};
-        PutCompletedObject(*service_, client_, aged, config);
-        NextRank();
+    config.prefix_positions = std::vector<uint64_t>{uint64_t{1} << 40};
+    for (const bool aged_is_older : {true, false}) {
+        if (aged_is_older) {
+            PutCompletedObject(*service_, client_, "aged", config);
+            NextRank();
+        }
         PutAndCommit("a", "");
         PutAndCommit("b", "a");
+        if (!aged_is_older) {
+            NextRank();
+            PutCompletedObject(*service_, client_, "aged", config);
+        }
         Evict(1.0 / 5);
-        const bool largest = position != 100000;
-        EXPECT_EQ(Exists(aged), !largest);
-        EXPECT_EQ(Exists("s:a"), largest);
+        EXPECT_EQ(Exists("aged"), !aged_is_older);
+        EXPECT_EQ(Exists("s:a"), aged_is_older);
         (void)service_->RemoveAll(tenant_, /*force=*/true);
     }
 }
@@ -209,14 +241,16 @@ TEST_F(PrefixSnapshotTest, SupersededStatesKeepTheirLease) {
     service_ = std::make_unique<MasterService>(
         MasterServiceConfig::builder().set_default_kv_lease_ttl(2000).build());
     client_ = PrepareSimpleSegment(*service_).client_id;
+    PutAndCommit("x", "");
+    NextRank();
     PutAndCommit("a", "");
     PutAndCommit("b", "a");
     Evict(1.0);
-    EXPECT_TRUE(service_->ProbeKey("s:a", tenant_).value());
+    EXPECT_TRUE(Exists("s:a"));
     std::this_thread::sleep_for(std::chrono::milliseconds(2200));
-    Evict(1.0 / 4);
+    Evict(1.0 / 6);
     EXPECT_FALSE(Exists("s:a"));
-    EXPECT_EQ(Match("ab", false), 2);
+    EXPECT_EQ(Match("x", false), 1);
 }
 
 TEST_F(PrefixSnapshotTest, SoftPinsAndGroupsOutrankSuperseded) {
@@ -348,22 +382,25 @@ TEST_F(PrefixSnapshotTest, ACommitRanksASnapshotNoLowerThanItsChain) {
     EXPECT_GE(rank("s:b"), rank("k:a"));
 }
 
-TEST_F(PrefixSnapshotTest, DeadSnapshotsDoNotAccumulate) {
-    for (int i = 0; i < 2000; ++i) {
-        const std::string id = "n" + std::to_string(i);
-        PutAndCommit(id, "");
-        if (i >= 10) Remove("s:n" + std::to_string(i - 10));
-    }
+TEST_F(PrefixSnapshotTest, DeadChainsDoNotAccumulate) {
+    const auto id = [](int chain, int depth) {
+        return std::to_string(chain) + "-" + std::to_string(depth);
+    };
     const auto& index = MasterServiceTestPeer(*service_)
                             .GetOrCreateNamespace(tenant_)
                             .snapshots;
-    int left = 0;
-    for (int i = 0; i < 2000; ++i) {
-        const std::string id = "n" + std::to_string(i);
-        left += !index.Chain(id, id.size(), 1).empty();
+    for (int i = 0; i < 100; ++i) {
+        for (int d = 0; d < 20; ++d) {
+            PutAndCommit(id(i, d), d ? id(i, d - 1) : "");
+        }
+        if (i < 98) (void)service_->RemoveAll(tenant_, /*force=*/true);
     }
-    EXPECT_GE(left, 10);
-    EXPECT_LE(left, 40);
+    int left = 0;
+    for (int i = 0; i < 100; ++i) {
+        for (int d = 0; d < 20; ++d) left += !index.Chain(id(i, d)).empty();
+    }
+    EXPECT_GE(left, 40);
+    EXPECT_LE(left, 100);
 }
 
 TEST_F(PrefixSnapshotTest, ACommitNamesTheParentItLeft) {

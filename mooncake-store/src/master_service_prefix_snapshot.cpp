@@ -66,10 +66,9 @@ tl::expected<void, ErrorCode> MasterService::CommitPrefixSnapshot(
     const auto deadline = MakeReadLeaseDeadline(/*grant_lease=*/true);
     if (!ReadAll(*ns, snapshot.state_keys, deadline)) return not_found;
     if (!snapshot.parent.empty()) {
-        const auto chain =
-            ns->snapshots.Chain(snapshot.parent, snapshot.parent.size(), 1);
+        const auto chain = ns->snapshots.Chain(snapshot.parent);
         if (chain.empty() || !std::ranges::all_of(chain, [&](const auto& step) {
-                return ReadAll(*ns, step.snapshot->keys, deadline);
+                return ReadAll(*ns, step->keys, deadline);
             })) {
             return not_found;
         }
@@ -95,43 +94,45 @@ tl::expected<int32_t, ErrorCode> MasterService::MatchPrefixSnapshot(
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const metadata::Namespace* ns =
         namespaces_.Lookup(ResolveRequestTenantId(tenant_id));
-    int32_t best = static_cast<int32_t>(held);
-    if (ns == nullptr) return best;
+    if (ns == nullptr) return static_cast<int32_t>(held);
 
     const auto deadline = MakeReadLeaseDeadline(lease);
-    size_t limit = ids.size() / id_size;
-    std::unordered_set<metadata::PrefixSnapshotIndex::Ref> seen;
-    while (true) {
-        auto chain = ns->snapshots.Chain(ids, id_size, limit, seen);
-        if (chain.empty() || chain.back().candidate < best) return best;
-        limit = chain.back().candidate;
-        for (const auto& step : chain) seen.insert(step.snapshot);
-
-        // Snapshots without their states are only links of the chain.
-        const auto resumable = [&](const auto& step) {
-            return step.candidate >= best &&
-                   ReadAll(*ns, step.snapshot->state_keys, std::nullopt);
-        };
-        while (!chain.empty() && !resumable(chain.back())) chain.pop_back();
-        // The caller has the KV up to the deepest snapshot it holds.
-        const auto held_end =
-            std::find_if(chain.rbegin(), chain.rend(), [&](const auto& step) {
-                return step.candidate >= 0 &&
-                       static_cast<uint32_t>(step.candidate) < held;
-            });
-        size_t readable = chain.rend() - held_end;
-        while (readable < chain.size() &&
-               ReadAll(*ns, chain[readable].snapshot->keys, deadline)) {
-            ++readable;
+    std::unordered_set<std::string_view> held_ids;
+    held_ids.reserve(held);
+    for (size_t i = 0; i < held; ++i) {
+        held_ids.insert(ids.substr(i * id_size, id_size));
+    }
+    // Snapshots whose chain lacks KV that the caller does not hold.
+    std::unordered_set<metadata::PrefixSnapshotIndex::Ref> broken;
+    // The candidates need not be one chain: a parent is the deepest snapshot
+    // usable at the time. After a long prompt has committed c on a, a request
+    // that branches off in between commits b on a as well. Once the states of
+    // c are gone, b is the one to resume from.
+    for (const auto& [snapshot, i] : ns->snapshots.Known(ids, id_size, held)) {
+        // Asked without a lease first: most candidates have lost a state, and
+        // the rest of their states should not be kept.
+        if (broken.contains(snapshot) ||
+            !ReadAll(*ns, snapshot->state_keys, std::nullopt)) {
+            continue;
         }
-        for (chain.resize(readable); !chain.empty(); chain.pop_back()) {
-            if (resumable(chain.back()) &&
-                ReadAll(*ns, chain.back().snapshot->state_keys, deadline)) {
-                best = chain.back().candidate + 1;
-                break;
-            }
+        const auto chain = ns->snapshots.Chain(snapshot->id);
+        if (chain.empty()) continue;
+        // The caller has the KV up to the deepest snapshot it holds.
+        const auto first =
+            std::find_if(chain.rbegin(), chain.rend(), [&](const auto& step) {
+                return held_ids.contains(step->id);
+            }).base();
+        const auto gap =
+            std::find_if(first, chain.end(), [&](const auto& step) {
+                return !ReadAll(*ns, step->keys, deadline);
+            });
+        if (gap != chain.end()) {
+            broken.insert(gap, chain.end());
+        } else if (ReadAll(*ns, chain.back()->state_keys, deadline)) {
+            return static_cast<int32_t>(i) + 1;
         }
     }
+    return static_cast<int32_t>(held);
 }
 
 }  // namespace mooncake

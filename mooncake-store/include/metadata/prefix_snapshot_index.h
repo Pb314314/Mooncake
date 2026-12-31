@@ -19,7 +19,6 @@
 #include <shared_mutex>
 #include <string>
 #include <string_view>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -33,13 +32,6 @@ namespace metadata {
 class PrefixSnapshotIndex {
    public:
     using Ref = std::shared_ptr<const PrefixSnapshot>;
-    // One snapshot of a chain, and its place among the candidates asked for
-    // (-1: not one of them).
-    struct Step {
-        Ref snapshot;
-        int32_t candidate;
-    };
-
     struct Committed {
         // Snapshots for whose states the caller has to ask Needed() again, the
         // committed one among them.
@@ -52,12 +44,14 @@ class PrefixSnapshotIndex {
     // changed, if the parent is unknown or below the snapshot.
     [[nodiscard]] std::optional<Committed> Commit(PrefixSnapshot snapshot);
 
-    // The chain, root first, of the deepest known candidate before `limit`
-    // that is not in `skip`; empty if there is none. `ids` packs candidates of
-    // `id_size` bytes, shallow to deep.
-    [[nodiscard]] std::vector<Step> Chain(
-        std::string_view ids, size_t id_size, size_t limit,
-        const std::unordered_set<Ref>& skip = {}) const;
+    // The known ones of the candidates from `first` on, deepest first, each
+    // with its place among them. `ids` packs candidates of `id_size` bytes,
+    // shallow to deep.
+    [[nodiscard]] std::vector<std::pair<Ref, size_t>> Known(
+        std::string_view ids, size_t id_size, size_t first) const;
+
+    // The snapshots from the root to `id`; empty if it is unknown.
+    [[nodiscard]] std::vector<Ref> Chain(std::string_view id) const;
 
     // Whether this state belongs to a snapshot that is not superseded. A tip is
     // superseded while it has exactly one child: the chain has moved on. With a

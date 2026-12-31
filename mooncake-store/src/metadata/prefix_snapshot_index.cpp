@@ -78,30 +78,26 @@ std::optional<PrefixSnapshotIndex::Committed> PrefixSnapshotIndex::Commit(
     return result;
 }
 
-std::vector<PrefixSnapshotIndex::Step> PrefixSnapshotIndex::Chain(
-    std::string_view ids, size_t id_size, size_t limit,
-    const std::unordered_set<Ref>& skip) const {
-    const auto candidate = [&](size_t i) {
-        return ids.substr(i * id_size, id_size);
-    };
-    std::vector<Step> chain;
+std::vector<std::pair<PrefixSnapshotIndex::Ref, size_t>>
+PrefixSnapshotIndex::Known(std::string_view ids, size_t id_size,
+                           size_t first) const {
+    std::vector<std::pair<Ref, size_t>> known;
     std::shared_lock lock(lock_);
-    const Node* node = nullptr;
-    while (limit > 0) {
-        node = Find(candidate(--limit));
-        if (node && !skip.contains(node->snapshot)) break;
-        node = nullptr;
+    for (size_t i = ids.size() / id_size; i-- > first;) {
+        const Node* const node = Find(ids.substr(i * id_size, id_size));
+        if (node) known.emplace_back(node->snapshot, i);
     }
-    for (; node; node = node->parent) chain.push_back({node->snapshot, -1});
+    return known;
+}
+
+std::vector<PrefixSnapshotIndex::Ref> PrefixSnapshotIndex::Chain(
+    std::string_view id) const {
+    std::vector<Ref> chain;
+    std::shared_lock lock(lock_);
+    for (const Node* node = Find(id); node; node = node->parent) {
+        chain.push_back(node->snapshot);
+    }
     lock.unlock();
-    // The candidates are positions of one prefix, so walking up the chain only
-    // ever moves back in them.
-    for (Step& step : chain) {
-        size_t i = limit + 1;
-        while (i > 0 && candidate(i - 1) != step.snapshot->id) --i;
-        if (i > 0) limit = i - 1;
-        step.candidate = static_cast<int32_t>(i) - 1;
-    }
     std::reverse(chain.begin(), chain.end());
     return chain;
 }
