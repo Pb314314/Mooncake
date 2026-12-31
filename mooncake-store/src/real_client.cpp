@@ -3400,15 +3400,9 @@ int RealClient::probeKey(const std::string &key) {
     }
 }
 
-std::vector<int> RealClient::batchCommitPrefixSnapshot(
-    const std::vector<PrefixSnapshot> &snapshots) {
-    if (!client_) return PyClient::batchCommitPrefixSnapshot(snapshots);
-    std::vector<int> codes;
-    codes.reserve(snapshots.size());
-    for (const auto &result : client_->BatchCommitPrefixSnapshot(snapshots)) {
-        codes.push_back(to_py_ret(result));
-    }
-    return codes;
+int RealClient::commitPrefixSnapshot(const PrefixSnapshot &snapshot) {
+    if (!client_) return PyClient::commitPrefixSnapshot(snapshot);
+    return to_py_ret(client_->CommitPrefixSnapshot(snapshot));
 }
 
 int RealClient::matchPrefixSnapshot(const std::string &ids, uint32_t id_size,

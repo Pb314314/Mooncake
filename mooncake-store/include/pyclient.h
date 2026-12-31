@@ -586,14 +586,10 @@ class PyClient {
         const std::vector<std::string> &keys,
         const GrantLeasePolicy &policy = {}) = 0;
 
-    virtual std::vector<int> batchCommitPrefixSnapshot(
-        const std::vector<PrefixSnapshot> &snapshots) {
-        return std::vector<int>(snapshots.size(),
-                                toInt(ErrorCode::INVALID_PARAMS));
+    // See MasterService for both; negative only for an error.
+    virtual int commitPrefixSnapshot(const PrefixSnapshot &) {
+        return toInt(ErrorCode::INVALID_PARAMS);
     }
-    // How many of the first candidates end with the deepest one to resume from,
-    // `held` if none is past those the caller has the KV of. Negative only for
-    // an error.
     virtual int matchPrefixSnapshot(const std::string &, uint32_t,
                                     uint32_t /*held*/, bool) {
         return toInt(ErrorCode::INVALID_PARAMS);

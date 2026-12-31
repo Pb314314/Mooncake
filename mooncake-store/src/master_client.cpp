@@ -55,8 +55,8 @@ struct RpcNameTraits<&MasterRpcContract::BatchProbeKey> {
 };
 
 template <>
-struct RpcNameTraits<&MasterRpcContract::BatchCommitPrefixSnapshot> {
-    static constexpr const char* value = "BatchCommitPrefixSnapshot";
+struct RpcNameTraits<&MasterRpcContract::CommitPrefixSnapshot> {
+    static constexpr const char* value = "CommitPrefixSnapshot";
 };
 
 template <>
@@ -789,16 +789,15 @@ std::vector<tl::expected<bool, ErrorCode>> MasterClient::BatchProbeKey(
     return result;
 }
 
-std::vector<tl::expected<void, ErrorCode>>
-MasterClient::BatchCommitPrefixSnapshot(
-    const std::vector<PrefixSnapshot>& snapshots) {
-    ScopedVLogTimer timer(1, "MasterClient::BatchCommitPrefixSnapshot");
-    timer.LogRequest("snapshots_count=", snapshots.size());
+tl::expected<void, ErrorCode> MasterClient::CommitPrefixSnapshot(
+    const PrefixSnapshot& snapshot) {
+    ScopedVLogTimer timer(1, "MasterClient::CommitPrefixSnapshot");
+    timer.LogRequest("keys_count=", snapshot.keys.size(),
+                     ", state_keys_count=", snapshot.state_keys.size());
 
-    auto result =
-        invoke_batch_rpc<&MasterRpcContract::BatchCommitPrefixSnapshot, void>(
-            snapshots.size(), snapshots, tenant_id_.value());
-    timer.LogResponse("result=", result.size(), " snapshots");
+    auto result = invoke_rpc<&MasterRpcContract::CommitPrefixSnapshot, void>(
+        snapshot, tenant_id_.value());
+    timer.LogResponseExpected(result);
     return result;
 }
 

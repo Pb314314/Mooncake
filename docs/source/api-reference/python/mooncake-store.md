@@ -1882,7 +1882,7 @@ compatibility. `is_exist()`, `batch_is_exist()`, and `probe_key()` are unchanged
 
 ---
 
-#### batch_commit_prefix_snapshot()
+#### commit_prefix_snapshot()
 Tell the master which stored objects make up a *prefix snapshot*: a point of a
 prefix that a request can resume from. Needed for models that keep more than KV,
 such as recurrent states or attention windows. `match_prefix_snapshot()` then
@@ -1895,37 +1895,35 @@ A match returns a position, not key names. Name objects so that a caller can
 work the names out from the prefix alone.
 
 ```python
-def batch_commit_prefix_snapshot(
-    self, snapshots: List[Tuple[str, str, List[str], List[str], bool]]
-) -> List[int]
+def commit_prefix_snapshot(
+    self, id: str, parent: str, keys: List[str], state_keys: List[str], tip: bool
+) -> int
 ```
 
 **Parameters:**
-- `snapshots`: `(id, parent, keys, state_keys, tip)` tuples, a parent before its
-  children.
-  - `id` (str): Name of the snapshot, chosen by the caller. Two snapshots whose
-    objects cannot be used for each other, for example of two models or layouts,
-    need different ids. Committing an id again replaces the snapshot and keeps
-    its children; if that fails, the old one stays. The new `keys` and chain have
-    to cover the same KV, which is not checked.
-  - `parent` (str): Id of the snapshot before it on the same prefix, `""` for a
-    root.
-  - `keys`: What a resume here and at every later snapshot of the chain loads:
-    the KV objects added since the parent, or all from the start for a root.
-  - `state_keys`: What a resume loads for this point alone, such as recurrent
-    states or an attention window. Snapshots may share these. An object belongs
-    in `keys` or in `state_keys` for all snapshots, not in both. This is not
-    checked; an object in both may be evicted while the chain still needs it.
-    Do not put state objects in a group or with `prefix_positions`, which give
-    them an eviction order of their own.
-  - `tip` (bool): Whether the next snapshot replaces this one as the place to
-    resume, as each turn of a growing chat does. Pass `False` for a point that
-    several prefixes branch from, such as the end of a shared system prompt. It
-    decides what the store gives up first, never whether a result is correct.
+- `id` (str): Name of the snapshot, chosen by the caller. Two snapshots whose
+  objects cannot be used for each other, for example of two models or layouts,
+  need different ids. Committing an id again replaces the snapshot and keeps
+  its children; if that fails, the old one stays. The new `keys` and chain have
+  to cover the same KV, which is not checked.
+- `parent` (str): Id of the snapshot before it on the same prefix, `""` for a
+  root. Commit it first.
+- `keys`: What a resume here and at every later snapshot of the chain loads:
+  the KV objects added since the parent, or all from the start for a root.
+- `state_keys`: What a resume loads for this point alone, such as recurrent
+  states or an attention window. Snapshots may share these. An object belongs
+  in `keys` or in `state_keys` for all snapshots, not in both. This is not
+  checked; an object in both may be evicted while the chain still needs it.
+  Do not put state objects in a group or with `prefix_positions`, which give
+  them an eviction order of their own.
+- `tip` (bool): Whether the next snapshot replaces this one as the place to
+  resume, as each turn of a growing chat does. Pass `False` for a point that
+  several prefixes branch from, such as the end of a shared system prompt. It
+  decides what the store gives up first, never whether a result is correct.
 
 **Returns:**
-- `List[int]`: One code per snapshot. Each is committed as a whole or not at all,
-  and committing the same snapshot again is always safe.
+- `int`: The snapshot is committed as a whole or not at all, and committing the
+  same one again is always safe.
 
 | Code | Meaning | What to do |
 |---|---|---|
@@ -2001,9 +1999,8 @@ def match_prefix_snapshot(
 # Turn 1 ends at id "a", turn 2 of the same chat at id "b".
 store.put_batch(["kv1", "state1"], [kv1, state1])
 store.put_batch(["kv2", "state2"], [kv2, state2])
-codes = store.batch_commit_prefix_snapshot(
-    [("a", "", ["kv1"], ["state1"], True), ("b", "a", ["kv2"], ["state2"], True)]
-)
+store.commit_prefix_snapshot("a", "", ["kv1"], ["state1"], True)
+store.commit_prefix_snapshot("b", "a", ["kv2"], ["state2"], True)
 n = store.match_prefix_snapshot("abc", 1)
 if n < 0:
     ...  # failed: ask for each key instead

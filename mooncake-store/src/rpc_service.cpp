@@ -299,20 +299,19 @@ std::vector<tl::expected<bool, ErrorCode>> WrappedMasterService::BatchProbeKey(
         });
 }
 
-std::vector<tl::expected<void, ErrorCode>>
-WrappedMasterService::BatchCommitPrefixSnapshot(
-    const std::vector<PrefixSnapshot>& snapshots,
-    const std::string& tenant_id) {
-    ScopedVLogTimer timer(1, "BatchCommitPrefixSnapshot");
-    timer.LogRequest("snapshots_count=", snapshots.size());
+tl::expected<void, ErrorCode> WrappedMasterService::CommitPrefixSnapshot(
+    const PrefixSnapshot& snapshot, const std::string& tenant_id) {
+    ScopedVLogTimer timer(1, "CommitPrefixSnapshot");
+    timer.LogRequest("keys_count=", snapshot.keys.size(),
+                     ", state_keys_count=", snapshot.state_keys.size());
 
-    return WithRequestTenantBatch(
-        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
-                                               : TenantId::kDefaultValue,
-        snapshots.size(), [&](const TenantId& resolved_tenant_id) {
-            return master_service_.BatchCommitPrefixSnapshot(
-                snapshots, resolved_tenant_id);
-        });
+    return WithRequestTenant(master_service_.IsTenantQuotaEnabled()
+                                 ? std::string_view(tenant_id)
+                                 : TenantId::kDefaultValue,
+                             [&](const TenantId& resolved_tenant_id) {
+                                 return master_service_.CommitPrefixSnapshot(
+                                     snapshot, resolved_tenant_id);
+                             });
 }
 
 tl::expected<int32_t, ErrorCode> WrappedMasterService::MatchPrefixSnapshot(
@@ -2635,7 +2634,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
     MOONCAKE_REGISTER_POOLED_RPC(GetStorageConfig);
     MOONCAKE_REGISTER_POOLED_RPC(BatchExistKey);
     MOONCAKE_REGISTER_POOLED_RPC(BatchProbeKey);
-    MOONCAKE_REGISTER_POOLED_RPC(BatchCommitPrefixSnapshot);
+    MOONCAKE_REGISTER_POOLED_RPC(CommitPrefixSnapshot);
     MOONCAKE_REGISTER_POOLED_RPC(MatchPrefixSnapshot);
     MOONCAKE_REGISTER_POOLED_RPC(MountLocalDiskSegment);
     MOONCAKE_REGISTER_POOLED_RPC(UnmountLocalDiskSegment);

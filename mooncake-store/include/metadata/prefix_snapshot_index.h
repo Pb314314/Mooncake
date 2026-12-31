@@ -69,8 +69,6 @@ class PrefixSnapshotIndex {
     // if it was dropped and had one.
     Ref EraseLeaf(const Ref& leaf);
 
-    [[nodiscard]] size_t Size() const;
-
    private:
     struct Node {
         Ref snapshot;

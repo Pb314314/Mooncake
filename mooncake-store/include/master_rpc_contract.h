@@ -48,8 +48,8 @@ class MasterRpcContract {
         const GrantLeasePolicy& policy, const std::vector<std::string>& keys,
         const std::string& tenant_id = "default");
 
-    std::vector<tl::expected<void, ErrorCode>> BatchCommitPrefixSnapshot(
-        const std::vector<PrefixSnapshot>& snapshots,
+    tl::expected<void, ErrorCode> CommitPrefixSnapshot(
+        const PrefixSnapshot& snapshot,
         const std::string& tenant_id = "default");
 
     tl::expected<int32_t, ErrorCode> MatchPrefixSnapshot(
@@ -446,7 +446,7 @@ MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(ProbeKey);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(CalcCacheStats);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchExistKey);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchProbeKey);
-MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchCommitPrefixSnapshot);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(CommitPrefixSnapshot);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(MatchPrefixSnapshot);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchQueryIp);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(BatchReplicaClear);

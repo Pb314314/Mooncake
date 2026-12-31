@@ -197,8 +197,8 @@ class MasterClient {
         const std::vector<std::string>& object_keys,
         const GrantLeasePolicy& policy = {});
 
-    [[nodiscard]] std::vector<tl::expected<void, ErrorCode>>
-    BatchCommitPrefixSnapshot(const std::vector<PrefixSnapshot>& snapshots);
+    [[nodiscard]] tl::expected<void, ErrorCode> CommitPrefixSnapshot(
+        const PrefixSnapshot& snapshot);
 
     [[nodiscard]] tl::expected<int32_t, ErrorCode> MatchPrefixSnapshot(
         const std::string& ids, uint32_t id_size, uint32_t held, bool lease);

@@ -3951,30 +3951,23 @@ NB_MODULE(_store, m) {
             "leases the last all-1 group of candidate_size results; failed "
             "candidates may retain partial leases after a concurrent eviction.")
         .def(
-            "batch_commit_prefix_snapshot",
-            [](MooncakeStorePyWrapper &self,
-               std::vector<std::tuple<std::string, std::string,
-                                      std::vector<std::string>,
-                                      std::vector<std::string>, bool>>
-                   items) {
-                std::vector<PrefixSnapshot> snapshots;
-                snapshots.reserve(items.size());
-                for (auto &[id, parent, keys, state_keys, tip] : items) {
-                    snapshots.push_back({std::move(id), std::move(parent),
-                                         std::move(keys), std::move(state_keys),
-                                         tip});
-                }
+            "commit_prefix_snapshot",
+            [](MooncakeStorePyWrapper &self, std::string id, std::string parent,
+               std::vector<std::string> keys,
+               std::vector<std::string> state_keys, bool tip) {
                 if (!self.is_client_initialized()) {
-                    return std::vector<int>(
-                        snapshots.size(), to_py_ret(ErrorCode::INVALID_PARAMS));
+                    return to_py_ret(ErrorCode::INVALID_PARAMS);
                 }
+                const PrefixSnapshot snapshot{std::move(id), std::move(parent),
+                                              std::move(keys),
+                                              std::move(state_keys), tip};
                 py::gil_scoped_release release;
-                return self.store_->batchCommitPrefixSnapshot(snapshots);
+                return self.store_->commitPrefixSnapshot(snapshot);
             },
-            py::arg("snapshots"),
-            "Commit prefix snapshots, a parent before its children, each as "
-            "(id, parent, keys, state_keys, tip) with parent \"\" for a root. "
-            "Returns 0 or a negative error code per snapshot.")
+            py::arg("id"), py::arg("parent"), py::arg("keys"),
+            py::arg("state_keys"), py::arg("tip"),
+            "Commit a prefix snapshot after its parent (\"\" for a root). "
+            "Returns 0 or a negative error code.")
         .def(
             "match_prefix_snapshot",
             [](MooncakeStorePyWrapper &self, const std::string &ids,

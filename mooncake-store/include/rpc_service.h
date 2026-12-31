@@ -66,8 +66,8 @@ class WrappedMasterService {
         const GrantLeasePolicy& policy, const std::vector<std::string>& keys,
         const std::string& tenant_id = "default");
 
-    std::vector<tl::expected<void, ErrorCode>> BatchCommitPrefixSnapshot(
-        const std::vector<PrefixSnapshot>& snapshots,
+    tl::expected<void, ErrorCode> CommitPrefixSnapshot(
+        const PrefixSnapshot& snapshot,
         const std::string& tenant_id = "default");
 
     tl::expected<int32_t, ErrorCode> MatchPrefixSnapshot(

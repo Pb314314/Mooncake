@@ -717,24 +717,11 @@ class Client {
         const std::vector<std::string>& keys,
         const GrantLeasePolicy& policy = {});
 
-    /**
-     * @brief Commit prefix snapshots, a parent before its children.
-     * @return Per snapshot: OBJECT_NOT_FOUND if one of its objects, its parent
-     *         or KV of the parent's chain is not readable
-     */
-    std::vector<tl::expected<void, ErrorCode>> BatchCommitPrefixSnapshot(
-        const std::vector<PrefixSnapshot>& snapshots) {
-        return master_client_.BatchCommitPrefixSnapshot(snapshots);
+    // See MasterService for both.
+    tl::expected<void, ErrorCode> CommitPrefixSnapshot(
+        const PrefixSnapshot& snapshot) {
+        return master_client_.CommitPrefixSnapshot(snapshot);
     }
-
-    /**
-     * @brief Find the deepest snapshot a request can resume from.
-     * @param ids Candidate ids of `id_size` bytes, packed shallow to deep
-     * @param held How many of the first candidates the caller has the KV of
-     * @param lease Whether to lease the objects a resume loads
-     * @return How many of the first candidates end with it, `held` if none is
-     *         deeper
-     */
     tl::expected<int32_t, ErrorCode> MatchPrefixSnapshot(const std::string& ids,
                                                          uint32_t id_size,
                                                          uint32_t held,

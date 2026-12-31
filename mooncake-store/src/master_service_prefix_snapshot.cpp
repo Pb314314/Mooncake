@@ -53,66 +53,40 @@ void MasterService::EraseIfDead(metadata::Namespace& ns,
     }
 }
 
-std::vector<tl::expected<void, ErrorCode>>
-MasterService::BatchCommitPrefixSnapshot(
-    const std::vector<PrefixSnapshot>& snapshots, const TenantId& tenant_id) {
-    if (snapshots_lost_) {
-        return {snapshots.size(), tl::make_unexpected(
-                                      ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS)};
+tl::expected<void, ErrorCode> MasterService::CommitPrefixSnapshot(
+    const PrefixSnapshot& snapshot, const TenantId& tenant_id) {
+    if (snapshot.id.empty() ||
+        (snapshot.keys.empty() && snapshot.state_keys.empty())) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    std::vector<tl::expected<void, ErrorCode>> results(
-        snapshots.size(), tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND));
+    if (snapshots_lost_) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    const auto not_found = tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     metadata::Namespace* ns =
         namespaces_.Lookup(ResolveRequestTenantId(tenant_id));
-    if (ns == nullptr) return results;
+    if (ns == nullptr) return not_found;
 
     // A commit is a read of the whole chain, with the lease of one: a snapshot
     // ranked below its ancestors would be evicted first and strand their KV.
     const auto deadline = MakeReadLeaseDeadline(/*grant_lease=*/true);
-    const auto chain_of = [&](const std::string& id) {
-        return ns->snapshots.Chain(id, id.size(), 1);
-    };
-    std::string_view last;  // the last commit that succeeded; its chain is read
-    const auto read = [&](const auto& chain) {
-        const auto done = std::ranges::find_if(
-            chain, [&](const auto& step) { return step.snapshot->id == last; });
-        return !chain.empty() &&
-               std::all_of(done == chain.end() ? chain.begin() : done + 1,
-                           chain.end(), [&](const auto& step) {
-                               return ReadAll(*ns, step.snapshot->keys,
-                                              deadline);
-                           });
-    };
-    for (size_t i = 0; i < snapshots.size(); ++i) {
-        const PrefixSnapshot& snapshot = snapshots[i];
-        if (snapshot.id.empty() ||
-            (snapshot.keys.empty() && snapshot.state_keys.empty())) {
-            results[i] = tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-            continue;
+    if (!ReadAll(*ns, snapshot.state_keys, deadline)) return not_found;
+    if (!snapshot.parent.empty()) {
+        const auto chain =
+            ns->snapshots.Chain(snapshot.parent, snapshot.parent.size(), 1);
+        if (chain.empty() || !std::ranges::all_of(chain, [&](const auto& step) {
+                return ReadAll(*ns, step.snapshot->keys, deadline);
+            })) {
+            return not_found;
         }
-        if (!ReadAll(*ns, snapshot.state_keys, deadline)) continue;
-        const auto old = chain_of(snapshot.id);
-        if (read(old) && *old.back().snapshot == snapshot) {
-            // Its states may be new objects, which start out unranked.
-            SyncSnapshotRank(*ns, snapshot);
-            if (chain_of(snapshot.id).empty()) continue;  // trimmed meanwhile
-        } else {
-            if (!snapshot.parent.empty() && !read(chain_of(snapshot.parent))) {
-                continue;
-            }
-            if (!ReadAll(*ns, snapshot.keys, deadline)) continue;
-            const auto committed = ns->snapshots.Commit(snapshot);
-            if (!committed) continue;
-            for (const auto& ref : committed->changed) {
-                SyncSnapshotRank(*ns, *ref);
-            }
-            for (const auto& leaf : committed->leaves) EraseIfDead(*ns, leaf);
-        }
-        last = snapshot.id;
-        results[i] = {};
     }
-    return results;
+    if (!ReadAll(*ns, snapshot.keys, deadline)) return not_found;
+    const auto committed = ns->snapshots.Commit(snapshot);
+    if (!committed) return not_found;
+    for (const auto& ref : committed->changed) SyncSnapshotRank(*ns, *ref);
+    for (const auto& leaf : committed->leaves) EraseIfDead(*ns, leaf);
+    return {};
 }
 
 tl::expected<int32_t, ErrorCode> MasterService::MatchPrefixSnapshot(

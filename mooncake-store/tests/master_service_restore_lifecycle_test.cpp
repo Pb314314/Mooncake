@@ -161,9 +161,8 @@ TEST_F(MasterServiceTest, LifecycleSuccessfulRestoreReturnsToInitUntilStart) {
                   .error());
     EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS,
               service
-                  .BatchCommitPrefixSnapshot(
-                      {{"a", "", {"restored_key"}, {}, true}},
-                      TenantId::Default())[0]
+                  .CommitPrefixSnapshot({"a", "", {"restored_key"}, {}, true},
+                                        TenantId::Default())
                   .error());
 
     ASSERT_EQ(ErrorCode::OK, service.Start());

@@ -346,19 +346,18 @@ class MasterService {
         const TenantId& tenant_id);
 
     /**
-     * @brief Commit prefix snapshots, a parent before its children. Each is
-     *        all or nothing. Committing an id again replaces it.
-     * @return Per snapshot: OBJECT_NOT_FOUND if one of its objects, its parent
-     *         or KV of the parent's chain is not readable, or if the parent is
-     *         below it; INVALID_PARAMS without an id or without objects. A
-     *         parent committed before may be gone, so a caller matches again
-     *         rather than relying on past commits.
+     * @brief Commit a prefix snapshot after its parent, all or nothing.
+     *        Committing an id again replaces it.
+     * @return OBJECT_NOT_FOUND if one of its objects, its parent or KV of the
+     *         parent's chain is not readable, or if the parent is below it;
+     *         INVALID_PARAMS without an id or without objects. A parent
+     *         committed before may be gone, so a caller matches again rather
+     *         than relying on past commits.
      *         UNAVAILABLE_IN_CURRENT_STATUS from a master promoted with the
      *         objects of a standby, as for a match.
      */
-    std::vector<tl::expected<void, ErrorCode>> BatchCommitPrefixSnapshot(
-        const std::vector<PrefixSnapshot>& snapshots,
-        const TenantId& tenant_id);
+    tl::expected<void, ErrorCode> CommitPrefixSnapshot(
+        const PrefixSnapshot& snapshot, const TenantId& tenant_id);
 
     /**
      * @brief The deepest snapshot a request can resume from.

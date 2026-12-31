@@ -136,10 +136,5 @@ PrefixSnapshotIndex::Ref PrefixSnapshotIndex::EraseLeaf(const Ref& leaf) {
     return left;
 }
 
-size_t PrefixSnapshotIndex::Size() const {
-    std::shared_lock lock(lock_);
-    return nodes_.size();
-}
-
 }  // namespace metadata
 }  // namespace mooncake

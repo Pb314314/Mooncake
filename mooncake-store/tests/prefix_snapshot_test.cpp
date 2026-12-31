@@ -28,8 +28,7 @@ class PrefixSnapshotTest : public MasterServiceTest {
         return {id, parent, {"k:" + id}, {"s:" + id}, tip};
     }
     ErrorCode Commit(const PrefixSnapshot& snapshot) {
-        const auto result =
-            service_->BatchCommitPrefixSnapshot({snapshot}, tenant_)[0];
+        const auto result = service_->CommitPrefixSnapshot(snapshot, tenant_);
         return result ? ErrorCode::OK : result.error();
     }
     void PutAndCommit(const std::string& id, const std::string& parent,
@@ -50,11 +49,6 @@ class PrefixSnapshotTest : public MasterServiceTest {
     }
     void Evict(double ratio) {
         MasterServiceTestPeer(*service_).RunBatchEvictForTesting(ratio, ratio);
-    }
-    size_t Snapshots() {
-        return MasterServiceTestPeer(*service_)
-            .GetOrCreateNamespace(tenant_)
-            .snapshots.Size();
     }
     // Eviction ranks reads in buckets of 100 ms.
     static void NextRank() {
@@ -284,7 +278,16 @@ TEST_F(PrefixSnapshotTest, DeadSnapshotsDoNotAccumulate) {
         PutAndCommit(id, "");
         if (i >= 10) Remove("s:n" + std::to_string(i - 10));
     }
-    EXPECT_LE(Snapshots(), 40);
+    const auto& index = MasterServiceTestPeer(*service_)
+                            .GetOrCreateNamespace(tenant_)
+                            .snapshots;
+    int left = 0;
+    for (int i = 0; i < 2000; ++i) {
+        const std::string id = "n" + std::to_string(i);
+        left += !index.Chain(id, id.size(), 1).empty();
+    }
+    EXPECT_GE(left, 10);
+    EXPECT_LE(left, 40);
 }
 
 TEST_F(PrefixSnapshotTest, ACommitNamesTheParentItLeft) {
@@ -360,8 +363,8 @@ TEST_F(PrefixSnapshotTest, CommitsMatchesAndEvictionRunTogether) {
                         }
                     }
                 }
-                service_->BatchCommitPrefixSnapshot(
-                    {Make(root, ""), Make(id, root)}, tenant_);
+                (void)Commit(Make(root, ""));
+                (void)Commit(Make(id, root));
                 (void)service_->MatchPrefixSnapshot(id, id.size(), 0, true,
                                                     tenant_);
             }

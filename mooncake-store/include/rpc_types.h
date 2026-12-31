@@ -516,8 +516,6 @@ struct PrefixSnapshot {
     // Whether the next snapshot replaces this one as the place to resume, as in
     // a growing chat. False for a point that several prefixes branch from.
     bool tip = false;
-
-    bool operator==(const PrefixSnapshot&) const = default;
 };
 YLT_REFL(PrefixSnapshot, id, parent, keys, state_keys, tip);
 
