@@ -1,5 +1,6 @@
 // MasterService's side of prefix snapshots: it reads, leases and ranks the
-// objects that metadata::PrefixSnapshotIndex names.
+// objects that metadata::PrefixSnapshotIndex names, the last as
+// metadata::SnapshotEvictionPolicy says.
 
 #include <algorithm>
 #include <chrono>
@@ -25,14 +26,17 @@ bool MasterService::ReadAll(
     return readable == keys.size();
 }
 
-void MasterService::SyncSnapshotRank(metadata::Namespace& ns,
-                                     const PrefixSnapshot& snapshot) {
-    for (const std::string& key : snapshot.state_keys) {
-        const auto guard = ns.objects.Write(key);
-        if (!guard) continue;
-        // Asked under the key's lock, so the last of several racing commits
-        // files the state by the tree they all left.
-        ns.SetEvictFirst(*guard, !ns.snapshots.Needed(key));
+void MasterService::ApplySnapshotChanges(
+    metadata::Namespace& ns,
+    const std::vector<metadata::PrefixSnapshotIndex::Change>& changes) {
+    for (const auto& snapshot : ns.snapshot_policy.Apply(changes)) {
+        for (const std::string& key : snapshot->state_keys) {
+            const auto guard = ns.objects.Write(key);
+            if (!guard) continue;
+            // Asked under the key's lock, so the last of several racing commits
+            // files the state by the tree they all left.
+            ns.SetEvictFirst(*guard, ns.snapshot_policy.EvictFirst(key));
+        }
     }
 }
 
@@ -40,9 +44,10 @@ void MasterService::EraseIfDead(metadata::Namespace& ns,
                                 metadata::PrefixSnapshotIndex::Ref leaf) {
     while (leaf && !(ReadAll(ns, leaf->state_keys, std::nullopt) &&
                      ReadAll(ns, leaf->keys, std::nullopt))) {
-        const auto dead = std::exchange(leaf, ns.snapshots.EraseLeaf(leaf));
-        SyncSnapshotRank(ns, *dead);
-        if (leaf) SyncSnapshotRank(ns, *leaf);
+        const auto changes = ns.snapshots.EraseLeaf(leaf);
+        ApplySnapshotChanges(ns, changes);
+        // The parent, if it had one.
+        leaf = changes.size() > 1 ? changes.back().snapshot : nullptr;
     }
 }
 
@@ -76,7 +81,7 @@ tl::expected<void, ErrorCode> MasterService::CommitPrefixSnapshot(
     if (!ReadAll(*ns, snapshot.keys, deadline)) return not_found;
     const auto committed = ns->snapshots.Commit(snapshot);
     if (!committed) return not_found;
-    for (const auto& ref : committed->changed) SyncSnapshotRank(*ns, *ref);
+    ApplySnapshotChanges(*ns, committed->changes);
     for (const auto& leaf : committed->leaves) EraseIfDead(*ns, leaf);
     return {};
 }

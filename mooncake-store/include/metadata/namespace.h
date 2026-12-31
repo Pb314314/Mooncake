@@ -31,6 +31,7 @@
 #include "metadata/object_route.h"
 #include "metadata/object_view.h"
 #include "metadata/prefix_snapshot_index.h"
+#include "metadata/snapshot_eviction_policy.h"
 #include "tenant_id.h"
 #include "types.h"
 
@@ -63,6 +64,7 @@ class Namespace final : private route::RouteObserver {
 
     // The prefix snapshots committed over those objects.
     PrefixSnapshotIndex snapshots;
+    SnapshotEvictionPolicy snapshot_policy;
 
     const TenantId& id() const { return id_; }
 

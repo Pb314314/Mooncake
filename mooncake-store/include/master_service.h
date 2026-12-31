@@ -2205,10 +2205,11 @@ class MasterService {
                  const std::vector<std::string>& keys,
                  std::optional<std::chrono::system_clock::time_point>
                      lease_deadline) const;
-    // Files the states no snapshot needs any more for eviction ahead of
-    // everything else, and the others by their last read.
-    void SyncSnapshotRank(metadata::Namespace& ns,
-                          const PrefixSnapshot& snapshot);
+    // Tells the eviction policy what changed in the tree, and ranks the states
+    // it answers with.
+    void ApplySnapshotChanges(
+        metadata::Namespace& ns,
+        const std::vector<metadata::PrefixSnapshotIndex::Change>& changes);
     // Drops `leaf` if objects of it are gone, and then its parent likewise.
     void EraseIfDead(metadata::Namespace& ns,
                      metadata::PrefixSnapshotIndex::Ref leaf);

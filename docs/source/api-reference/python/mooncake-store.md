@@ -1934,7 +1934,7 @@ def commit_prefix_snapshot(
 
 A commit leases the KV of the whole chain and the states of the snapshot. Keep
 `default_kv_lease_ttl` well below the time in which the store replaces its
-content, for example a quarter: leased objects cannot be evicted, so with a long
+content, for example a fifth: leased objects cannot be evicted, so with a long
 lease hits drop, and in the end puts fail.
 
 A failed commit loses nothing but this resume point. The store may drop objects

@@ -13,33 +13,12 @@ const PrefixSnapshotIndex::Node* PrefixSnapshotIndex::Find(
     return it == nodes_.end() ? nullptr : &it->second;
 }
 
-void PrefixSnapshotIndex::Count(Node& node, bool needed, Changes& changes) {
-    if (node.counted == needed) return;
-    node.counted = needed;
-    changes.emplace_back(node.snapshot, needed ? 1 : -1);
-}
-
-void PrefixSnapshotIndex::Apply(const Changes& changes) {
-    for (const int32_t now : {1, -1}) {
-        for (const auto& [snapshot, change] : changes) {
-            if (change != now) continue;
-            for (const std::string& key : snapshot->state_keys) {
-                NeededShard& shard = ShardOf(key);
-                std::lock_guard lock(shard.lock);
-                const auto it = shard.counts.try_emplace(key, 0).first;
-                if ((it->second += change) == 0) shard.counts.erase(key);
-            }
-        }
-    }
-}
-
 std::optional<PrefixSnapshotIndex::Committed> PrefixSnapshotIndex::Commit(
     PrefixSnapshot value) {
     const auto snapshot =
         std::make_shared<const PrefixSnapshot>(std::move(value));
-    Changes changes;
-    changes.reserve(4);
-    Committed result{.changed = {snapshot}, .leaves = {}};
+    Committed result;
+    result.changes.reserve(4);
     result.leaves.reserve(2);
     std::unique_lock lock(lock_);
     Node* parent = nullptr;
@@ -54,26 +33,30 @@ std::optional<PrefixSnapshotIndex::Committed> PrefixSnapshotIndex::Commit(
     }
     const auto [it, added] = nodes_.try_emplace(snapshot->id);
     Node& node = it->second;
-    if (added) node.walk = walk_.insert(walk_.end(), &node);
-    Count(node, false, changes);
-    Node* const old_parent = std::exchange(node.parent, parent);
+    auto& changes = result.changes;
+    if (added) {
+        node.walk = walk_.insert(walk_.end(), &node);
+    } else {
+        changes.push_back({node.snapshot, node.children, std::nullopt});
+    }
+    changes.push_back({snapshot, std::nullopt, node.children});
     node.snapshot = snapshot;
-    if (old_parent) --old_parent->children;
-    if (parent) ++parent->children;
-    Recount(node, changes);
-    if (old_parent) Recount(*old_parent, changes);
-    if (parent) Recount(*parent, changes);
+    Node* const old_parent = std::exchange(node.parent, parent);
+    if (old_parent != parent) {
+        if (old_parent) {
+            changes.push_back(
+                SetChildren(*old_parent, old_parent->children - 1));
+        }
+        if (parent) {
+            changes.push_back(SetChildren(*parent, parent->children + 1));
+        }
+    }
     // Two steps of an endless walk over all snapshots. A commit adds one, so
     // the dead cannot outgrow the live.
     for (int i = 0; i < 2; ++i) {
         walk_.splice(walk_.end(), walk_, walk_.begin());
         const Node* const next = walk_.back();
         if (next->children == 0) result.leaves.push_back(next->snapshot);
-    }
-    lock.unlock();
-    Apply(changes);
-    for (auto& [changed, _] : changes) {
-        if (changed != snapshot) result.changed.push_back(std::move(changed));
     }
     return result;
 }
@@ -102,34 +85,22 @@ std::vector<PrefixSnapshotIndex::Ref> PrefixSnapshotIndex::Chain(
     return chain;
 }
 
-bool PrefixSnapshotIndex::Needed(std::string_view state_key) const {
-    NeededShard& shard = ShardOf(state_key);
-    std::lock_guard lock(shard.lock);
-    const auto it = shard.counts.find(state_key);
-    return it != shard.counts.end() && it->second > 0;
-}
-
-PrefixSnapshotIndex::Ref PrefixSnapshotIndex::EraseLeaf(const Ref& leaf) {
-    Changes changes;
+std::vector<PrefixSnapshotIndex::Change> PrefixSnapshotIndex::EraseLeaf(
+    const Ref& leaf) {
+    std::vector<Change> changes;
     changes.reserve(2);
     std::unique_lock lock(lock_);
     const auto it = nodes_.find(leaf->id);
     if (it == nodes_.end() || it->second.snapshot != leaf ||
         it->second.children != 0) {
-        return nullptr;
+        return changes;
     }
     Node* const parent = it->second.parent;
-    Count(it->second, false, changes);
+    changes.push_back({leaf, 0, std::nullopt});
     walk_.erase(it->second.walk);
     nodes_.erase(leaf->id);
-    if (parent) {
-        --parent->children;
-        Recount(*parent, changes);
-    }
-    const Ref left = parent ? parent->snapshot : nullptr;
-    lock.unlock();
-    Apply(changes);
-    return left;
+    if (parent) changes.push_back(SetChildren(*parent, parent->children - 1));
+    return changes;
 }
 
 }  // namespace metadata
