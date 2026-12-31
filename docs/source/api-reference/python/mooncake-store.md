@@ -1932,7 +1932,9 @@ def commit_prefix_snapshot(
 | `-1010` (`UNAVAILABLE_IN_CURRENT_STATUS`) | The master took over the objects of a failed one, but not its snapshots. There are none until a master starts without objects | Go on without snapshots |
 | other negative | The request failed; the snapshot may or may not be committed | Commit again later |
 
-A commit takes no lease.
+A commit protects nothing from eviction: its objects can be evicted right after
+it, or while it runs, so `0` does not promise a later match. To protect what a
+request is about to load, match with `lease=True`.
 
 A failed commit loses nothing but this resume point. The store may drop objects
 and snapshots at any time, and a restarted master knows no snapshots, so do not

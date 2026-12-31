@@ -143,7 +143,9 @@ TEST_F(PrefixSnapshotTest, ACommitTakesNoLease) {
     PutAndCommit("a", "");
     PutAndCommit("b", "a");
     Evict(1.0);
-    EXPECT_EQ(Match("ab"), 0);
+    for (const auto* key : {"k:a", "s:a", "k:b", "s:b"}) {
+        EXPECT_FALSE(Exists(key)) << key;
+    }
 }
 
 TEST_F(PrefixSnapshotTest, CommitIsAllOrNothing) {

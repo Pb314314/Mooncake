@@ -2204,7 +2204,7 @@ class MasterService {
     bool ReadAll(const metadata::Namespace& ns,
                  const std::vector<std::string>& keys,
                  std::optional<std::chrono::system_clock::time_point>
-                     lease_deadline) const;
+                     lease_deadline = std::nullopt) const;
     // Tells the eviction policy what changed in the tree, and ranks the states
     // it answers with.
     void ApplySnapshotChanges(

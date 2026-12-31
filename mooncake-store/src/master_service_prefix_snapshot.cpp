@@ -42,8 +42,8 @@ void MasterService::ApplySnapshotChanges(
 
 void MasterService::EraseIfDead(metadata::Namespace& ns,
                                 metadata::PrefixSnapshotIndex::Ref leaf) {
-    while (leaf && !(ReadAll(ns, leaf->state_keys, std::nullopt) &&
-                     ReadAll(ns, leaf->keys, std::nullopt))) {
+    while (leaf &&
+           !(ReadAll(ns, leaf->state_keys) && ReadAll(ns, leaf->keys))) {
         const auto changes = ns.snapshots.EraseLeaf(leaf);
         ApplySnapshotChanges(ns, changes);
         // The parent, if it had one.
@@ -66,18 +66,18 @@ tl::expected<void, ErrorCode> MasterService::CommitPrefixSnapshot(
         namespaces_.Lookup(ResolveRequestTenantId(tenant_id));
     if (ns == nullptr) return not_found;
 
-    // No lease: a store that is replaced within a few leases would have nothing
-    // left to evict.
-    if (!ReadAll(*ns, snapshot.state_keys, std::nullopt)) return not_found;
+    // No lease: it would cover the whole chain, and with a long lease a small
+    // store would have too little left to evict.
+    if (!ReadAll(*ns, snapshot.state_keys)) return not_found;
     if (!snapshot.parent.empty()) {
         const auto chain = ns->snapshots.Chain(snapshot.parent);
         if (chain.empty() || !std::ranges::all_of(chain, [&](const auto& step) {
-                return ReadAll(*ns, step->keys, std::nullopt);
+                return ReadAll(*ns, step->keys);
             })) {
             return not_found;
         }
     }
-    if (!ReadAll(*ns, snapshot.keys, std::nullopt)) return not_found;
+    if (!ReadAll(*ns, snapshot.keys)) return not_found;
     const auto committed = ns->snapshots.Commit(snapshot);
     if (!committed) return not_found;
     ApplySnapshotChanges(*ns, committed->changes);
@@ -115,8 +115,7 @@ tl::expected<int32_t, ErrorCode> MasterService::MatchPrefixSnapshot(
     for (const auto& [snapshot, i] : ns->snapshots.Known(ids, id_size, held)) {
         // Asked without a lease first: most candidates have lost a state, and
         // the rest of their states should not be kept.
-        if (broken.contains(snapshot) ||
-            !ReadAll(*ns, snapshot->state_keys, std::nullopt)) {
+        if (broken.contains(snapshot) || !ReadAll(*ns, snapshot->state_keys)) {
             continue;
         }
         const auto chain = ns->snapshots.Chain(snapshot->id);
