@@ -3971,20 +3971,17 @@ NB_MODULE(_store, m) {
         .def(
             "match_prefix_snapshot",
             [](MooncakeStorePyWrapper &self, const std::string &ids,
-               uint32_t id_size, uint32_t held, bool lease) {
+               uint32_t id_size, bool lease) {
                 if (!self.is_client_initialized()) {
                     return to_py_ret(ErrorCode::INVALID_PARAMS);
                 }
                 py::gil_scoped_release release;
-                return self.store_->matchPrefixSnapshot(ids, id_size, held,
-                                                        lease);
+                return self.store_->matchPrefixSnapshot(ids, id_size, lease);
             },
-            py::arg("ids"), py::arg("id_size"), py::arg("held") = 0,
-            py::arg("lease") = true,
+            py::arg("ids"), py::arg("id_size"), py::arg("lease") = true,
             "How many of the candidate ids, packed shallow to deep, end with "
-            "the deepest snapshot to resume from; `held`, the number the "
-            "caller has the KV of, if none is deeper. Negative only for an "
-            "error. A lease covers the objects a resume loads.")
+            "the deepest snapshot to resume from; 0 if there is none. Negative "
+            "only for an error. A lease covers the objects a resume loads.")
         .def(
             "create_key_prober",
             [](MooncakeStorePyWrapper &self,

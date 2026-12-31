@@ -5,9 +5,9 @@
 // its parent. It is usable while its states and the KV of its whole chain are
 // readable.
 //
-// The index only knows names. It holds no object, so eviction needs nothing
-// from it: the caller asks the object route what is still readable. It reports
-// how its shape changes and gives that no meaning. Its lock is a leaf.
+// The index only knows names and holds no object; the caller finds out what is
+// still readable. It reports how its shape changes and gives that no meaning.
+// Its lock is a leaf.
 
 #include <cstddef>
 #include <cstdint>
@@ -43,18 +43,17 @@ class PrefixSnapshotIndex {
     // Over many commits every leaf has its turn in the update.
     [[nodiscard]] std::optional<Update> Commit(PrefixSnapshot snapshot);
 
-    // The known ones of the candidates from `first` on, deepest first, each
-    // with its place in `ids`. `ids` packs candidates of `id_size` bytes,
-    // shallow to deep.
+    // The known ones of the candidates, deepest first, each with its place in
+    // `ids`, which packs candidates of `id_size` bytes, shallow to deep.
     [[nodiscard]] std::vector<std::pair<PrefixSnapshotRef, size_t>> Known(
-        std::string_view ids, size_t id_size, size_t first) const;
+        std::string_view ids, size_t id_size) const;
 
     // The snapshots from the root to `id`; empty if it is unknown.
     [[nodiscard]] std::vector<PrefixSnapshotRef> Chain(
         std::string_view id) const;
 
-    // Drops `leaf` unless it was committed again or got a child. The update
-    // names its parent if that is a leaf now.
+    // Drops `leaf` unless it is gone, was committed again or got a child. The
+    // update names its parent if that is a leaf now.
     [[nodiscard]] Update EraseLeaf(const PrefixSnapshotRef& leaf);
 
    private:

@@ -201,7 +201,7 @@ class MasterClient {
         const PrefixSnapshot& snapshot);
 
     [[nodiscard]] tl::expected<int32_t, ErrorCode> MatchPrefixSnapshot(
-        const std::string& ids, uint32_t id_size, uint32_t held, bool lease);
+        const std::string& ids, uint32_t id_size, bool lease);
 
     /**
      * @brief Calculate Store-observed cache reuse metrics

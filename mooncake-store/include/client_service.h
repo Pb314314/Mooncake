@@ -724,9 +724,8 @@ class Client {
     }
     tl::expected<int32_t, ErrorCode> MatchPrefixSnapshot(const std::string& ids,
                                                          uint32_t id_size,
-                                                         uint32_t held,
                                                          bool lease) {
-        return master_client_.MatchPrefixSnapshot(ids, id_size, held, lease);
+        return master_client_.MatchPrefixSnapshot(ids, id_size, lease);
     }
 
     /**

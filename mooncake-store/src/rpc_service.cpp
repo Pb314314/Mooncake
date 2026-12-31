@@ -315,19 +315,18 @@ tl::expected<void, ErrorCode> WrappedMasterService::CommitPrefixSnapshot(
 }
 
 tl::expected<int32_t, ErrorCode> WrappedMasterService::MatchPrefixSnapshot(
-    const std::string& ids, uint32_t id_size, uint32_t held, bool lease,
+    const std::string& ids, uint32_t id_size, bool lease,
     const std::string& tenant_id) {
     ScopedVLogTimer timer(1, "MatchPrefixSnapshot");
-    timer.LogRequest("ids_size=", ids.size(), ", id_size=", id_size,
-                     ", held=", held);
+    timer.LogRequest("ids_size=", ids.size(), ", id_size=", id_size);
 
-    return WithRequestTenant(
-        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
-                                               : TenantId::kDefaultValue,
-        [&](const TenantId& resolved_tenant_id) {
-            return master_service_.MatchPrefixSnapshot(
-                ids, id_size, held, lease, resolved_tenant_id);
-        });
+    return WithRequestTenant(master_service_.IsTenantQuotaEnabled()
+                                 ? std::string_view(tenant_id)
+                                 : TenantId::kDefaultValue,
+                             [&](const TenantId& resolved_tenant_id) {
+                                 return master_service_.MatchPrefixSnapshot(
+                                     ids, id_size, lease, resolved_tenant_id);
+                             });
 }
 
 tl::expected<

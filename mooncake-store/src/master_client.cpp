@@ -802,13 +802,12 @@ tl::expected<void, ErrorCode> MasterClient::CommitPrefixSnapshot(
 }
 
 tl::expected<int32_t, ErrorCode> MasterClient::MatchPrefixSnapshot(
-    const std::string& ids, uint32_t id_size, uint32_t held, bool lease) {
+    const std::string& ids, uint32_t id_size, bool lease) {
     ScopedVLogTimer timer(1, "MasterClient::MatchPrefixSnapshot");
-    timer.LogRequest("ids_size=", ids.size(), ", id_size=", id_size,
-                     ", held=", held);
+    timer.LogRequest("ids_size=", ids.size(), ", id_size=", id_size);
 
     auto result = invoke_rpc<&MasterRpcContract::MatchPrefixSnapshot, int32_t>(
-        ids, id_size, held, lease, tenant_id_.value());
+        ids, id_size, lease, tenant_id_.value());
     timer.LogResponseExpected(result);
     return result;
 }

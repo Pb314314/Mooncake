@@ -3406,10 +3406,9 @@ int RealClient::commitPrefixSnapshot(const PrefixSnapshot &snapshot) {
 }
 
 int RealClient::matchPrefixSnapshot(const std::string &ids, uint32_t id_size,
-                                    uint32_t held, bool lease) {
-    if (!client_)
-        return PyClient::matchPrefixSnapshot(ids, id_size, held, lease);
-    const auto result = client_->MatchPrefixSnapshot(ids, id_size, held, lease);
+                                    bool lease) {
+    if (!client_) return PyClient::matchPrefixSnapshot(ids, id_size, lease);
+    const auto result = client_->MatchPrefixSnapshot(ids, id_size, lease);
     return result ? *result : toInt(result.error());
 }
 

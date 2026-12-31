@@ -1905,8 +1905,9 @@ def commit_prefix_snapshot(
   objects cannot be used for each other, for example of two models or layouts,
   need different ids. Committing an id again, for example after lost objects
   were stored anew, keeps its first `parent` and `keys` and takes the new
-  `state_keys` and `tip`. The `parent` and `keys` sent are only checked, so one
-  id must always name the same KV objects.
+  `state_keys` and `tip`. The `parent` and `keys` sent are only checked. They may
+  split the prefix differently, but the KV objects from the root to this point
+  must be the same ones.
 - `parent` (str): Id of the snapshot before it on the same prefix, `""` for a
   root. Commit it first.
 - `keys`: What a resume here and at every later snapshot of the chain loads:
@@ -1949,8 +1950,7 @@ rely on a record of past commits. To commit or repair the snapshot of candidate
 2. The parent is candidate `n - 1`, or `""` if `n` is 0. `keys` is all KV after
    the parent up to `i`.
 3. Put those of `keys` and `state_keys` that are missing (`batch_is_exist()`),
-   then commit with the same `tip` as before. On another `-704`, start again or
-   give up.
+   then commit. On another `-704`, start again or give up.
 
 A snapshot with a missing object is not matched. It may match again once the
 object is back, but the master may also have dropped it, so commit again.
@@ -1963,7 +1963,7 @@ master.
 
 ```python
 def match_prefix_snapshot(
-    self, ids: str, id_size: int, held: int = 0, lease: bool = True
+    self, ids: str, id_size: int, lease: bool = True
 ) -> int
 ```
 
@@ -1972,12 +1972,6 @@ def match_prefix_snapshot(
   from shallow to deep. Ids that were never committed are fine. Encode binary
   digests as text, for example in hex.
 - `id_size` (int): Size of one id in bytes.
-- `held` (int): How many of the first candidates the caller already has the KV
-  of, for example in GPU memory: 2 if it has the KV up to the end of the second.
-  Only deeper snapshots are looked for. The store need not have the KV of
-  snapshots that end within `held`. If `held` ends inside the `keys` of a
-  snapshot, as after a repair that skipped some candidates, all `keys` of that
-  one are still required. `held` is between 0 and the number of candidates.
 - `lease` (bool): Protect the required KV and the states of the snapshot found
   from eviction for the master's `default_kv_lease_ttl`. If objects of deeper
   candidates are missing, some of the KV before them is leased too. Pass `False`
@@ -1985,15 +1979,13 @@ def match_prefix_snapshot(
   that as any other miss.
 
 **Returns:**
-- `int`: `n > held`: resume at candidate `n - 1`. Load the `keys` of its chain
-  after what is held, and its `state_keys`. `n == held`: nothing deeper was
-  found, and nothing was checked, so resume within `held` only if the states
-  for that are at hand too.
+- `int`: `n > 0`: resume at candidate `n - 1`. Load the `keys` of its chain and
+  its `state_keys`. `0`: there is none to resume from.
 - A negative number is always an error and says nothing about the store: `-600`
-  if `id_size` is 0, `ids` is not a multiple of it, `held` is too large or the
-  client is not set up; another code if the request failed, also with a master
-  that does not know this call, or one that took over the objects of a failed
-  master but not its snapshots. Ask for each key then.
+  if `id_size` is 0, `ids` is not a multiple of it or the client is not set up;
+  another code if the request failed, also with a master that does not know this
+  call, or one that took over the objects of a failed master but not its
+  snapshots. Ask for each key then.
 
 **Example:**
 ```python

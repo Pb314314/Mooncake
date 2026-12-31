@@ -480,7 +480,7 @@ class RealClient : public PyClient {
 
     int commitPrefixSnapshot(const PrefixSnapshot &snapshot) override;
     int matchPrefixSnapshot(const std::string &ids, uint32_t id_size,
-                            uint32_t held, bool lease) override;
+                            bool lease) override;
 
     /**
      * @brief isExist / batchIsExist with options. With

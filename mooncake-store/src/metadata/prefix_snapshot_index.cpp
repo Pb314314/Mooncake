@@ -54,10 +54,10 @@ std::optional<PrefixSnapshotIndex::Update> PrefixSnapshotIndex::Commit(
 }
 
 std::vector<std::pair<PrefixSnapshotRef, size_t>> PrefixSnapshotIndex::Known(
-    std::string_view ids, size_t id_size, size_t first) const {
+    std::string_view ids, size_t id_size) const {
     std::vector<std::pair<PrefixSnapshotRef, size_t>> known;
     std::shared_lock lock(lock_);
-    for (size_t i = ids.size() / id_size; i-- > first;) {
+    for (size_t i = ids.size() / id_size; i-- > 0;) {
         const Node* const node = Find(ids.substr(i * id_size, id_size));
         if (node) known.emplace_back(node->snapshot, i);
     }

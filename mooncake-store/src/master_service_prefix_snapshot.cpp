@@ -87,10 +87,9 @@ tl::expected<void, ErrorCode> MasterService::CommitPrefixSnapshot(
 }
 
 tl::expected<int32_t, ErrorCode> MasterService::MatchPrefixSnapshot(
-    std::string_view ids, size_t id_size, uint32_t held, bool lease,
+    std::string_view ids, size_t id_size, bool lease,
     const TenantId& tenant_id) {
-    if (id_size == 0 || ids.size() % id_size != 0 ||
-        held > ids.size() / id_size) {
+    if (id_size == 0 || ids.size() % id_size != 0) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (snapshots_lost_) {
@@ -99,44 +98,34 @@ tl::expected<int32_t, ErrorCode> MasterService::MatchPrefixSnapshot(
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const metadata::Namespace* ns =
         namespaces_.Lookup(ResolveRequestTenantId(tenant_id));
-    if (ns == nullptr) return static_cast<int32_t>(held);
+    if (ns == nullptr) return 0;
 
     const auto deadline = MakeReadLeaseDeadline(lease);
-    std::unordered_set<std::string_view> held_ids;
-    for (size_t i = 0; i < held; ++i) {
-        held_ids.insert(ids.substr(i * id_size, id_size));
-    }
-    // Snapshots whose chain lacks KV that the caller does not hold. Reading
-    // those chains again would take time quadratic in the prompt.
+    // Snapshots whose chain lacks KV. Reading those chains again would take
+    // time quadratic in the prompt.
     std::unordered_set<metadata::PrefixSnapshotRef> broken;
     // The candidates need not be one chain: a parent is the deepest snapshot
     // usable at the time. After a long prompt has committed c on a, a request
     // that branches off in between commits b on a as well. Once the states of
     // c are gone, b is the one to resume from.
-    for (const auto& [snapshot, i] : ns->snapshots.Known(ids, id_size, held)) {
+    for (const auto& [snapshot, i] : ns->snapshots.Known(ids, id_size)) {
         // Asked without a lease first: most candidates have lost a state, and
         // the rest of their states should not be kept.
         if (broken.contains(snapshot) || !ReadAll(*ns, snapshot->state_keys)) {
             continue;
         }
         const auto chain = ns->snapshots.Chain(snapshot->id);
-        if (chain.empty()) continue;
-        // The caller has the KV up to the deepest snapshot it holds.
-        const auto first =
-            std::find_if(chain.rbegin(), chain.rend(), [&](const auto& step) {
-                return held_ids.contains(step->id);
-            }).base();
-        const auto gap =
-            std::find_if(first, chain.end(), [&](const auto& step) {
-                return !ReadAll(*ns, step->keys, deadline);
-            });
+        const auto gap = std::ranges::find_if(chain, [&](const auto& step) {
+            return !ReadAll(*ns, step->keys, deadline);
+        });
         if (gap != chain.end()) {
             broken.insert(gap, chain.end());
-        } else if (ReadAll(*ns, chain.back()->state_keys, deadline)) {
+        } else if (!chain.empty() &&
+                   ReadAll(*ns, chain.back()->state_keys, deadline)) {
             return static_cast<int32_t>(i) + 1;
         }
     }
-    return static_cast<int32_t>(held);
+    return 0;
 }
 
 }  // namespace mooncake

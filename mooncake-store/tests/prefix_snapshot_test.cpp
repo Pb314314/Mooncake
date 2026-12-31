@@ -50,11 +50,11 @@ TEST(PrefixSnapshotIndexTest, FindsKnownIdsDeepestFirstAndTheirChains) {
         ASSERT_TRUE(index.Commit({id, parent, {}, {}, true}));
     }
     std::string known, chain;
-    for (const auto& [snapshot, i] : index.Known("abcd", 1, 1)) {
+    for (const auto& [snapshot, i] : index.Known("abcd", 1)) {
         known += snapshot->id + std::to_string(i);
     }
     for (const auto& snapshot : index.Chain("d")) chain += snapshot->id;
-    EXPECT_EQ(known, "d3b1");
+    EXPECT_EQ(known, "d3b1a0");
     EXPECT_EQ(chain, "abd");
 }
 
@@ -153,9 +153,8 @@ class PrefixSnapshotTest : public MasterServiceTest {
         ASSERT_EQ(Commit(Make(id, parent, tip)), ErrorCode::OK);
     }
     // How many of `ids` end with the snapshot found.
-    int Match(const std::string& ids, bool lease = true, uint32_t held = 0) {
-        return service_->MatchPrefixSnapshot(ids, 1, held, lease, tenant_)
-            .value();
+    int Match(const std::string& ids, bool lease = true) {
+        return service_->MatchPrefixSnapshot(ids, 1, lease, tenant_).value();
     }
     bool Exists(const std::string& key) {
         return service_->ProbeKey(key, tenant_).value();
@@ -187,34 +186,6 @@ TEST_F(PrefixSnapshotTest, MatchReturnsTheDeepestUsableCandidate) {
     EXPECT_EQ(Match("abcx"), 2);
     Remove("k:b");  // breaks the chain of b and c
     EXPECT_EQ(Match("abcx"), 1);
-}
-
-TEST_F(PrefixSnapshotTest, MatchSkipsTheKvTheCallerHolds) {
-    PutAndCommit("a", "");
-    PutAndCommit("b", "a");
-    PutAndCommit("c", "b");
-    Remove("k:a");
-    EXPECT_EQ(Match("abc"), 0);
-    EXPECT_EQ(Match("abc", true, 1), 3);
-    EXPECT_EQ(Match("abc", true, 3), 3);  // nothing deeper than the caller has
-    EXPECT_EQ(service_->MatchPrefixSnapshot("abc", 1, 4, true, tenant_).error(),
-              ErrorCode::INVALID_PARAMS);
-    EXPECT_EQ(Match("axbc", true, 2), 4);  // x is no snapshot
-    Remove("k:c");
-    EXPECT_EQ(Match("abc", true, 1), 2);
-    Remove("k:b");
-    EXPECT_EQ(Match("abc", true, 1), 1);
-}
-
-TEST_F(PrefixSnapshotTest, HeldInsideASnapshotStillNeedsAllItsKv) {
-    // A repaired chain: "b" holds the KV of the candidate before it too.
-    Put({"k:a", "k:b", "s:b"});
-    ASSERT_EQ(Commit({"b", "", {"k:a", "k:b"}, {"s:b"}, true}), ErrorCode::OK);
-    PutAndCommit("c", "b");
-    EXPECT_EQ(Match("abc", true, 1), 3);
-    Remove("k:a");
-    EXPECT_EQ(Match("abc", true, 1), 1);
-    EXPECT_EQ(Match("abc", true, 2), 3);
 }
 
 TEST_F(PrefixSnapshotTest, MatchFallsBackToASnapshotOfAnotherChain) {
@@ -433,6 +404,15 @@ TEST_F(PrefixSnapshotTest, AStateTheChildSharesIsNotSuperseded) {
     EXPECT_EQ(Match("ab", false), 2);
 }
 
+TEST_F(PrefixSnapshotTest, ACommitAgainStillNeedsTheFirstKeys) {
+    PutAndCommit("a", "");
+    Put({"k:c", "s:c"});
+    ASSERT_EQ(Commit({"c", "", {"k:a", "k:c"}, {"s:c"}, true}), ErrorCode::OK);
+    ASSERT_EQ(Commit(Make("c", "a")), ErrorCode::OK);
+    Remove("k:a");
+    EXPECT_EQ(Match("ac"), 0);
+}
+
 TEST_F(PrefixSnapshotTest, ACommitAgainTakesTheNewStatesAndTip) {
     PutAndCommit("a", "");
     PutAndCommit("x", "");
@@ -540,7 +520,7 @@ TEST_F(PrefixSnapshotTest, CommitsMatchesAndEvictionRunTogether) {
                 }
                 (void)Commit(Make(root, ""));
                 (void)Commit(Make(id, root));
-                (void)service_->MatchPrefixSnapshot(id, id.size(), 0, true,
+                (void)service_->MatchPrefixSnapshot(id, id.size(), true,
                                                     tenant_);
             }
         });

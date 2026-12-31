@@ -590,8 +590,7 @@ class PyClient {
     virtual int commitPrefixSnapshot(const PrefixSnapshot &) {
         return toInt(ErrorCode::INVALID_PARAMS);
     }
-    virtual int matchPrefixSnapshot(const std::string &, uint32_t,
-                                    uint32_t /*held*/, bool) {
+    virtual int matchPrefixSnapshot(const std::string &, uint32_t, bool) {
         return toInt(ErrorCode::INVALID_PARAMS);
     }
     virtual WeightRpcResult<WeightRevisionMetadata> begin_weight_import(

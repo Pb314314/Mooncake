@@ -363,16 +363,13 @@ class MasterService {
     /**
      * @brief The deepest snapshot a request can resume from.
      * @param ids Candidate ids of `id_size` bytes, packed shallow to deep.
-     * @param held How many of the first candidates the caller has the KV of.
-     *        KV up to the deepest snapshot committed among them is neither
-     *        checked nor leased.
      * @param lease Lease the objects a resume loads: the chain's KV and the
      *        states of the snapshot found.
-     * @return How many of the first candidates end with that snapshot; `held`
-     *         if there is none past them. Never less than `held`.
+     * @return How many of the first candidates end with that snapshot; 0 if
+     *         there is none.
      */
     tl::expected<int32_t, ErrorCode> MatchPrefixSnapshot(
-        std::string_view ids, size_t id_size, uint32_t held, bool lease,
+        std::string_view ids, size_t id_size, bool lease,
         const TenantId& tenant_id);
 
     /**

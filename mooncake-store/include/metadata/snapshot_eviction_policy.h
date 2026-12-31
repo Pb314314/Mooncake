@@ -1,15 +1,15 @@
 #pragma once
 
-// Decides which states of prefix snapshots are evicted ahead of everything
-// else. It knows the tree only from the changes it is told, and touches no
-// object: the caller ranks the states.
+// Decides which states of prefix snapshots should be evicted first. It knows
+// the tree only from the changes it is told, and touches no object: the caller
+// ranks the states.
 //
 // The rule: a tip is superseded while it has exactly one child, as the chain
 // has moved on. With a second child it is a fork point, which requests come
 // back to. A snapshot that is no tip is never superseded. A state goes first
 // once all snapshots that have it are superseded.
 //
-// Its lock is a leaf; EvictFirst() is asked under the lock of the state's key.
+// Its lock is a leaf, so both calls are safe under any other lock.
 
 #include <cstdint>
 #include <mutex>
