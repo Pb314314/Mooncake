@@ -32,7 +32,7 @@ void MasterService::SyncSnapshotRank(metadata::Namespace& ns,
         if (!guard) continue;
         // Asked under the key's lock, so the last of several racing commits
         // files the state by the tree they all left.
-        guard->owner_state().evict_first = !ns.snapshots.Needed(key);
+        ns.SetEvictFirst(*guard, !ns.snapshots.Needed(key));
     }
 }
 

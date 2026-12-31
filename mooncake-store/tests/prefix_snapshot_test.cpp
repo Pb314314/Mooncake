@@ -175,6 +175,67 @@ TEST_F(PrefixSnapshotTest, AStateNeededAgainKeepsItsPrefixAge) {
     EXPECT_EQ(Match("x", false), 1);
 }
 
+TEST_F(PrefixSnapshotTest, AStatePutAgainIsAnOrdinaryObject) {
+    PutAndCommit("x", "");
+    NextRank();
+    PutAndCommit("a", "");
+    PutAndCommit("b", "a");
+    Remove("s:a");
+    Put({"s:a"});
+    Evict(1.0 / 6);
+    EXPECT_TRUE(Exists("s:a"));
+    EXPECT_EQ(Match("x", false), 0);
+}
+
+// "First" means the largest prefix age, about 50 days, and no more than that.
+TEST_F(PrefixSnapshotTest, OnlyTheLargestPrefixAgeCompetesWithSuperseded) {
+    ReplicateConfig config;
+    for (const uint64_t position : {uint64_t{100000}, uint64_t{1} << 40}) {
+        const std::string aged = "aged" + std::to_string(position);
+        config.prefix_positions = std::vector<uint64_t>{position};
+        PutCompletedObject(*service_, client_, aged, config);
+        NextRank();
+        PutAndCommit("a", "");
+        PutAndCommit("b", "a");
+        Evict(1.0 / 5);
+        const bool largest = position != 100000;
+        EXPECT_EQ(Exists(aged), !largest);
+        EXPECT_EQ(Exists("s:a"), largest);
+        (void)service_->RemoveAll(tenant_, /*force=*/true);
+    }
+}
+
+TEST_F(PrefixSnapshotTest, SupersededStatesKeepTheirLease) {
+    service_ = std::make_unique<MasterService>(
+        MasterServiceConfig::builder().set_default_kv_lease_ttl(2000).build());
+    client_ = PrepareSimpleSegment(*service_).client_id;
+    PutAndCommit("a", "");
+    PutAndCommit("b", "a");
+    Evict(1.0);
+    EXPECT_TRUE(service_->ProbeKey("s:a", tenant_).value());
+    std::this_thread::sleep_for(std::chrono::milliseconds(2200));
+    Evict(1.0 / 4);
+    EXPECT_FALSE(Exists("s:a"));
+    EXPECT_EQ(Match("ab", false), 2);
+}
+
+TEST_F(PrefixSnapshotTest, SoftPinsAndGroupsOutrankSuperseded) {
+    ReplicateConfig pinned, grouped;
+    pinned.soft_pin_action = SoftPinAction::ENABLE;
+    grouped.group_ids = std::vector<std::string>{"g"};
+    for (const auto& config : {pinned, grouped}) {
+        PutAndCommit("x", "");
+        NextRank();
+        PutCompletedObject(*service_, client_, "s:a", config);
+        PutAndCommit("a", "");
+        PutAndCommit("b", "a");
+        Evict(1.0 / 6);
+        EXPECT_TRUE(Exists("s:a"));
+        EXPECT_EQ(Match("x", false), 0);
+        (void)service_->RemoveAll(tenant_, /*force=*/true);
+    }
+}
+
 // Overlapping windows: w2 is a state of both a and b.
 TEST_F(PrefixSnapshotTest, AStateTheChildSharesIsNotSuperseded) {
     PutAndCommit("x", "");

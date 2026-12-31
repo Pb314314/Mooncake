@@ -14,7 +14,8 @@
 // group member whose memory is held leaves its group's entry, and the other
 // members stay; it joins again once let go.
 //
-// A standalone key ranks by its lease deadline minus its prefix age. Each
+// A standalone key ranks by its lease deadline minus its prefix age, or minus
+// the largest one if it is set to go first (Namespace::SetEvictFirst). Each
 // shard defers keys ranked ahead of a live lease until its bucket is due.
 // Scans move them to their adjusted ranks before counting keys per bucket.
 // With `Options::defer_until_soft_pin_expiry`, a later soft pin sets a lower

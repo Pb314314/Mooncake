@@ -132,6 +132,13 @@ class Namespace final : private route::RouteObserver {
         }
     }
 
+    // Ranks the held object for eviction as if its prefix age were the largest,
+    // or by its own again, until set anew or the object is torn down. Leases,
+    // soft pins and groups count as before.
+    static void SetEvictFirst(const route::WriteGuard& guard, bool first) {
+        guard.owner_state().evict_first = first;
+    }
+
     // True when the namespace holds no object and no group membership.
     [[nodiscard]] bool Empty() const { return objects.Empty(); }
 
